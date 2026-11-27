@@ -446,6 +446,16 @@ struct PoiFallbackTimingStats
   double compute_sec = 0.0;
 };
 
+struct FrameQaCounts
+{
+  bool computed = false;
+  long long valid_count = 0;
+  long long finite_iteration_count = 0;
+  long long iteration_sum = 0;
+  int iteration_max = 0;
+  long long iteration_max_count = 0;
+};
+
 struct FrameProcessStats
 {
   double seed_sec = 0.0;
@@ -459,7 +469,16 @@ struct FrameProcessStats
   float bad_ratio = 0.0f;
   float pre_repair_bad_ratio = 0.0f;
   float frame_fallback_trigger_bad_ratio = 0.0f;
+  FrameQaCounts qa_counts;
   PoiFallbackTimingStats poi_fallback_timing;
+};
+
+struct ProcessFrameScratch
+{
+  vector<size_t> fallback_indices;
+  vector<vector<size_t>> tls_fallback;
+  vector<POI2D> fallback_queue;
+  vector<int> donor_indices;
 };
 
 bool writeCsv(const string& output_path, const vector<POI2D>& poi_queue,
@@ -577,45 +596,79 @@ void seedPoiQueueFromPrevious(const vector<POI2D>& poi_template,
 #pragma omp parallel for reduction(+ : extrapolated_count) schedule(static)
   for (size_t i = 0; i < poi_queue.size(); ++i)
   {
-    if (template_already_sized)
-    {
-      poi_queue[i] = poi_template[i];
-    }
+    POI2D& dst = poi_queue[i];
     if (i >= copy_count)
     {
+      if (template_already_sized)
+      {
+        dst.deformation.u = 0.f;
+        dst.deformation.ux = 0.f;
+        dst.deformation.uy = 0.f;
+        dst.deformation.v = 0.f;
+        dst.deformation.vx = 0.f;
+        dst.deformation.vy = 0.f;
+        dst.result.u0 = 0.f;
+        dst.result.v0 = 0.f;
+        dst.result.zncc = 0.f;
+        dst.result.iteration = 0.f;
+        dst.result.convergence = 0.f;
+      }
       continue;
     }
-    if (!isfinite(prev_results[i].result.zncc) || prev_results[i].result.zncc < 0.f)
+    const POI2D& prev = prev_results[i];
+    if (!isfinite(prev.result.zncc) || prev.result.zncc < 0.f)
     {
+      if (template_already_sized)
+      {
+        dst.deformation.u = 0.f;
+        dst.deformation.ux = 0.f;
+        dst.deformation.uy = 0.f;
+        dst.deformation.v = 0.f;
+        dst.deformation.vx = 0.f;
+        dst.deformation.vy = 0.f;
+        dst.result.u0 = 0.f;
+        dst.result.v0 = 0.f;
+        dst.result.zncc = 0.f;
+        dst.result.iteration = 0.f;
+        dst.result.convergence = 0.f;
+      }
       continue;
     }
 
-    for (size_t p = 0; p < 12; ++p)
-    {
-      poi_queue[i].deformation.p[p] = prev_results[i].deformation.p[p];
-    }
+    dst.deformation.u = prev.deformation.u;
+    dst.deformation.ux = prev.deformation.ux;
+    dst.deformation.uy = prev.deformation.uy;
+    dst.deformation.v = prev.deformation.v;
+    dst.deformation.vx = prev.deformation.vx;
+    dst.deformation.vy = prev.deformation.vy;
     if (enable_temporal_extrapolation && has_second_history
-        && samePoiLocation(prev_results[i], (*prev_prev_results)[i])
-        && samePoiLocation(prev_results[i], poi_template[i])
-        && isEligibleTemporalSeedHistory(prev_results[i])
+        && samePoiLocation(prev, (*prev_prev_results)[i])
+        && samePoiLocation(prev, dst)
+        && isEligibleTemporalSeedHistory(prev)
         && isEligibleTemporalSeedHistory((*prev_prev_results)[i]))
     {
-      float du = prev_results[i].deformation.u - (*prev_prev_results)[i].deformation.u;
-      float dv = prev_results[i].deformation.v - (*prev_prev_results)[i].deformation.v;
-      float predicted_u = prev_results[i].deformation.u + du;
-      float predicted_v = prev_results[i].deformation.v + dv;
+      float du = prev.deformation.u - (*prev_prev_results)[i].deformation.u;
+      float dv = prev.deformation.v - (*prev_prev_results)[i].deformation.v;
+      float predicted_u = prev.deformation.u + du;
+      float predicted_v = prev.deformation.v + dv;
       float step_sq = du * du + dv * dv;
       if (isfinite(predicted_u) && isfinite(predicted_v)
           && step_sq >= kTemporalSeedMinStepPx * kTemporalSeedMinStepPx
           && fabs(du) <= max_temporal_delta && fabs(dv) <= max_temporal_delta)
       {
-        poi_queue[i].deformation.u = predicted_u;
-        poi_queue[i].deformation.v = predicted_v;
+        dst.deformation.u = predicted_u;
+        dst.deformation.v = predicted_v;
         ++extrapolated_count;
       }
     }
-    fill(begin(poi_queue[i].result.r), end(poi_queue[i].result.r), 0.f);
-    fill(begin(poi_queue[i].strain.e), end(poi_queue[i].strain.e), 0.f);
+    if (template_already_sized)
+    {
+      dst.result.u0 = 0.f;
+      dst.result.v0 = 0.f;
+      dst.result.zncc = 0.f;
+      dst.result.iteration = 0.f;
+      dst.result.convergence = 0.f;
+    }
   }
   if (temporal_seed_count != nullptr)
   {
@@ -633,22 +686,152 @@ float computeBadZnccRatioFromCount(size_t bad_count, const vector<POI2D>& poi_qu
   return static_cast<float>(bad_count) / static_cast<float>(poi_queue.size());
 }
 
-float computeBadZnccRatio(const vector<POI2D>& poi_queue, float zncc_threshold)
+size_t scanBadAndQa(const vector<POI2D>& poi_queue, float zncc_threshold,
+                    FrameQaCounts& qa_counts,
+                    const vector<POI2D>* prev_results = nullptr,
+                    bool collect_poi_fallback = false,
+                    vector<size_t>* fallback_indices = nullptr,
+                    vector<vector<size_t>>* tls_fallback_storage = nullptr)
 {
-  size_t bad_count = 0;
-  if (poi_queue.empty())
+  qa_counts = FrameQaCounts{};
+  qa_counts.computed = true;
+  if (collect_poi_fallback && fallback_indices != nullptr)
   {
-    return 0.f;
+    fallback_indices->clear();
+  }
+  const size_t total_pois = poi_queue.size();
+  if (total_pois == 0)
+  {
+    return 0;
   }
 
-  for (const auto& poi : poi_queue)
+  vector<vector<size_t>> local_tls_storage;
+  vector<vector<size_t>>& tls_fallback =
+      tls_fallback_storage != nullptr ? *tls_fallback_storage : local_tls_storage;
+  const int max_threads = max(1, omp_get_max_threads());
+  if (collect_poi_fallback)
   {
-    if (isBadPoiForFallback(poi, zncc_threshold))
+    tls_fallback.resize(static_cast<size_t>(max_threads));
+    for (auto& v : tls_fallback)
     {
-      ++bad_count;
+      v.clear();
     }
   }
-  return computeBadZnccRatioFromCount(bad_count, poi_queue);
+
+  size_t bad_count = 0;
+  long long valid_count = 0;
+  long long finite_iteration_count = 0;
+  long long iteration_sum = 0;
+  int iteration_max = 0;
+  long long iteration_max_count = 0;
+  int actual_threads = 1;
+
+#pragma omp parallel num_threads(max_threads)
+  {
+    const int tid = omp_get_thread_num();
+    const int nthreads = omp_get_num_threads();
+    if (tid == 0)
+    {
+      actual_threads = nthreads;
+    }
+    const size_t begin = (total_pois * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+    const size_t end = (total_pois * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+
+    size_t local_bad = 0;
+    long long local_valid = 0;
+    long long local_finite_iter = 0;
+    long long local_iter_sum = 0;
+    int local_iter_max = 0;
+    long long local_iter_max_count = 0;
+    vector<size_t>* local_fb =
+        collect_poi_fallback ? &tls_fallback[static_cast<size_t>(tid)] : nullptr;
+
+    for (size_t idx = begin; idx < end; ++idx)
+    {
+      const POI2D& poi = poi_queue[idx];
+      const float zncc = poi.result.zncc;
+      const bool zncc_finite = isfinite(zncc);
+      if (zncc_finite && zncc >= 0.0f)
+      {
+        ++local_valid;
+      }
+      const float iter = poi.result.iteration;
+      if (isfinite(iter))
+      {
+        ++local_finite_iter;
+        local_iter_sum += static_cast<long long>(iter);
+        const int iter_rounded = static_cast<int>(iter + 0.5f);
+        if (iter_rounded > local_iter_max)
+        {
+          local_iter_max = iter_rounded;
+          local_iter_max_count = 1;
+        }
+        else if (iter_rounded == local_iter_max)
+        {
+          ++local_iter_max_count;
+        }
+      }
+
+      const bool current_is_bad =
+          zncc != -3.f && (!zncc_finite || zncc < zncc_threshold);
+      if (current_is_bad)
+      {
+        ++local_bad;
+        if (local_fb != nullptr)
+        {
+          const POI2D* previous = prev_results != nullptr && idx < prev_results->size()
+                                    ? &(*prev_results)[idx]
+                                    : nullptr;
+          if (isPoiLevelFallbackCandidate(poi, previous, true))
+          {
+            local_fb->push_back(idx);
+          }
+        }
+      }
+    }
+
+#pragma omp critical
+    {
+      bad_count += local_bad;
+      valid_count += local_valid;
+      finite_iteration_count += local_finite_iter;
+      iteration_sum += local_iter_sum;
+      if (local_iter_max > iteration_max)
+      {
+        iteration_max = local_iter_max;
+        iteration_max_count = local_iter_max_count;
+      }
+      else if (local_iter_max == iteration_max)
+      {
+        iteration_max_count += local_iter_max_count;
+      }
+    }
+  }
+
+  if (collect_poi_fallback && fallback_indices != nullptr)
+  {
+    size_t total_fb = 0;
+    for (int t = 0; t < actual_threads; ++t)
+    {
+      total_fb += tls_fallback[static_cast<size_t>(t)].size();
+    }
+    if (fallback_indices->capacity() < total_fb)
+    {
+      fallback_indices->reserve(total_fb);
+    }
+    for (int t = 0; t < actual_threads; ++t)
+    {
+      const auto& v = tls_fallback[static_cast<size_t>(t)];
+      fallback_indices->insert(fallback_indices->end(), v.begin(), v.end());
+    }
+  }
+
+  qa_counts.valid_count = valid_count;
+  qa_counts.finite_iteration_count = finite_iteration_count;
+  qa_counts.iteration_sum = iteration_sum;
+  qa_counts.iteration_max = iteration_max;
+  qa_counts.iteration_max_count = iteration_max_count;
+  return bad_count;
 }
 
 FrameQaRecord computeFrameQa(const vector<POI2D>& poi_queue, float bad_ratio,
@@ -692,21 +875,31 @@ FrameQaRecord computeFrameQa(const vector<POI2D>& poi_queue, float bad_ratio,
   long long finite_iteration_count = 0;
   long long iteration_sum = 0;
   int iteration_max = 0;
-  const long long qa_n = static_cast<long long>(poi_queue.size());
-#pragma omp parallel for reduction(+ : valid_count, finite_iteration_count, iteration_sum) reduction(max : iteration_max) schedule(static)
-  for (long long qi = 0; qi < qa_n; ++qi)
+  if (process_stats.qa_counts.computed)
   {
-    const POI2D& poi = poi_queue[static_cast<size_t>(qi)];
-    if (isfinite(poi.result.zncc) && poi.result.zncc >= 0.0f)
+    valid_count = process_stats.qa_counts.valid_count;
+    finite_iteration_count = process_stats.qa_counts.finite_iteration_count;
+    iteration_sum = process_stats.qa_counts.iteration_sum;
+    iteration_max = process_stats.qa_counts.iteration_max;
+  }
+  else
+  {
+    const long long qa_n = static_cast<long long>(poi_queue.size());
+#pragma omp parallel for reduction(+ : valid_count, finite_iteration_count, iteration_sum) reduction(max : iteration_max) schedule(static)
+    for (long long qi = 0; qi < qa_n; ++qi)
     {
-      ++valid_count;
-    }
-    if (isfinite(poi.result.iteration))
-    {
-      ++finite_iteration_count;
-      iteration_sum += static_cast<long long>(poi.result.iteration);
-      iteration_max = max(iteration_max,
-                          static_cast<int>(poi.result.iteration + 0.5f));
+      const POI2D& poi = poi_queue[static_cast<size_t>(qi)];
+      if (isfinite(poi.result.zncc) && poi.result.zncc >= 0.0f)
+      {
+        ++valid_count;
+      }
+      if (isfinite(poi.result.iteration))
+      {
+        ++finite_iteration_count;
+        iteration_sum += static_cast<long long>(poi.result.iteration);
+        iteration_max = max(iteration_max,
+                            static_cast<int>(poi.result.iteration + 0.5f));
+      }
     }
   }
 
@@ -919,11 +1112,13 @@ bool readRawManifestFrames(const fs::path& path, vector<OutputFrameRecord>& fram
   catch (const exception& ex) { error = ex.what(); return false; }
 }
 
-bool publishBytes(const fs::path& path, const char* bytes, size_t count, OutputSession* session = nullptr)
+bool publishBytes(const fs::path& path, const char* bytes, size_t count,
+                  OutputSession* session = nullptr,
+                  const string* precomputed_digest = nullptr)
 {
   try
   {
-    if (session) session->publish(path, bytes, count);
+    if (session) session->publish(path, bytes, count, precomputed_digest);
     else opencorr_cli_io::atomicWrite(path, bytes, count);
     return true;
   }
@@ -1830,6 +2025,7 @@ private:
     vector<char> buffer;
     size_t used = 0;
     string output_path;
+    string digest;
     OutputFrameRecord frame;
   };
 
@@ -1887,10 +2083,21 @@ private:
       Slot& slot = slots_[slot_index];
       Payload& payload = payloads_[payload_index];
       RawBinaryWriteStats stats;
+      double digest_time = 0.0;
       bool success = false;
       try
       {
         formatRawBinary(*slot.poi_queue, slot.filter, payload.buffer, stats);
+        if (session_ != nullptr)
+        {
+          double digest_start = omp_get_wtime();
+          payload.digest = opencorr_cli_io::digest(payload.buffer.data(), stats.bytes);
+          digest_time = omp_get_wtime() - digest_start;
+        }
+        else
+        {
+          payload.digest.clear();
+        }
         success = true;
       }
       catch (const exception& ex) { ErrorLine() << "raw serializer: " << ex.what(); }
@@ -1924,7 +2131,7 @@ private:
         slot.frame = OutputFrameRecord();
         --in_flight_;
         free_slots_.push_back(slot_index);
-        total_format_time_ += stats.format_time;
+        total_format_time_ += stats.format_time + digest_time;
       }
       cv_free_.notify_one();
       cv_publish_.notify_one();
@@ -1957,7 +2164,8 @@ private:
       double write_start = omp_get_wtime();
       try
       {
-        success = publishBytes(payload.output_path, payload.buffer.data(), payload.used, session_);
+        const string* digest_ptr = payload.digest.empty() ? nullptr : &payload.digest;
+        success = publishBytes(payload.output_path, payload.buffer.data(), payload.used, session_, digest_ptr);
       }
       catch (const exception& ex) { ErrorLine() << "raw writer: " << ex.what(); }
       double write_time = omp_get_wtime() - write_start;
@@ -1977,6 +2185,7 @@ private:
           completed_frames_.push_back(std::move(completed));
         }
         payload.output_path.clear();
+        payload.digest.clear();
         payload.frame = OutputFrameRecord();
         payload.used = 0;
         --publish_in_flight_;
@@ -2958,20 +3167,33 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
                            ICGN2D1CudaMvp& icgn,
                            vector<POI2D>& poi_queue,
                            double& fftcc_time, double& icgn_time,
-                           FrameProcessStats& stats)
+                           FrameProcessStats& stats,
+                           ProcessFrameScratch* scratch = nullptr)
 {
   if (fallback_indices.empty())
   {
     return size_t{0};
   }
 
-  vector<POI2D> fallback_queue;
-  fallback_queue.reserve(fallback_indices.size());
-  for (size_t index : fallback_indices)
+  const size_t n_fb = fallback_indices.size();
+  vector<POI2D> local_fallback_queue;
+  vector<POI2D>& fallback_queue =
+      scratch != nullptr ? scratch->fallback_queue : local_fallback_queue;
+  vector<int> local_donor_indices;
+  vector<int>& donor_indices =
+      scratch != nullptr ? scratch->donor_indices : local_donor_indices;
+  fallback_queue.resize(n_fb, POI2D(0, 0));
+  donor_indices.resize(n_fb);
+#pragma omp parallel for if(n_fb >= 4096) schedule(static)
+  for (size_t i = 0; i < n_fb; ++i)
   {
-    fallback_queue.push_back(poi_template[index]);
+    const size_t index = fallback_indices[i];
+    fallback_queue[i] = poi_template[index];
+    donor_indices[i] = static_cast<int>(index);
   }
 
+  // Deferred target preparation on skip-FFTCC frames runs only when fallback actually fires.
+  fftcc.prepareTar();
   double fftcc_start = omp_get_wtime();
   // review-2026-09-02 §3.2: reuse the reference FFTs cached by
   // prepareRef(poi_template), keyed by template index; the overload falls back
@@ -2984,12 +3206,6 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
   // precompute instead of re-running the precompute kernel on the small queue;
   // falls back to the legacy compute() when the fast-path preconditions fail
   // (e.g. dual GPU or the main instance doubling as the repair instance).
-  vector<int> donor_indices;
-  donor_indices.reserve(fallback_indices.size());
-  for (size_t index : fallback_indices)
-  {
-    donor_indices.push_back(static_cast<int>(index));
-  }
   if (!icgn.computeGathered(main_icgn, donor_indices, fallback_queue))
   {
     icgn.compute(fallback_queue);
@@ -3005,6 +3221,39 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
     size_t index = fallback_indices[i];
     if (shouldReplacePoiWithFallback(poi_queue[index], fallback_queue[i]))
     {
+      if (stats.qa_counts.computed)
+      {
+        const POI2D& old_poi = poi_queue[index];
+        const POI2D& new_poi = fallback_queue[i];
+        const bool old_valid = isfinite(old_poi.result.zncc) && old_poi.result.zncc >= 0.0f;
+        const bool new_valid = isfinite(new_poi.result.zncc) && new_poi.result.zncc >= 0.0f;
+        stats.qa_counts.valid_count += static_cast<long long>(new_valid) - static_cast<long long>(old_valid);
+        if (isfinite(old_poi.result.iteration))
+        {
+          --stats.qa_counts.finite_iteration_count;
+          stats.qa_counts.iteration_sum -= static_cast<long long>(old_poi.result.iteration);
+          const int old_rounded = static_cast<int>(old_poi.result.iteration + 0.5f);
+          if (old_rounded == stats.qa_counts.iteration_max)
+          {
+            --stats.qa_counts.iteration_max_count;
+          }
+        }
+        if (isfinite(new_poi.result.iteration))
+        {
+          ++stats.qa_counts.finite_iteration_count;
+          stats.qa_counts.iteration_sum += static_cast<long long>(new_poi.result.iteration);
+          const int new_rounded = static_cast<int>(new_poi.result.iteration + 0.5f);
+          if (new_rounded > stats.qa_counts.iteration_max)
+          {
+            stats.qa_counts.iteration_max = new_rounded;
+            stats.qa_counts.iteration_max_count = 1;
+          }
+          else if (new_rounded == stats.qa_counts.iteration_max)
+          {
+            ++stats.qa_counts.iteration_max_count;
+          }
+        }
+      }
       bool recovered_this_poi =
           !isBadPoiForFallback(fallback_queue[i], kSkipFftccZnccThreshold);
       poi_queue[index] = fallback_queue[i];
@@ -3013,6 +3262,13 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
         ++recovered;
       }
     }
+  }
+  if (stats.qa_counts.computed
+      && stats.qa_counts.iteration_max > 0
+      && stats.qa_counts.iteration_max_count <= 0)
+  {
+    // Exact fallback if the last POI holding iteration_max was replaced.
+    stats.qa_counts.computed = false;
   }
 
   stats.poi_fallback_used = true;
@@ -3032,7 +3288,8 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
                   bool enable_temporal_extrapolation = false,
                   float temporal_seed_max_delta = numeric_limits<float>::infinity(),
                   float fallback_bad_ratio_threshold = numeric_limits<float>::infinity(),
-                  FrameProcessStats* stats = nullptr)
+                  FrameProcessStats* stats = nullptr,
+                  ProcessFrameScratch* scratch = nullptr)
 {
   FrameProcessStats local_stats;
   if (!fftcc.hasPreparedReference(ref_img) || !icgn.hasPreparedReference(ref_img))
@@ -3043,69 +3300,125 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
     return false;
   }
 
+  bool use_skip_fftcc = allow_skip_fftcc && prev_results != nullptr
+                        && prev_results->size() == poi_template.size();
+
   // Reference state was prepared once by the caller. Only the target changes
   // here; setImages would intentionally invalidate the reference caches too.
+  // On skip-FFTCC frames, defer fftcc.prepareTar() until a fallback actually
+  // invokes fftcc.compute(); zero-fallback frames skip the second target upload.
   fftcc.setTarImage(tar_img);
-  fftcc.prepareTar();
+  if (!use_skip_fftcc)
+  {
+    fftcc.prepareTar();
+  }
   icgn.setTarImage(tar_img);
   icgn.prepareTar();
 
-  bool use_skip_fftcc = allow_skip_fftcc && prev_results != nullptr
-                        && prev_results->size() == poi_template.size();
   bool did_fallback = false;
   fftcc_time = 0.0;
   icgn_time = 0.0;
 
   if (use_skip_fftcc)
   {
-    double seed_start = omp_get_wtime();
-    seedPoiQueueFromPrevious(poi_template, *prev_results, prev_prev_results,
-                             enable_temporal_extrapolation,
-                             temporal_seed_max_delta, poi_queue,
-                             &local_stats.temporal_seed_count);
-    local_stats.seed_sec += omp_get_wtime() - seed_start;
-    local_stats.temporal_seed_used = local_stats.temporal_seed_count > 0;
-
-    double icgn_start = omp_get_wtime();
-    icgn.compute(poi_queue);
-    icgn_time += omp_get_wtime() - icgn_start;
-
-    size_t bad_count = 0;
-    vector<size_t> fallback_indices;
-    if (enable_poi_fallback)
+    bool computed_seeded_fast = false;
+    if (poi_queue.size() == poi_template.size())
     {
-      fallback_indices.reserve(poi_queue.size());
-    }
-    double scan_start = omp_get_wtime();
-    const long long scan_n = static_cast<long long>(poi_queue.size());
-    vector<vector<size_t>> tls_fallback(omp_get_max_threads());
-#pragma omp parallel for reduction(+ : bad_count) schedule(static)
-    for (long long i = 0; i < scan_n; ++i)
-    {
-      const size_t idx = static_cast<size_t>(i);
-      const bool current_is_bad =
-          isBadPoiForFallback(poi_queue[idx], kSkipFftccZnccThreshold);
-      if (current_is_bad)
-      {
-        ++bad_count;
-      }
-      if (enable_poi_fallback)
-      {
-        const POI2D* previous = prev_results != nullptr && idx < prev_results->size()
-                                  ? &(*prev_results)[idx]
-                                  : nullptr;
-        if (isPoiLevelFallbackCandidate(poi_queue[idx], previous, current_is_bad))
+      int extrapolated_count = 0;
+      const size_t copy_count = min(poi_queue.size(), prev_results->size());
+      const bool has_second_history = prev_prev_results != nullptr
+                                      && prev_prev_results->size() == prev_results->size();
+      auto fill_seeds = [&](int start, int count, float* dst_p0, size_t stride_floats) {
+        int local_extrapolated = 0;
+#pragma omp parallel for reduction(+ : local_extrapolated) schedule(static)
+        for (int i = 0; i < count; ++i)
         {
-          tls_fallback[omp_get_thread_num()].push_back(idx);
+          const size_t idx = static_cast<size_t>(start + i);
+          float* dst = dst_p0 + static_cast<size_t>(i) * stride_floats;
+          if (idx >= copy_count)
+          {
+            dst[0] = 0.f; dst[1] = 0.f; dst[2] = 0.f;
+            dst[3] = 0.f; dst[4] = 0.f; dst[5] = 0.f;
+            continue;
+          }
+          const POI2D& prev = (*prev_results)[idx];
+          if (!isfinite(prev.result.zncc) || prev.result.zncc < 0.f)
+          {
+            dst[0] = 0.f; dst[1] = 0.f; dst[2] = 0.f;
+            dst[3] = 0.f; dst[4] = 0.f; dst[5] = 0.f;
+            continue;
+          }
+          float u = prev.deformation.u;
+          float v = prev.deformation.v;
+          if (enable_temporal_extrapolation && has_second_history
+              && samePoiLocation(prev, (*prev_prev_results)[idx])
+              && samePoiLocation(prev, poi_queue[idx])
+              && isEligibleTemporalSeedHistory(prev)
+              && isEligibleTemporalSeedHistory((*prev_prev_results)[idx]))
+          {
+            const float du = prev.deformation.u - (*prev_prev_results)[idx].deformation.u;
+            const float dv = prev.deformation.v - (*prev_prev_results)[idx].deformation.v;
+            const float predicted_u = prev.deformation.u + du;
+            const float predicted_v = prev.deformation.v + dv;
+            const float step_sq = du * du + dv * dv;
+            if (isfinite(predicted_u) && isfinite(predicted_v)
+                && step_sq >= kTemporalSeedMinStepPx * kTemporalSeedMinStepPx
+                && fabs(du) <= temporal_seed_max_delta && fabs(dv) <= temporal_seed_max_delta)
+            {
+              u = predicted_u;
+              v = predicted_v;
+              ++local_extrapolated;
+            }
+          }
+          dst[0] = u;
+          dst[1] = prev.deformation.ux;
+          dst[2] = prev.deformation.uy;
+          dst[3] = v;
+          dst[4] = prev.deformation.vx;
+          dst[5] = prev.deformation.vy;
         }
+        extrapolated_count += local_extrapolated;
+      };
+
+      double icgn_start = omp_get_wtime();
+      computed_seeded_fast = icgn.computePreparedLayoutSeeded(poi_queue, fill_seeds);
+      if (computed_seeded_fast)
+      {
+        icgn_time += omp_get_wtime() - icgn_start;
+        local_stats.temporal_seed_count = extrapolated_count;
+        local_stats.temporal_seed_used = extrapolated_count > 0;
       }
     }
-    for (const auto& tls : tls_fallback)
+
+    if (!computed_seeded_fast)
     {
-      fallback_indices.insert(fallback_indices.end(), tls.begin(), tls.end());
+      double seed_start = omp_get_wtime();
+      seedPoiQueueFromPrevious(poi_template, *prev_results, prev_prev_results,
+                               enable_temporal_extrapolation,
+                               temporal_seed_max_delta, poi_queue,
+                               &local_stats.temporal_seed_count);
+      local_stats.seed_sec += omp_get_wtime() - seed_start;
+      local_stats.temporal_seed_used = local_stats.temporal_seed_count > 0;
+
+      double icgn_start = omp_get_wtime();
+      if (!icgn.computePreparedLayout(poi_queue))
+      {
+        icgn.compute(poi_queue);
+      }
+      icgn_time += omp_get_wtime() - icgn_start;
     }
-    // ascending under schedule(static); sort removes any schedule dependence
-    sort(fallback_indices.begin(), fallback_indices.end());
+
+    vector<size_t> local_fallback_indices;
+    vector<size_t>& fallback_indices =
+        scratch != nullptr ? scratch->fallback_indices : local_fallback_indices;
+    vector<vector<size_t>>* tls_storage =
+        scratch != nullptr ? &scratch->tls_fallback : nullptr;
+
+    double scan_start = omp_get_wtime();
+    const size_t bad_count = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold,
+                                          local_stats.qa_counts, prev_results,
+                                          enable_poi_fallback, &fallback_indices,
+                                          tls_storage);
     local_stats.scan_sec += omp_get_wtime() - scan_start;
     float current_bad_ratio = computeBadZnccRatioFromCount(bad_count, poi_queue);
     local_stats.bad_ratio = current_bad_ratio;
@@ -3123,12 +3436,16 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
       const vector<POI2D> skip_results = poi_queue;
       poi_queue = poi_template;
 
+      fftcc.prepareTar();
       double fftcc_start = omp_get_wtime();
       fftcc.compute(poi_queue);
       double fftcc_end = omp_get_wtime();
 
       double fallback_icgn_start = omp_get_wtime();
-      icgn.compute(poi_queue);
+      if (!icgn.computePreparedLayout(poi_queue))
+      {
+        icgn.compute(poi_queue);
+      }
       double fallback_icgn_end = omp_get_wtime();
 
       fftcc_time += fftcc_end - fftcc_start;
@@ -3148,7 +3465,9 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
         }
       }
 
-      local_stats.bad_ratio = computeBadZnccRatio(poi_queue, kSkipFftccZnccThreshold);
+      const size_t post_fallback_bad = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold,
+                                                    local_stats.qa_counts);
+      local_stats.bad_ratio = computeBadZnccRatioFromCount(post_fallback_bad, poi_queue);
     }
     // review-2026-09-16 F1: with no candidates runPoiLevelFallback returns 0
     // without touching poi_queue, so bad_ratio would be reassigned the value it
@@ -3168,7 +3487,7 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
       }
       const size_t recovered = runPoiLevelFallback(poi_template, fallback_indices, fftcc,
                                                    icgn, *repair_icgn, poi_queue, fftcc_time,
-                                                   icgn_time, local_stats);
+                                                   icgn_time, local_stats, scratch);
       if (recovered > bad_count)
       {
         ErrorLine() << "POI fallback recovered count exceeds initial bad count";
@@ -3190,13 +3509,18 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
     double fftcc_end = omp_get_wtime();
 
     double icgn_start = omp_get_wtime();
-    icgn.compute(poi_queue);
+    if (!icgn.computePreparedLayout(poi_queue))
+    {
+      icgn.compute(poi_queue);
+    }
     double icgn_end = omp_get_wtime();
 
     fftcc_time = fftcc_end - fftcc_start;
     icgn_time = icgn_end - icgn_start;
 
-    local_stats.bad_ratio = computeBadZnccRatio(poi_queue, kSkipFftccZnccThreshold);
+    const size_t bad_count = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold,
+                                          local_stats.qa_counts);
+    local_stats.bad_ratio = computeBadZnccRatioFromCount(bad_count, poi_queue);
     local_stats.pre_repair_bad_ratio = local_stats.bad_ratio;
     local_stats.frame_fallback_trigger_bad_ratio = local_stats.bad_ratio;
   }
@@ -3831,6 +4155,35 @@ Json runContract(const fs::path& executable, const string& ref_path,
   return config;
 }
 
+bool rawManifestTarMatches(const string& manifest_tar_path, const fs::path& expected_canonical_tar)
+{
+  if (manifest_tar_path.empty()) return false;
+  const fs::path recorded(manifest_tar_path);
+  std::error_code ec;
+  const fs::path resolved = fs::canonical(recorded, ec);
+  if (!ec && resolved == expected_canonical_tar) return true;
+  if (recorded.is_absolute()) return false;
+  // A prior manifest written from another working directory may hold relative
+  // paths. The ledger contract has already verified the canonical path and
+  // content fingerprint for every target; check that the recorded relative path
+  // matches the trailing components of that canonical target path.
+  vector<fs::path> suffix;
+  for (const auto& part : recorded.lexically_normal())
+  {
+    if (part == "." || part.empty()) continue;
+    if (part == "..")
+    {
+      if (!suffix.empty()) return false;
+      continue;
+    }
+    suffix.push_back(part);
+  }
+  if (suffix.empty()) return false;
+  vector<fs::path> expected_parts(expected_canonical_tar.begin(), expected_canonical_tar.end());
+  if (suffix.size() > expected_parts.size()) return false;
+  return std::equal(suffix.rbegin(), suffix.rend(), expected_parts.rbegin());
+}
+
 int runMultiFrame(const vector<string>& args, const fs::path& executable)
 {
   g_report.setMode("multi-frame");
@@ -3987,7 +4340,8 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
 
   }
   if (options.diagnostics_enabled) metadata_paths.push_back(diagnostics_dir / "manifest.opencorr-diagnostics.json");
-  OutputSession output_session(output_dir, runContract(executable, ref_path, entries, subset_radius, grid_space, options),
+  const Json contract = runContract(executable, ref_path, entries, subset_radius, grid_space, options);
+  OutputSession output_session(output_dir, contract,
                                std::move(output_specs), metadata_paths, tar_list_path,
                                options.durability, options.repair);
   if (output_session.repairedFiles())
@@ -4005,9 +4359,10 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     for (size_t i = 0; i < prior_frames.size(); ++i)
     {
       const auto& frame = prior_frames[i];
+      const fs::path expected_tar(contract.at("targets")[i].at("input").at("path").get<string>());
       if (frame.output_name != entries[i].output_name
           || frame.file_name != makeOutputPath("", entries[i].output_name, options.output_format).string()
-          || fs::canonical(frame.tar_path) != fs::canonical(entries[i].tar_path)
+          || !rawManifestTarMatches(frame.tar_path, expected_tar)
           || frame.rows != output_rows)
         throw runtime_error("existing raw manifest does not describe the requested frames");
     }
@@ -4144,6 +4499,7 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
 	  // A buffer is writable only between acquire() and submit(). After submit it is
 	  // published and remains immutable until writer/history references are released.
 	  PoiBufferPool poi_buffer_pool;
+	  ProcessFrameScratch frame_scratch;
 	  PoiBuffer poi_queue = poi_buffer_pool.acquire();
 	  PoiBuffer prev_results;
 	  PoiBuffer prev_prev_results;
@@ -4260,7 +4616,7 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
 	                      attempted_skip_fftcc, options.poi_fallback,
 	                      options.temporal_extrapolation,
 	                      static_cast<float>(subset_radius),
-	                      fallback_threshold, &process_stats))
+	                      fallback_threshold, &process_stats, &frame_scratch))
 	    {
 	      return 1;
 	    }

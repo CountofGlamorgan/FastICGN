@@ -160,10 +160,22 @@ def read_csv_frame(path: str | Path) -> np.ndarray:
     the wrong number of fields or is not numeric (a ``#`` line included), x/y
     are not integers or do not fit int32, or the header starts with a BOM.
     """
+    names, data = read_csv_frame_data(path)
+    records = np.empty(len(data), dtype=CSV_RECORD_DTYPE)
+    for field in CSV_RECORD_DTYPE.names:
+        records[field] = data[:, names.index(field)] if field in names else np.nan
+    return records
+
+
+def read_csv_frame_data(path: str | Path) -> tuple[list[str], np.ndarray]:
+    """Read validated numeric columns and preserve the header (including absent gradients)."""
     path = Path(path)
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        header = handle.readline()
-        body = handle.read()
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            header = handle.readline()
+            body = handle.read()
+    except UnicodeError as exc:
+        raise CsvFormatError(f"{path}: {exc}") from exc
     if header.startswith("﻿"):
         raise CsvFormatError(
             f"{path}: the header starts with a UTF-8 byte-order mark (BOM); the binary never "
@@ -174,7 +186,7 @@ def read_csv_frame(path: str | Path) -> np.ndarray:
     if missing:
         raise CsvFormatError(f"{path}: header lacks column(s) {missing}: {header.strip()!r}")
     if not body.strip():
-        return np.zeros(0, dtype=CSV_RECORD_DTYPE)
+        return names, np.empty((0, len(names)), dtype=np.float64)
     try:
         # comments=None: a line starting with '#' is malformed, not skipped silently.
         data = np.loadtxt(io.StringIO(body), delimiter=",", dtype=np.float64, ndmin=2,
@@ -185,22 +197,14 @@ def read_csv_frame(path: str | Path) -> np.ndarray:
         raise CsvFormatError(
             f"{path}: rows have {data.shape[1]} fields, the header names {len(names)}"
         )
-    records = np.zeros(data.shape[0], dtype=CSV_RECORD_DTYPE)
-    for field in CSV_RECORD_DTYPE.names:
-        if field not in names:
-            records[field] = np.nan
-            continue
+    for field in ("x", "y"):
         column = data[:, names.index(field)]
-        if field in ("x", "y"):
-            if not np.all(np.isfinite(column)) or not np.all(column == np.round(column)):
-                raise CsvFormatError(f"{path}: column {field} must hold integers")
-            limits = np.iinfo(np.int32)
-            if column.size and (column.min() < limits.min or column.max() > limits.max):
-                raise CsvFormatError(f"{path}: column {field} holds values outside the int32 range")
-            records[field] = column.astype(np.int32)
-        else:
-            records[field] = column
-    return records
+        if not np.all(np.isfinite(column)) or not np.all(column == np.round(column)):
+            raise CsvFormatError(f"{path}: column {field} must hold integers")
+        limits = np.iinfo(np.int32)
+        if column.size and (column.min() < limits.min or column.max() > limits.max):
+            raise CsvFormatError(f"{path}: column {field} holds values outside the int32 range")
+    return names, data
 
 
 def frame_number(path: str | Path) -> int | None:
@@ -461,13 +465,13 @@ def run_status(output_dir: str | Path) -> dict:
     status["intents"] = len(intents)
 
     frames = status["frames"]
-    expected_names: set[str] = set()
+    ordered_names: list[str] = []
     for target in targets:
         name = target.get("file") if isinstance(target, dict) else None
         if not isinstance(name, str):
             problems.append(f"contract target without a file name: {target!r}")
             continue
-        expected_names.add(name)
+        ordered_names.append(name)
         frames["expected"] += 1
         path = root / name
         if not path.is_file():
@@ -489,6 +493,8 @@ def run_status(output_dir: str | Path) -> dict:
                        ("rows x 36 differs from the size", "rows_mismatch")):
         if frames[key]:
             problems.append(f"{len(frames[key])} frame file(s) {label}: {frames[key][:5]}")
+
+    expected_names = set(ordered_names)
 
     # --diagnostics (review 2026-10-04 R7): the binary writes one
     # <frame stem>.diagnostics.csv per target plus a diagnostics manifest into
@@ -542,17 +548,20 @@ def run_status(output_dir: str | Path) -> dict:
         if manifest_file.is_file():
             try:
                 manifest = read_manifest(manifest_file)
-                listed = [frame.get("file") or frame.get("output_name") for frame in manifest["frames"]]
+                listed = [(frame.get("file") or frame.get("output_name")) if isinstance(frame, dict) else None
+                          for frame in manifest["frames"]]
                 manifest_status["frames"] = len(listed)
-                manifest_status["matches_targets"] = sorted(listed) == sorted(expected_names)
+                manifest_status["matches_targets"] = (
+                    listed == ordered_names and len(ordered_names) == len(expected_names)
+                )
             except (OSError, ValueError) as exc:
                 problems.append(f"raw manifest unreadable: {exc}")
         if not manifest_status["present"]:
             problems.append("raw manifest is missing")
         elif manifest_status["frames"] is not None and not manifest_status["matches_targets"]:
             problems.append(
-                f"raw manifest lists {manifest_status['frames']} frames, the contract "
-                f"{len(expected_names)}"
+                f"raw manifest entries must match unique contract targets in order "
+                f"({manifest_status['frames']} manifest entries, {len(ordered_names)} expected)"
             )
         status["manifest"] = manifest_status
 

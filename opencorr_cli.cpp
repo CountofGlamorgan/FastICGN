@@ -54,15 +54,31 @@ int main(int argc, char* argv[])
 
     for (int i = 6; i < argc; i++) {
         string arg = argv[i];
-        if (arg == "--line" && i + 1 < argc) {
+        if (arg == "--line") {
+            if (i + 1 >= argc) {
+                cerr << "Error: --line requires a comma-separated list of row indices" << endl;
+                return 1;
+            }
             string val = argv[++i];
             stringstream ss(val);
             string token;
             while (getline(ss, token, ',')) {
                 line_ys.push_back(atoi(token.c_str()));
             }
-        } else if (arg == "--threads" && i + 1 < argc) {
+        } else if (arg == "--threads") {
+            if (i + 1 >= argc) {
+                cerr << "Error: --threads requires an integer value" << endl;
+                return 1;
+            }
             num_threads = atoi(argv[++i]);
+        } else {
+            cerr << "Error: unrecognized option '" << arg << "'." << endl;
+            cerr << "Hint: opencorr_cli_cpu is the 8-bit upstream reference CLI; "
+                 << "use opencorr_cli_cuda_mvp (CUDA or cpu-only build) for high-bit-depth "
+                 << "(--input-depth/--input-align) and extended options." << endl;
+            cerr << "Usage: opencorr_cli <ref_image> <tar_image> <subset_radius> <grid_space> <output_csv>" << endl;
+            cerr << "       [--line y1,y2] [--threads N]" << endl;
+            return 1;
         }
     }
 
@@ -136,6 +152,8 @@ int main(int argc, char* argv[])
     ofstream out(output_path);
     if (!out.is_open()) {
         cerr << "Error: cannot open output file " << output_path << endl;
+        delete fftcc;
+        delete icgn;
         return 1;
     }
 
@@ -144,8 +162,16 @@ int main(int argc, char* argv[])
         out << poi.x << "," << poi.y << ","
             << poi.deformation.u << "," << poi.deformation.v << ","
             << poi.result.zncc << endl;
+        if (!out) break;
     }
+    out.flush();
     out.close();
+    if (!out.good()) {
+        cerr << "Error: failed to write output file " << output_path << endl;
+        delete fftcc;
+        delete icgn;
+        return 1;
+    }
 
     cerr << "Results saved to " << output_path << endl;
     cerr << "Total time: " << (t2 - t0) << " sec" << endl;

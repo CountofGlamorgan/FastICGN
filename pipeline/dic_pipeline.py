@@ -1368,14 +1368,48 @@ def saturation_report(saturated, container_bit_depth: int | None, pixel_max: int
     }
 
 
-def image_container_bit_depth(image, pixels) -> int:
-    """Keep 16-bit grayscale PNG storage distinct from Pillow's decoded dtype."""
-    # Older Pillow decodes 16-bit grayscale PNG as mode I / int32. PNG has
-    # no 32-bit integer samples; the same mode in a TIFF really can be 32-bit.
-    # Use the detected format, not the filename or the observed pixel maximum.
-    if image.format == "PNG" and image.mode == "I":
+def stored_sample_depth(image):
+    """Stored bits per sample, read before Pillow converts 16-bit colour to uint8.
+
+    PNG: IHDR bit depth (with mode 'I' -> 16 fallback when fp is unavailable,
+    because older Pillow decodes 16-bit grayscale PNG as mode I / int32 and PNG
+    has no 32-bit integer samples). TIFF: BitsPerSample (tag 258). Other: None.
+    """
+    if image.format == "TIFF":
+        bits = image.tag_v2.get(258)
+        if isinstance(bits, int):
+            return bits
+        return max(bits) if bits else None
+    if image.format != "PNG":
+        return None
+    stream = getattr(image, "fp", None)
+    if stream is not None:
+        position = stream.tell()
+        try:
+            stream.seek(24)  # signature + IHDR length/type + width/height
+            raw = stream.read(1)
+            if raw:
+                return raw[0]
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.seek(position)
+            except OSError:
+                pass
+    if image.mode == "I":
         return 16
-    return int(pixels.dtype.itemsize * 8)
+    return None
+
+
+def container_depth(image_format: str | None, stored: int | None, decoded: int) -> int:
+    """The file's depth: PNG as stored (keeps 16-bit grayscale PNG at 16 even
+    when older Pillow decodes it as int32); TIFF as stored only when that is
+    deeper than the decoded array (16-bit colour previewed as uint8), else as
+    decoded."""
+    if not stored:
+        return decoded
+    return stored if image_format == "PNG" else max(stored, decoded)
 
 
 def probe_input_saturation(image_path: str, effective_depth: str,
@@ -1397,13 +1431,17 @@ def probe_input_saturation(image_path: str, effective_depth: str,
         from PIL import Image
 
         with Image.open(image_path) as image:
-            if len(image.getbands()) > 1:
+            image_format, stored = image.format, stored_sample_depth(image)
+            color = len(image.getbands()) > 1
+            if color:
                 image = image.convert("L")
             pixels = np.asarray(image)
-            bit_depth = image_container_bit_depth(image, pixels)
         if pixels.size == 0:
             return probe
-        probe["container_bit_depth"] = bit_depth
+        probe["container_bit_depth"] = container_depth(
+            image_format, stored, int(pixels.dtype.itemsize * 8))
+        if color and probe["container_bit_depth"] > 8 and effective_depth != "8":
+            return probe
         if effective_depth == "8" and pixels.dtype.itemsize > 1:
             pixels = pixels.astype(np.uint64) >> 8
         probe["pixel_max"] = int(np.max(pixels))
@@ -1530,10 +1568,7 @@ def collect_frame_stats(frame_dir: Path, output_format: str = "csv") -> dict:
 
     for frame_file in frame_files:
         try:
-            data = np.loadtxt(frame_file, delimiter=",", skiprows=1, dtype=np.float64)
-            data = np.atleast_2d(data)
-            if data.shape[1] < 5:
-                raise ValueError("frame CSV has fewer than 5 columns")
+            data = _load_cod_frame(frame_file, False)
         except Exception:
             read_errors += 1
             continue
@@ -1541,12 +1576,13 @@ def collect_frame_stats(frame_dir: Path, output_format: str = "csv") -> dict:
         rows = int(data.shape[0])
         row_counts.append(rows)
         total_count += rows
-        # 与 binary FrameQa / raw manifest 同口径：有效性只由 finite zncc>=0 定义。
-        # 若要统计位移本身，调用方仍须额外过滤 finite(u,v)。
-        valid = np.isfinite(data[:, 4]) & (data[:, 4] >= 0)
-        valid_count += int(np.count_nonzero(valid))
-        if np.any(valid):
-            valid_zncc.append(data[valid, 4])
+        if rows:
+            # 与 binary FrameQa / raw manifest 同口径：有效性只由 finite zncc>=0 定义。
+            # 若要统计位移本身，调用方仍须额外过滤 finite(u,v)。
+            valid = np.isfinite(data[:, 4]) & (data[:, 4] >= 0)
+            valid_count += int(np.count_nonzero(valid))
+            if np.any(valid):
+                valid_zncc.append(data[valid, 4])
 
     poi_per_frame = unique_mode(row_counts)
 
@@ -2006,12 +2042,14 @@ def probe_image(image_path: str) -> dict:
     with Image.open(image_path) as image:
         width, height = image.size
         mode = image.mode
+        image_format, stored = image.format, stored_sample_depth(image)
         pixels = np.asarray(image)
-        bit_depth = image_container_bit_depth(image, pixels)
     if pixels.size == 0:
         raise ValueError("image has no pixels")
 
     unsigned = pixels.astype(np.uint64, copy=False)
+    bit_depth = container_depth(image_format, stored, int(pixels.dtype.itemsize * 8))
+    truncated = bit_depth > 8 and pixels.dtype.itemsize == 1
     low_4_bits_all_zero = bool(
         bit_depth > 8 and np.all(np.bitwise_and(unsigned, 0xF) == 0)
     )
@@ -2022,9 +2060,9 @@ def probe_image(image_path: str) -> dict:
         "pillow_mode": mode,
         "dtype": str(pixels.dtype),
         "container_bit_depth": bit_depth,
-        "pixel_min": int(np.min(pixels)),
-        "pixel_max": int(np.max(pixels)),
-        "low_4_bits_all_zero": low_4_bits_all_zero,
+        "pixel_min": None if truncated else int(np.min(pixels)),
+        "pixel_max": None if truncated else int(np.max(pixels)),
+        "low_4_bits_all_zero": None if truncated else low_4_bits_all_zero,
     }
 
 
@@ -2038,6 +2076,10 @@ def recommend_input_mode(image_probe: dict) -> dict:
     if bit_depth <= 8:
         depth, align = "8", None
         reason = "8-bit container"
+    elif pixel_max is None:
+        depth, align = "16", None
+        reason = f"{bit_depth}-bit stored samples; the 8-bit colour preview does not preserve the low bits"
+        limitations.append("the preview cannot determine whether 12-bit camera data is packed in this container")
     elif pixel_max <= 4095:
         depth, align = "12", "right"
         reason = "uint16 container with observed max <= 4095"
@@ -2532,6 +2574,11 @@ def build_dry_run(args: argparse.Namespace) -> dict:
                     "image_too_narrow_for_subset",
                     f"image width {width} leaves no POI after binary margin {margin}", event_name,
                 ))
+            if not cod_mode and height <= 2 * margin:
+                errors.append(_issue(
+                    "image_too_short_for_subset",
+                    f"image height {height} leaves no POI row after binary margin {margin}", event_name,
+                ))
             if interface is not None and not 0 <= interface["interface_y"] < height:
                 origin = (
                     f"--interface-y {interface['interface_y']}"
@@ -2576,8 +2623,11 @@ def build_dry_run(args: argparse.Namespace) -> dict:
                     )
                     errors.append(_issue(
                         "input_depth_truncates_container",
-                        f"the first frame is a {container}-bit container ({probe.get('dtype')}, max "
-                        f"{probe.get('pixel_max')}) but would be read as 8-bit"
+                        f"the first frame is a {container}-bit container ("
+                        + (f"{probe.get('dtype')}, max {probe.get('pixel_max')}"
+                           if probe.get("pixel_max") is not None
+                           else f"previewed as {probe.get('dtype')}, native max unknown")
+                        + ") but would be read as 8-bit"
                         + ("" if args.input_depth else " (the default --input-depth 8)")
                         + f", which keeps only its high bits; the probe recommends {suggestion} "
                         f"({recommendation['reason']}; MCP: {mcp_form}). --strict refuses this; "
@@ -2740,15 +2790,51 @@ def build_dry_run(args: argparse.Namespace) -> dict:
     }
 
 
+def _load_cod_frame(path: Path, validate_csv: bool):
+    import warnings
+    import numpy as np
+
+    if not validate_csv:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            data = np.loadtxt(path, delimiter=",", skiprows=1, dtype=np.float64, ndmin=2)
+        if data.size == 0:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                header = handle.readline().strip()
+            if not header:
+                raise ValueError(f"{path} is empty (missing header)")
+            ncols = len(header.split(","))
+            if ncols < 5:
+                raise ValueError("frame CSV has fewer than 5 columns")
+            return np.empty((0, ncols), dtype=np.float64)
+        if data.shape[1] < 5:
+            raise ValueError("frame CSV has fewer than 5 columns")
+        return data
+
+    from fasticgn_io import read_csv_frame_data
+
+    names, data = read_csv_frame_data(path)
+    fields = ["x", "y", "u", "v", "zncc"]
+    if "uy" in names:
+        fields.append("uy")
+    columns = data[:, [names.index(field) for field in fields]]
+    # A non-finite quality score cannot establish a valid measurement.
+    columns[~np.isfinite(columns[:, 4]), 4] = np.nan
+    return columns
+
+
 def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
                   roi_cols: tuple[int, int] | None,
                   cod_method: str = "naive",
-                  diagnostics: dict | None = None) -> tuple:
+                  diagnostics: dict | None = None, *, validate_csv: bool = False,
+                  collect_stats: bool = False) -> tuple:
     """从 frame CSV 提取 COD 数据。
 
     ``diagnostics``（可选 dict）只读地收集结果自检要用的量：每条测线在帧数据里
     的行数、读不了的帧数、x 网格（像素）以及两条测线的 u 矩阵（给 naive 对照值）。
-    它不参与、也不改变任何计算。
+    当 ``collect_stats=True`` 时，在同一遍读取中顺带汇总 ``collect_frame_stats``
+    所需的逐帧统计存入 ``diagnostics["frame_stats"]``，避免 COD + ``--json-summary``
+    二次解析全部 frame CSV。它不参与、也不改变任何计算。
 
     cod_method:
       "naive"（默认，2026-10-05 起；2026-07-09 以前也是）— 直接 (u_L0 − u_L1) 不外推。
@@ -2774,38 +2860,40 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
     if not frame_files:
         return None, None, None, None
 
-    # 从第一帧获取 x 网格
-    first_data = np.atleast_2d(
-        np.loadtxt(frame_files[0][1], delimiter=",", skiprows=1, dtype=np.float64)
-    )
-    all_xs = np.sort(np.unique(first_data[:, 0].astype(int)))
-
-    # 应用 ROI 列限制
-    if roi_cols:
-        all_xs = all_xs[(all_xs >= roi_cols[0]) & (all_xs <= roi_cols[1])]
-
-    n_cols = len(all_xs)
-    x_to_idx = {int(x): i for i, x in enumerate(all_xs)}
-
     n_frames = len(frame_files)
-    u_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
-    u_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+    all_xs = None
+    x_to_idx: dict[int, int] = {}
+    u_l0_all = None
+    u_l1_all = None
     # ∂u/∂y 梯度（fillboundary 外推用）
-    uy_l0_all = np.zeros((n_frames, n_cols), dtype=np.float64)
-    uy_l1_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+    uy_l0_all = None
+    uy_l1_all = None
     frame_numbers = []
     line_rows_l0 = 0
     line_rows_l1 = 0
     unreadable_frames = 0
+    row_counts: list[int] = []
+    valid_count = 0
+    total_count = 0
+    valid_zncc: list = []
 
     for fi, (frame_no, fpath) in enumerate(frame_files):
         frame_numbers.append(frame_no)
         try:
-            data = np.loadtxt(fpath, delimiter=",", skiprows=1, dtype=np.float64)
-        except Exception:
+            data = _load_cod_frame(fpath, validate_csv)
+        except (ValueError, OSError):
+            if validate_csv:
+                raise
             unreadable_frames += 1
             continue
-        data = np.atleast_2d(data)
+
+        rows = int(data.shape[0])
+        if collect_stats:
+            row_counts.append(rows)
+            total_count += rows
+        # A readable header-only frame contributes no positions.
+        if not data.size:
+            continue
 
         # 第 5 列 = uy (∂u/∂y)，来自 9 列输出。缺列时不补零，直接报错。
         if data.shape[1] <= 5:
@@ -2817,30 +2905,56 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
                     "emits uy, or pass --cod-method naive to accept the un-extrapolated "
                     "difference explicitly.",
                 )
-            uy_col = np.zeros(data.shape[0], dtype=np.float64)
+            uy_col = np.zeros(rows, dtype=np.float64)
         else:
             uy_col = data[:, 5]
 
-        y_col = data[:, 1].astype(int)
         x_col = data[:, 0].astype(int)
+        if all_xs is None:
+            all_xs = np.sort(np.unique(x_col))
+            # 应用 ROI 列限制
+            if roi_cols:
+                all_xs = all_xs[(all_xs >= roi_cols[0]) & (all_xs <= roi_cols[1])]
+            n_cols = len(all_xs)
+            x_to_idx = {int(x): i for i, x in enumerate(all_xs)}
+            u_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+            u_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+            uy_l0_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+            uy_l1_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+
+        y_col = data[:, 1].astype(int)
         u_col = data[:, 2]
         zncc_col = data[:, 4]
+        # 与 binary FrameQa / collect_frame_stats / validate_csv 同口径：finite(zncc) & zncc >= 0。
+        valid_zncc_mask = np.isfinite(zncc_col) & (zncc_col >= 0)
+        if collect_stats:
+            valid_count += int(np.count_nonzero(valid_zncc_mask))
+            if np.any(valid_zncc_mask):
+                valid_zncc.append(zncc_col[valid_zncc_mask])
+
         line_rows_l0 += int(np.count_nonzero(y_col == l0_y))
         line_rows_l1 += int(np.count_nonzero(y_col == l1_y))
 
-        mask_l0 = (y_col == l0_y) & (zncc_col >= 0)
+        mask_l0 = (y_col == l0_y) & valid_zncc_mask
         for x, u, uy in zip(x_col[mask_l0], u_col[mask_l0], uy_col[mask_l0]):
             idx = x_to_idx.get(int(x))
             if idx is not None:
                 u_l0_all[fi, idx] = u
                 uy_l0_all[fi, idx] = uy
 
-        mask_l1 = (y_col == l1_y) & (zncc_col >= 0)
+        mask_l1 = (y_col == l1_y) & valid_zncc_mask
         for x, u, uy in zip(x_col[mask_l1], u_col[mask_l1], uy_col[mask_l1]):
             idx = x_to_idx.get(int(x))
             if idx is not None:
                 u_l1_all[fi, idx] = u
                 uy_l1_all[fi, idx] = uy
+
+    if all_xs is None:
+        all_xs = np.array([], dtype=int)
+        u_l0_all = np.full((n_frames, 0), np.nan, dtype=np.float64)
+        u_l1_all = np.full((n_frames, 0), np.nan, dtype=np.float64)
+        uy_l0_all = np.zeros((n_frames, 0), dtype=np.float64)
+        uy_l1_all = np.zeros((n_frames, 0), dtype=np.float64)
 
     if cod_method == "fillboundary":
         # 界面 y0 取两测线中点；两侧 u 沿 ∂u/∂y 外推到界面再做差 (Eq.3)
@@ -2865,6 +2979,18 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
             "u_l0": u_l0_all,
             "u_l1": u_l1_all,
         })
+        if collect_stats:
+            diagnostics["frame_stats"] = {
+                "frames": n_frames,
+                "poi_per_frame": unique_mode(row_counts),
+                "poi_per_frame_min": min(row_counts) if row_counts else None,
+                "poi_per_frame_max": max(row_counts) if row_counts else None,
+                "valid_ratio": (valid_count / total_count) if total_count else None,
+                "zncc_median": (
+                    float(np.median(np.concatenate(valid_zncc))) if valid_zncc else None
+                ),
+                "frame_read_errors": unreadable_frames,
+            }
 
     return cod_um, x_mm, frame_numbers, gauge_mm
 
@@ -3109,12 +3235,15 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
             cod_um, x_mm, frame_numbers, gauge_mm = aggregate_cod(
                 frame_dir, l0_y, l1_y, args.cal, roi_cols, args.cod_method,
                 diagnostics=cod_diagnostics,
+                collect_stats=bool(args.json_summary),
             )
         except CodAggregationError as exc:
             cod_error = exc
 
     if args.json_summary:
-        stats = collect_frame_stats(frame_dir, getattr(args, "output_format", "csv"))
+        stats = cod_diagnostics.get("frame_stats")
+        if stats is None:
+            stats = collect_frame_stats(frame_dir, getattr(args, "output_format", "csv"))
         for key in (
             "frames", "poi_per_frame", "poi_per_frame_min", "poi_per_frame_max",
             "valid_ratio", "zncc_median",
@@ -3162,13 +3291,6 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
         result["cod_stats"] = cod_stats
     cod_empty = cod_stats is not None and cod_stats["rows"] == 0
 
-    # 清理中间文件（只有 COD 模式才有“中间”文件可清；全场模式产物就是它们）。
-    # 默认模式与 638ad18 一样删掉，COD 为空也删：留着的帧目录带着 ledger，改了
-    # 参数往同一 --output-dir 重跑时 binary 会拒绝（review 2026-10-04 R1）。
-    # --keep-frames 总是保留；--strict 在 COD 为空时原地保留，便于诊断。
-    if cod_mode and not args.keep_frames and not (strict and cod_empty):
-        shutil.rmtree(frame_dir, ignore_errors=True)
-
     elapsed = time.time() - t0
     if not cod_mode:
         frames = sorted(frame_dir.glob("frame_*.*"))
@@ -3188,6 +3310,9 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
 
     # Step 3: 写 CSV（临时文件 + 原子 rename）
     publish_cod_csv(output_csv, cod_um, x_mm, frame_numbers)
+    # The retained frames and ledger are the recovery path if publication fails.
+    if not args.keep_frames and not (strict and cod_empty):
+        shutil.rmtree(frame_dir, ignore_errors=True)
     result["_cod_written"] = str(output_csv.resolve())
     result["_legacy_ok"] = True
     result["ok"] = True

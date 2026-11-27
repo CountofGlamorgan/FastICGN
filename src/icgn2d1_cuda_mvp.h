@@ -11,6 +11,7 @@
 #ifndef OPENCORR_ICGN2D1_CUDA_MVP_H_
 #define OPENCORR_ICGN2D1_CUDA_MVP_H_
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -120,6 +121,22 @@ public:
   void adoptPreparedTar(const ICGN2D1CudaMvp& donor);
   void setIterationKernelMode(ICGN2D1IterationKernelMode mode);
   void compute(std::vector<POI2D>& poi_queue);
+  // Fast path for fixed-grid multi-frame callers whose poi_queue coordinates
+  // match the layout already prepared by prepareRef(poi_queue) or a prior
+  // compute(). Skips per-frame layout staging and memcmp; returns false
+  // without mutating poi_queue when no matching prepared layout is resident.
+  bool computePreparedLayout(std::vector<POI2D>& poi_queue);
+  // Like computePreparedLayout(), but fills each device's pinned input seed
+  // parameters (u, ux, uy, v, vx, vy) via fill_seeds(start, count, dst_p0,
+  // stride_floats), avoiding an intermediate full-POI2D write/read pass on
+  // the host. Caller guarantees poi_queue already holds the prepared
+  // template's invariant fields (x, y, zero second-order terms, strain,
+  // result.feature). Returns false when no matching prepared layout is
+  // resident (or in CPU-only builds).
+  using PreparedLayoutSeedFillFn =
+      std::function<void(int start, int count, float* dst_p0, size_t stride_floats)>;
+  bool computePreparedLayoutSeeded(std::vector<POI2D>& poi_queue,
+                                   const PreparedLayoutSeedFillFn& fill_seeds);
   // review-2026-09-02 §3.2: compute a queue whose entries are copies of the
   // donor's prepared-queue POIs (keyed by donor_indices), gathering the
   // donor's resident per-POI precompute (zero-mean reference subset, norm,

@@ -33,8 +33,8 @@ bash smoke/selfcheck.sh
 
 ## 构建与运行
 
-见英文 README 的 Requirements / Build / Quickstart 三节。四个 CMake preset：
-`cuda-release`（生产配置）、`cuda-tests`、`cuda-fftw`、`cpu-only`。
+见英文 README 的 Requirements / Build / Quickstart 三节。五个 CMake preset：
+`cuda-release`（生产配置，`sm_89`）、`cuda-portable`（多代 GPU 便携发布，`sm_75;80;86;89;90`）、`cuda-tests`、`cuda-fftw`、`cpu-only`。
 
 两种使用方式：
 

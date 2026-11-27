@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.18)
 # The project/target/binary names stay opencorr_gpu_mvp / opencorr_cli_cuda_mvp:
 # deployment paths and scripts depend on them. FastICGN is the public name.
 project(opencorr_gpu_mvp
-  VERSION 1.2.0
+  VERSION 1.0.0
   DESCRIPTION "FastICGN: GPU-accelerated 2D digital image correlation built on OpenCorr"
   LANGUAGES CXX)
 
@@ -340,9 +340,14 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
   else()
     set(OPENCORR_GPU_MVP_TEST_FFTW 0)
   endif()
+  set(OPENCORR_CLI_INTERFACE_CPU_REF_ARGS)
+  if(TARGET opencorr_cli_cpu)
+    set(OPENCORR_CLI_INTERFACE_CPU_REF_ARGS --cpu-ref-binary $<TARGET_FILE:opencorr_cli_cpu>)
+  endif()
   add_test(NAME cli_interface
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/test_cli_interface.py
       --binary $<TARGET_FILE:opencorr_cli_cuda_mvp> --fault-lib $<TARGET_FILE:io_faults>
+      ${OPENCORR_CLI_INTERFACE_CPU_REF_ARGS}
       --expect-version ${OPENCORR_GPU_MVP_VERSION}
       --expect-backend ${OPENCORR_GPU_MVP_TEST_BACKEND}
       --expect-fftw ${OPENCORR_GPU_MVP_TEST_FFTW})

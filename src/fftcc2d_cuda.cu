@@ -51,8 +51,11 @@ constexpr int kMinChunkPois = 4096;
 constexpr int kMaxChunkPois = 1 << 20;
 constexpr int kSmallBatchQuantumThreshold = 4096;
 constexpr int kSmallBatchQuantum = 256;
-constexpr std::size_t kMaxCachedPlans = 16;
+constexpr int kLargeBatchQuantum = 1024;
+constexpr std::size_t kMaxCachedPlans = 32;
 constexpr int kThreadsPerBlock = 256;
+constexpr int kArgmaxWarpBlockSize = 128;
+constexpr int kArgmaxWarpsPerBlock = kArgmaxWarpBlockSize / 32;
 
 struct FftccPoiGeom
 {
@@ -112,8 +115,15 @@ struct CudaBuffers
   int* h_slots = nullptr;
   FftccPoiOut* h_out = nullptr;
 
-  std::map<int, cufftHandle> r2c_plans;
-  std::map<int, cufftHandle> c2r_plans;
+  struct CachedPlan
+  {
+    cufftHandle handle = 0;
+    std::uint64_t last_used = 0;
+  };
+  std::map<int, CachedPlan> r2c_plans;
+  std::map<int, CachedPlan> c2r_plans;
+  std::uint64_t plan_lru_clock = 0;
+  std::vector<float> h_img_staging;
 };
 
 struct RegistryEntry
@@ -185,10 +195,10 @@ void freeBuffer(T*& ptr)
   }
 }
 
-// Extract zero-mean subsets for one batch of POIs (one thread per POI,
-// serial accumulation in the CPU path's r-then-c order).  Out-of-bounds POIs
-// write a zeroed subset with norm 0 and valid 0; their downstream outputs are
-// marked not-computed and never written back to the host queue.
+// Extract zero-mean subsets for one batch of POIs using one warp per POI so
+// global writes to subsets[] are fully coalesced (32 consecutive floats per
+// warp transaction).  Subsets with subset_size <= 256 (e.g., 14x14 = 196)
+// hold their samples in per-lane registers and write subsets[] only once.
 __global__ void fftccExtractSubsetKernel(const float* __restrict__ img, int img_width,
                                          int check_width, int check_height,
                                          const FftccPoiGeom* __restrict__ geom, int count,
@@ -198,7 +208,11 @@ __global__ void fftccExtractSubsetKernel(const float* __restrict__ img, int img_
                                          float* __restrict__ norms,
                                          int* __restrict__ valid)
 {
-  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr unsigned kFullWarp = 0xffffffffu;
+  constexpr int kRegSlots = 8;
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int b = blockIdx.x * kArgmaxWarpsPerBlock + warp_id;
   if (b >= count)
   {
     return;
@@ -212,36 +226,117 @@ __global__ void fftccExtractSubsetKernel(const float* __restrict__ img, int img_
 
   if (cx < rx || cx >= check_width - rx || cy < ry || cy >= check_height - ry)
   {
-    for (int i = 0; i < subset_size; ++i)
+    for (int i = lane; i < subset_size; i += 32)
     {
       subset[i] = 0.f;
     }
-    norms[b] = 0.f;
-    valid[b] = 0;
+    if (lane == 0)
+    {
+      norms[b] = 0.f;
+      valid[b] = 0;
+    }
     return;
   }
 
-  float mean = 0.f;
-  for (int r = 0; r < sh; ++r)
+  const int base_x = cx - rx;
+  const int base_y = cy - ry;
+  const int lane_x0 = lane % sw;
+  const int lane_y0 = lane / sw;
+  const int step_x = 32 % sw;
+  const int step_y = 32 / sw;
+
+  float sum_local = 0.f;
+  if (subset_size <= 32 * kRegSlots)
   {
-    const float* row = img + static_cast<std::size_t>(cy + r - ry) * img_width + (cx - rx);
-    for (int c = 0; c < sw; ++c)
+    float vals[kRegSlots];
+    int cur_x = lane_x0;
+    int cur_y = lane_y0;
+#pragma unroll
+    for (int s = 0; s < kRegSlots; ++s)
     {
-      const float value = row[c];
-      subset[r * sw + c] = value;
-      mean += value;
+      const int idx = lane + s * 32;
+      if (idx < subset_size)
+      {
+        const float value = img[static_cast<std::size_t>(base_y + cur_y) * img_width + (base_x + cur_x)];
+        vals[s] = value;
+        sum_local += value;
+        cur_x += step_x;
+        cur_y += step_y;
+        if (cur_x >= sw)
+        {
+          cur_x -= sw;
+          cur_y += 1;
+        }
+      }
+    }
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+      sum_local += __shfl_down_sync(kFullWarp, sum_local, offset);
+    }
+    const float mean = __shfl_sync(kFullWarp, sum_local, 0) / static_cast<float>(subset_size);
+
+    float norm_local = 0.f;
+#pragma unroll
+    for (int s = 0; s < kRegSlots; ++s)
+    {
+      const int idx = lane + s * 32;
+      if (idx < subset_size)
+      {
+        const float centered = vals[s] - mean;
+        subset[idx] = centered;
+        norm_local += centered * centered;
+      }
+    }
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+      norm_local += __shfl_down_sync(kFullWarp, norm_local, offset);
+    }
+    if (lane == 0)
+    {
+      norms[b] = norm_local;
+      valid[b] = 1;
     }
   }
-  mean /= subset_size;
-
-  float norm = 0.f;
-  for (int i = 0; i < subset_size; ++i)
+  else
   {
-    subset[i] -= mean;
-    norm += subset[i] * subset[i];
+    int cur_x = lane_x0;
+    int cur_y = lane_y0;
+    for (int idx = lane; idx < subset_size; idx += 32)
+    {
+      const float value = img[static_cast<std::size_t>(base_y + cur_y) * img_width + (base_x + cur_x)];
+      subset[idx] = value;
+      sum_local += value;
+      cur_x += step_x;
+      cur_y += step_y;
+      if (cur_x >= sw)
+      {
+        cur_x -= sw;
+        cur_y += 1;
+      }
+    }
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+      sum_local += __shfl_down_sync(kFullWarp, sum_local, offset);
+    }
+    const float mean = __shfl_sync(kFullWarp, sum_local, 0) / static_cast<float>(subset_size);
+
+    float norm_local = 0.f;
+    for (int idx = lane; idx < subset_size; idx += 32)
+    {
+      const float centered = subset[idx] - mean;
+      subset[idx] = centered;
+      norm_local += centered * centered;
+    }
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+      norm_local += __shfl_down_sync(kFullWarp, norm_local, offset);
+    }
+    if (lane == 0)
+    {
+      norms[b] = norm_local;
+      valid[b] = 1;
+    }
   }
-  norms[b] = norm;
-  valid[b] = 1;
 }
 
 // zncc_freq = conj(ref_freq) * tar_freq, written back over tar_freq.  The ref
@@ -268,9 +363,11 @@ __global__ void fftccConjMultiplyKernel(const cufftComplex* __restrict__ ref_fre
   }
 }
 
-// Argmax with the CPU path's exact tie semantics: scan from index 0, strict
-// '>', so the lowest index wins ties; initial sentinel -2 matches the CPU
-// class.  One thread per POI, serial scan — deterministic by construction.
+// Argmax with the CPU path's exact tie semantics: strict '>' with lowest
+// linear index winning ties; initial sentinel -2 matches the CPU class.
+// One warp per POI reads zncc_map coalesced and reduces (value, index) via
+// warp shuffles with an associative/commutative lowest-index tie-breaker,
+// producing bit-identical results to the serial scan for all floats and NaNs.
 __global__ void fftccArgmaxKernel(const float* __restrict__ zncc_map,
                                   const FftccPoiGeom* __restrict__ geom, int count,
                                   int rx, int ry, int sw, int sh,
@@ -281,37 +378,61 @@ __global__ void fftccArgmaxKernel(const float* __restrict__ zncc_map,
                                   const int* __restrict__ tar_valids,
                                   FftccPoiOut* __restrict__ out)
 {
-  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr unsigned kFullWarp = 0xffffffffu;
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int b = blockIdx.x * kArgmaxWarpsPerBlock + warp_id;
   if (b >= count)
   {
     return;
   }
 
   const int slot = slots != nullptr ? slots[b] : slot_base + b;
-  const int subset_size = sw * sh;
-  FftccPoiOut result;
-  result.u = 0.f;
-  result.v = 0.f;
-  result.u0 = 0.f;
-  result.v0 = 0.f;
-  result.zncc = 0.f;
-  result.computed = 0;
-
-  if (ref_valids[slot] != 0 && tar_valids[b] != 0)
+  if (ref_valids[slot] == 0 || tar_valids[b] == 0)
   {
-    const float* zncc = zncc_map + static_cast<std::size_t>(b) * subset_size;
-    float max_zncc = -2.f;
-    int max_zncc_index = 0;
-    for (int i = 0; i < subset_size; ++i)
+    if (lane == 0)
     {
-      if (zncc[i] > max_zncc)
-      {
-        max_zncc = zncc[i];
-        max_zncc_index = i;
-      }
+      FftccPoiOut result;
+      result.u = 0.f;
+      result.v = 0.f;
+      result.u0 = 0.f;
+      result.v0 = 0.f;
+      result.zncc = 0.f;
+      result.computed = 0;
+      out[b] = result;
     }
-    int local_u = max_zncc_index % sw;
-    int local_v = max_zncc_index / sw;
+    return;
+  }
+
+  const int subset_size = sw * sh;
+  const float* zncc = zncc_map + static_cast<std::size_t>(b) * subset_size;
+  float best_val = -2.f;
+  int best_idx = 0;
+  for (int i = lane; i < subset_size; i += 32)
+  {
+    const float v = zncc[i];
+    if (v > best_val)
+    {
+      best_val = v;
+      best_idx = i;
+    }
+  }
+
+  for (int offset = 16; offset > 0; offset /= 2)
+  {
+    const float other_val = __shfl_down_sync(kFullWarp, best_val, offset);
+    const int other_idx = __shfl_down_sync(kFullWarp, best_idx, offset);
+    if (other_val > best_val || (other_val == best_val && other_idx < best_idx))
+    {
+      best_val = other_val;
+      best_idx = other_idx;
+    }
+  }
+
+  if (lane == 0)
+  {
+    int local_u = best_idx % sw;
+    int local_v = best_idx / sw;
     if (local_u > rx)
     {
       local_u -= sw;
@@ -322,40 +443,51 @@ __global__ void fftccArgmaxKernel(const float* __restrict__ zncc_map,
     }
 
     const FftccPoiGeom poi = geom[b];
+    FftccPoiOut result;
     result.u = static_cast<float>(local_u) + poi.u0;
     result.v = static_cast<float>(local_v) + poi.v0;
     result.u0 = poi.u0;
     result.v0 = poi.v0;
-    result.zncc = max_zncc / (sqrtf(ref_norms[slot] * tar_norms[b]) * subset_size);
+    result.zncc = best_val / (sqrtf(ref_norms[slot] * tar_norms[b]) * subset_size);
     result.computed = 1;
+    out[b] = result;
   }
-  out[b] = result;
 }
 
 int fftBatchFor(int count)
 {
+  if (count <= 0)
+  {
+    return kSmallBatchQuantum;
+  }
   if (count <= kSmallBatchQuantumThreshold)
   {
     return ((count + kSmallBatchQuantum - 1) / kSmallBatchQuantum) * kSmallBatchQuantum;
   }
-  return count;
+  return ((count + kLargeBatchQuantum - 1) / kLargeBatchQuantum) * kLargeBatchQuantum;
 }
 
 cufftHandle getPlan(CudaBuffers& buffers, int batch, bool r2c)
 {
-  std::map<int, cufftHandle>& plans = r2c ? buffers.r2c_plans : buffers.c2r_plans;
+  auto& plans = r2c ? buffers.r2c_plans : buffers.c2r_plans;
   auto it = plans.find(batch);
   if (it != plans.end())
   {
-    return it->second;
+    it->second.last_used = ++buffers.plan_lru_clock;
+    return it->second.handle;
   }
   if (plans.size() >= kMaxCachedPlans)
   {
-    for (auto& entry : plans)
+    auto victim = plans.begin();
+    for (auto cur = plans.begin(); cur != plans.end(); ++cur)
     {
-      cufftDestroy(entry.second);
+      if (cur->second.last_used < victim->second.last_used)
+      {
+        victim = cur;
+      }
     }
-    plans.clear();
+    cufftDestroy(victim->second.handle);
+    plans.erase(victim);
   }
 
   cufftHandle plan;
@@ -364,11 +496,11 @@ cufftHandle getPlan(CudaBuffers& buffers, int batch, bool r2c)
   checkCufft(cufftPlanMany(&plan, 2, const_cast<int*>(n), nullptr, 1, 0, nullptr, 1, 0,
                            r2c ? CUFFT_R2C : CUFFT_C2R, batch),
              r2c ? "cufftPlanMany R2C" : "cufftPlanMany C2R");
-  plans.emplace(batch, plan);
+  plans.emplace(batch, CudaBuffers::CachedPlan{plan, ++buffers.plan_lru_clock});
   return plan;
 }
 
-void uploadImage(const Image2D& img, float*& d_img, std::size_t& capacity_pixels)
+void uploadImage(CudaBuffers& buffers, const Image2D& img, float*& d_img, std::size_t& capacity_pixels)
 {
   const std::size_t pixels = static_cast<std::size_t>(img.width) * img.height;
   if (pixels > capacity_pixels)
@@ -378,9 +510,12 @@ void uploadImage(const Image2D& img, float*& d_img, std::size_t& capacity_pixels
     capacity_pixels = pixels;
   }
 
-  // Eigen storage is column-major; stage into a row-major host buffer, the
-  // same staging pattern as the ICGN MVP path.
-  std::vector<float> host(pixels);
+  // Eigen storage is column-major; stage into a reusable row-major host buffer.
+  if (buffers.h_img_staging.size() < pixels)
+  {
+    buffers.h_img_staging.resize(pixels);
+  }
+  float* host = buffers.h_img_staging.data();
   for (int y = 0; y < img.height; ++y)
   {
     for (int x = 0; x < img.width; ++x)
@@ -388,33 +523,96 @@ void uploadImage(const Image2D& img, float*& d_img, std::size_t& capacity_pixels
       host[static_cast<std::size_t>(y) * img.width + x] = img.eg_mat(y, x);
     }
   }
-  checkCuda(cudaMemcpy(d_img, host.data(), sizeof(float) * pixels, cudaMemcpyHostToDevice),
+  checkCuda(cudaMemcpy(d_img, host, sizeof(float) * pixels, cudaMemcpyHostToDevice),
             "copy fftcc image");
 }
 
-void ensureChunkScratch(CudaBuffers& buffers, int subset_width, int subset_height)
+void freeChunkScratch(CudaBuffers& buffers)
 {
-  if (buffers.chunk_capacity > 0 && buffers.subset_width == subset_width
-      && buffers.subset_height == subset_height)
+  freeBuffer(buffers.d_geom);
+  freeBuffer(buffers.d_slots);
+  freeBuffer(buffers.d_subset_a);
+  freeBuffer(buffers.d_subset_b);
+  freeBuffer(buffers.d_freq_a);
+  freeBuffer(buffers.d_freq_b);
+  freeBuffer(buffers.d_norm_a);
+  freeBuffer(buffers.d_norm_b);
+  freeBuffer(buffers.d_valid_a);
+  freeBuffer(buffers.d_valid_b);
+  freeBuffer(buffers.d_out);
+  if (buffers.h_geom != nullptr)
   {
-    return;
+    cudaFreeHost(buffers.h_geom);
+    buffers.h_geom = nullptr;
   }
+  if (buffers.h_slots != nullptr)
+  {
+    cudaFreeHost(buffers.h_slots);
+    buffers.h_slots = nullptr;
+  }
+  if (buffers.h_out != nullptr)
+  {
+    cudaFreeHost(buffers.h_out);
+    buffers.h_out = nullptr;
+  }
+  buffers.chunk_capacity = 0;
+}
 
-  buffers.subset_width = subset_width;
-  buffers.subset_height = subset_height;
-  buffers.subset_size = subset_width * subset_height;
-  buffers.freq_len = subset_width * (subset_height / 2 + 1);
+void ensureChunkScratch(CudaBuffers& buffers, int subset_width, int subset_height,
+                        std::size_t requested_count)
+{
+  const bool shape_changed =
+      (buffers.subset_width != subset_width || buffers.subset_height != subset_height);
+  if (shape_changed)
+  {
+    freeChunkScratch(buffers);
+    buffers.subset_width = subset_width;
+    buffers.subset_height = subset_height;
+    buffers.subset_size = subset_width * subset_height;
+    buffers.freq_len = subset_width * (subset_height / 2 + 1);
+  }
 
   const std::size_t per_poi = 2 * sizeof(float) * buffers.subset_size
                               + 2 * sizeof(cufftComplex) * buffers.freq_len
                               + sizeof(FftccPoiGeom) + sizeof(FftccPoiOut) + 3 * sizeof(int)
                               + 2 * sizeof(float);
-  std::size_t capacity = kMaxChunkScratchBytes / per_poi;
-  capacity = std::max<std::size_t>(capacity, kMinChunkPois);
-  capacity = std::min<std::size_t>(capacity, kMaxChunkPois);
-  buffers.chunk_capacity = static_cast<int>(capacity);
+  std::size_t max_capacity = kMaxChunkScratchBytes / per_poi;
+  max_capacity = std::max<std::size_t>(max_capacity, kMinChunkPois);
+  max_capacity = std::min<std::size_t>(max_capacity, kMaxChunkPois);
+  // Keep max_capacity a multiple of kLargeBatchQuantum so fftBatchFor(chunk_count)
+  // never exceeds chunk_capacity for any chunk_count <= chunk_capacity.
+  if (max_capacity >= static_cast<std::size_t>(kLargeBatchQuantum))
+  {
+    max_capacity = (max_capacity / kLargeBatchQuantum) * kLargeBatchQuantum;
+    max_capacity = std::max<std::size_t>(max_capacity, kMinChunkPois);
+  }
 
-  const std::size_t c = static_cast<std::size_t>(buffers.chunk_capacity);
+  const std::size_t capped_req = std::min<std::size_t>(
+      std::max<std::size_t>(requested_count, static_cast<std::size_t>(kMinChunkPois)),
+      max_capacity);
+  std::size_t needed = std::min<std::size_t>(
+      static_cast<std::size_t>(fftBatchFor(static_cast<int>(capped_req))),
+      max_capacity);
+
+  if (buffers.chunk_capacity >= static_cast<int>(needed))
+  {
+    return;
+  }
+
+  std::size_t new_capacity = needed;
+  if (buffers.chunk_capacity > 0)
+  {
+    const std::size_t grown = std::min<std::size_t>(
+        static_cast<std::size_t>(buffers.chunk_capacity) * 2, max_capacity);
+    new_capacity = std::max(new_capacity, grown);
+    new_capacity = std::min<std::size_t>(
+        static_cast<std::size_t>(fftBatchFor(static_cast<int>(new_capacity))),
+        max_capacity);
+  }
+
+  freeChunkScratch(buffers);
+
+  const std::size_t c = new_capacity;
   checkCuda(cudaMalloc(&buffers.d_geom, sizeof(FftccPoiGeom) * c), "cudaMalloc fftcc geom");
   checkCuda(cudaMalloc(&buffers.d_slots, sizeof(int) * c), "cudaMalloc fftcc slots");
   checkCuda(cudaMalloc(&buffers.d_subset_a, sizeof(float) * c * buffers.subset_size),
@@ -433,20 +631,22 @@ void ensureChunkScratch(CudaBuffers& buffers, int subset_width, int subset_heigh
   checkCuda(cudaMallocHost(&buffers.h_geom, sizeof(FftccPoiGeom) * c), "cudaMallocHost fftcc geom");
   checkCuda(cudaMallocHost(&buffers.h_slots, sizeof(int) * c), "cudaMallocHost fftcc slots");
   checkCuda(cudaMallocHost(&buffers.h_out, sizeof(FftccPoiOut) * c), "cudaMallocHost fftcc out");
+  buffers.chunk_capacity = static_cast<int>(new_capacity);
 }
 
 void releaseBuffers(CudaBuffers& buffers)
 {
   for (auto& entry : buffers.r2c_plans)
   {
-    cufftDestroy(entry.second);
+    cufftDestroy(entry.second.handle);
   }
   for (auto& entry : buffers.c2r_plans)
   {
-    cufftDestroy(entry.second);
+    cufftDestroy(entry.second.handle);
   }
   buffers.r2c_plans.clear();
   buffers.c2r_plans.clear();
+  buffers.plan_lru_clock = 0;
 
   freeBuffer(buffers.d_ref);
   freeBuffer(buffers.d_tar);
@@ -484,6 +684,8 @@ void releaseBuffers(CudaBuffers& buffers)
   buffers.prepared_capacity = 0;
   buffers.prepared_count = 0;
   buffers.chunk_capacity = 0;
+  buffers.h_img_staging.clear();
+  buffers.h_img_staging.shrink_to_fit();
 }
 
 // One chunk of the compute pipeline shared by the cached and uncached paths.
@@ -497,11 +699,11 @@ void runComputeChunk(CudaBuffers& buffers, int count, bool use_cache,
   // Kernels cover exactly the real POIs; only the batched FFTs run on the
   // padded batch.  Padded slots hold stale scratch that never leaves the
   // device (batched transforms are independent across batch elements).
-  const int poi_blocks = (count + kThreadsPerBlock - 1) / kThreadsPerBlock;
+  const int extract_blocks = (count + kArgmaxWarpsPerBlock - 1) / kArgmaxWarpsPerBlock;
 
   if (!use_cache)
   {
-    fftccExtractSubsetKernel<<<poi_blocks, kThreadsPerBlock>>>(
+    fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize>>>(
         buffers.d_ref, buffers.ref_width, buffers.ref_width, buffers.ref_height,
         buffers.d_geom, count, buffers.subset_width / 2, buffers.subset_height / 2,
         buffers.subset_width, buffers.subset_height, 0, buffers.d_subset_a,
@@ -511,7 +713,7 @@ void runComputeChunk(CudaBuffers& buffers, int count, bool use_cache,
                "cufftExecR2C ref");
   }
 
-  fftccExtractSubsetKernel<<<poi_blocks, kThreadsPerBlock>>>(
+  fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize>>>(
       buffers.d_tar, buffers.tar_width, buffers.ref_width, buffers.ref_height,
       buffers.d_geom, count, buffers.subset_width / 2, buffers.subset_height / 2,
       buffers.subset_width, buffers.subset_height, 1, buffers.d_subset_b,
@@ -530,7 +732,8 @@ void runComputeChunk(CudaBuffers& buffers, int count, bool use_cache,
   checkCufft(cufftExecC2R(getPlan(buffers, batch, false), buffers.d_freq_b, buffers.d_subset_a),
              "cufftExecC2R zncc");
 
-  fftccArgmaxKernel<<<poi_blocks, kThreadsPerBlock>>>(
+  const int argmax_blocks = (count + kArgmaxWarpsPerBlock - 1) / kArgmaxWarpsPerBlock;
+  fftccArgmaxKernel<<<argmax_blocks, kArgmaxWarpBlockSize>>>(
       buffers.d_subset_a, buffers.d_geom, count, buffers.subset_width / 2,
       buffers.subset_height / 2, buffers.subset_width, buffers.subset_height,
       use_cache ? buffers.d_ref_norm : buffers.d_norm_a,
@@ -578,7 +781,7 @@ void fftcc2dCudaEnsureRefImage(FFTCC2DCuda::Impl& impl)
   }
   checkCuda(cudaSetDevice(impl.device_id), "cudaSetDevice");
   CudaBuffers* buffers = cudaBuffers(impl);
-  uploadImage(*impl.ref_img, buffers->d_ref, buffers->ref_capacity_pixels);
+  uploadImage(*buffers, *impl.ref_img, buffers->d_ref, buffers->ref_capacity_pixels);
   buffers->ref_width = impl.ref_img->width;
   buffers->ref_height = impl.ref_img->height;
   impl.ref_ready = true;
@@ -592,7 +795,7 @@ void fftcc2dCudaPrepareTar(FFTCC2DCuda::Impl& impl)
   }
   checkCuda(cudaSetDevice(impl.device_id), "cudaSetDevice");
   CudaBuffers* buffers = cudaBuffers(impl);
-  uploadImage(*impl.tar_img, buffers->d_tar, buffers->tar_capacity_pixels);
+  uploadImage(*buffers, *impl.tar_img, buffers->d_tar, buffers->tar_capacity_pixels);
   buffers->tar_width = impl.tar_img->width;
   buffers->tar_height = impl.tar_img->height;
   impl.tar_ready = true;
@@ -607,11 +810,13 @@ void fftcc2dCudaPrepareRef(FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& po
   }
   CudaBuffers* buffers = cudaBuffers(impl);
 
+  const std::size_t count = poi_queue.size();
   const int subset_width = 2 * impl.subset_radius_x;
   const int subset_height = 2 * impl.subset_radius_y;
-  ensureChunkScratch(*buffers, subset_width, subset_height);
-
-  const std::size_t count = poi_queue.size();
+  if (count > 0)
+  {
+    ensureChunkScratch(*buffers, subset_width, subset_height, count);
+  }
   buffers->prepared_count = count;
   if (count == 0)
   {
@@ -620,7 +825,7 @@ void fftcc2dCudaPrepareRef(FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& po
 
   // The final chunk may round its batch up to the small-queue threshold;
   // pad the cache allocation so those padded FFT outputs stay in bounds.
-  const std::size_t capacity = count + kSmallBatchQuantumThreshold;
+  const std::size_t capacity = count + static_cast<std::size_t>(std::max(kSmallBatchQuantumThreshold, kLargeBatchQuantum));
   if (capacity > buffers->prepared_capacity)
   {
     freeBuffer(buffers->d_ref_freq);
@@ -652,8 +857,8 @@ void fftcc2dCudaPrepareRef(FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& po
 
     // Cover exactly the real POIs; padded slots keep stale scratch and their
     // spectra (written into the padded cache tail) are never consumed.
-    const int poi_blocks = (chunk_count + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    fftccExtractSubsetKernel<<<poi_blocks, kThreadsPerBlock>>>(
+    const int extract_blocks = (chunk_count + kArgmaxWarpsPerBlock - 1) / kArgmaxWarpsPerBlock;
+    fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize>>>(
         buffers->d_ref, buffers->ref_width, buffers->ref_width, buffers->ref_height,
         buffers->d_geom, chunk_count, impl.subset_radius_x, impl.subset_radius_y,
         subset_width, subset_height, 0, buffers->d_subset_a, buffers->d_norm_a,
@@ -700,11 +905,14 @@ void fftcc2dCudaCompute(FFTCC2DCuda::Impl& impl, std::vector<POI2D>& poi_queue, 
         + "; reference and target sizes must match");
   }
 
+  const std::size_t count = poi_queue.size();
+  if (count == 0)
+  {
+    return;
+  }
   const int subset_width = 2 * impl.subset_radius_x;
   const int subset_height = 2 * impl.subset_radius_y;
-  ensureChunkScratch(*buffers, subset_width, subset_height);
-
-  const std::size_t count = poi_queue.size();
+  ensureChunkScratch(*buffers, subset_width, subset_height, count);
   for (std::size_t chunk_start = 0; chunk_start < count; chunk_start += buffers->chunk_capacity)
   {
     const int chunk_count = static_cast<int>(std::min<std::size_t>(

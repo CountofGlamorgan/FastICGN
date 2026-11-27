@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fasticgn-pipeline"
-version = "1.2.0"
+version = "1.0.0"
 description = "FastICGN pipeline: GPU-accelerated 2D-DIC sequence processing built on OpenCorr"
 readme = "README.md"
 requires-python = ">=3.10"

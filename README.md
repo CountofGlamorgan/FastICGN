@@ -79,12 +79,13 @@ cmake --build --preset cuda-release -j "$(nproc)"
 ./build/cuda-release/opencorr_cli_cuda_mvp --version
 ```
 
-`CMakePresets.json` ships four configurations; each has a matching build preset
+`CMakePresets.json` ships five configurations; each has a matching build preset
 and test preset of the same name, and builds into `build/<preset>/`.
 
 | Preset | CUDA | FFTW | Tests | Purpose |
 | --- | --- | --- | --- | --- |
-| `cuda-release` | ON | OFF | OFF | the production configuration |
+| `cuda-release` | ON | OFF | OFF | the production configuration (`sm_89`) |
+| `cuda-portable` | ON | OFF | OFF | portable multi-GPU release (`sm_75;80;86;89;90`) |
 | `cuda-tests` | ON | OFF | ON | `ctest --preset cuda-tests`, needs a GPU |
 | `cuda-fftw` | ON | ON | ON | dual FFTCC backend for `--fftcc cpu` vs `gpu`, plus `opencorr_cli_cpu` |
 | `cpu-only` | OFF | ON | ON | no CUDA toolkit required |
@@ -106,8 +107,9 @@ Options:
 - `OPENCORR_GPU_MVP_BUILD_TESTS` (default `OFF`) — registers the ctest suite.
 - `CMAKE_BUILD_TYPE` is set to `Release` when the caller leaves it empty.
 - `CMAKE_CUDA_ARCHITECTURES` defaults to `89` (Ada, the validated production
-  target). Pass `-DCMAKE_CUDA_ARCHITECTURES=native` to match the build host, or
-  an explicit list such as `"80;86;89"`. `nvcc` is taken from `PATH`, from
+  target). Use the `cuda-portable` preset for Turing/Ampere/Ada/Hopper
+  (`"75;80;86;89;90"`), pass `-DCMAKE_CUDA_ARCHITECTURES=native` to match the
+  build host, or supply an explicit list such as `"80;86;89"`. `nvcc` is taken from `PATH`, from
   `CUDACXX`, or from `-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc`.
 
 Eigen is located in this order: `-DOPENCORR_GPU_MVP_EIGEN_INCLUDE_DIR=<dir

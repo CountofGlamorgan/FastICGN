@@ -103,7 +103,8 @@ public:
   uint64_t verifiedBytes() const;
   size_t repairedFiles() const;   // files moved aside by --repair
   fs::path quarantineDirectory() const; // empty unless something was quarantined
-  void publish(const fs::path& path, const char* data, size_t size);
+  void publish(const fs::path& path, const char* data, size_t size,
+               const std::string* precomputed_digest = nullptr);
   void finish();
 private:
   struct Impl;

@@ -14,7 +14,7 @@
 # order smoke/selfcheck.sh and pipeline/dic_pipeline.py use, so no smoke script
 # needs a site-specific default path.
 
-FASTICGN_BUILD_SUBDIRS=(build/cuda-release build/cuda-tests build/cuda-fftw build/cpu-only build)
+FASTICGN_BUILD_SUBDIRS=(build/cuda-release build/cuda-portable build/cuda-tests build/cuda-fftw build/cpu-only build)
 FASTICGN_SMOKE_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # fasticgn_find_build_dir <file> [test-flag] -> prints the first repository

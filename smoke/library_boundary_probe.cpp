@@ -17,7 +17,9 @@
 #include <vector>
 #include <omp.h>
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
+#include <cuda_runtime.h>
 #include "fftcc2d_cuda.h"
+#include "icgn2d1_cuda_mvp.h"
 #endif
 #ifdef OPENCORR_HAS_FFTW
 #include "oc_fftcc.h"
@@ -115,6 +117,120 @@ void gpuImageSizeMismatch() {
   auto again=layout;solver.compute(again);
   check("GPU-matching-size-after-rejection-matches-first-run",same(again,expected));
 }
+
+// open-items Q-4 & Warp/Legacy SMEM decoupling:
+//  - Warp mode must not fail prepareRef() when Legacy dynamic SMEM exceeds the
+//    device opt-in limit (e.g. radius=39/40 on 99 KiB Ada GPUs).
+//  - Multi-radius instances sharing a device must not lower the process-wide
+//    cudaFuncAttributeMaxDynamicSharedMemorySize high-water mark.
+//  - Switching from Warp to Legacy after prepareRef() must configure Legacy
+//    dynamic SMEM on demand (succeeding when in range, throwing when over).
+void gpuIcgnSharedMemoryDecouplingAndQ4() {
+  Image2D ref(256, 256), tar(256, 256);
+  unsigned state = 54321;
+  for (int y = 0; y < 256; ++y)
+    for (int x = 0; x < 256; ++x) {
+      state = 1664525 * state + 1013904223;
+      ref.eg_mat(y, x) = float(state >> 24);
+    }
+  for (int y = 0; y < 256; ++y)
+    for (int x = 0; x < 256; ++x)
+      tar.eg_mat(y, x) = (x >= 2 && y + 1 < 256) ? ref.eg_mat(y + 1, x - 2) : 127.f;
+
+  std::vector<POI2D> pois;
+  for (int y = 96; y <= 160; y += 32)
+    for (int x = 96; x <= 160; x += 32) {
+      POI2D poi(static_cast<float>(x), static_cast<float>(y));
+      poi.deformation.u = 1.5f;
+      poi.deformation.v = -0.5f;
+      pois.push_back(poi);
+    }
+  auto checkTruth = [&](const char* label, const std::vector<POI2D>& q) {
+    int ok = 0;
+    for (const auto& poi : q)
+      ok += (std::fabs(poi.deformation.u - 2.f) < 0.05f
+             && std::fabs(poi.deformation.v + 1.f) < 0.05f
+             && poi.result.zncc > 0.9f);
+    check(label, ok == static_cast<int>(q.size()));
+  };
+
+  // Warp mode at radius=39 (79x79: exceeds Ada Legacy SMEM limit, fits Warp SMEM opt-in)
+  // and radius=40 (81x81: exceeds Ada Warp SMEM opt-in -> NoCache fallback).
+  {
+    ICGN2D1CudaMvp warp39(39, 39, 0.001f, 15, 0);
+    warp39.setImages(ref, tar);
+    warp39.prepareRef();
+    warp39.prepareTar();
+    auto q39 = pois;
+    warp39.compute(q39);
+    checkTruth("GPU-warp-r39-succeeds-and-converges", q39);
+
+    ICGN2D1CudaMvp warp40(40, 40, 0.001f, 15, 0);
+    warp40.setImages(ref, tar);
+    warp40.prepareRef();
+    warp40.prepareTar();
+    auto q40 = pois;
+    warp40.compute(q40);
+    checkTruth("GPU-warp-r40-fallback-succeeds-and-converges", q40);
+  }
+
+  // Q-4 monotonic high-water mark: preparing a smaller opt-in radius after a
+  // larger one must not lower the device kernel attribute and break the larger one.
+  {
+    ICGN2D1CudaMvp large(35, 35, 0.001f, 15, 0);
+    ICGN2D1CudaMvp smaller(31, 31, 0.001f, 15, 0);
+    large.setImages(ref, tar);
+    large.prepareRef();
+    large.prepareTar();
+    smaller.setImages(ref, tar);
+    smaller.prepareRef();
+    smaller.prepareTar();
+    auto q_large = pois;
+    large.compute(q_large);
+    checkTruth("GPU-Q4-large-after-smaller-prepare-succeeds", q_large);
+    auto q_small = pois;
+    smaller.compute(q_small);
+    checkTruth("GPU-Q4-smaller-succeeds", q_small);
+  }
+
+  // Late mode switch: prepareRef in Warp, then switch to Legacy before compute.
+  {
+    ICGN2D1CudaMvp late(31, 31, 0.001f, 15, 0);
+    late.setImages(ref, tar);
+    late.prepareRef();
+    late.prepareTar();
+    late.setIterationKernelMode(ICGN2D1IterationKernelMode::Legacy);
+    auto q_late = pois;
+    late.compute(q_late);
+    checkTruth("GPU-late-switch-to-legacy-r31-succeeds", q_late);
+  }
+
+  // Legacy mode must still reject a radius whose dynamic SMEM exceeds the device opt-in limit.
+  {
+    int optin_limit = 0;
+    if (cudaDeviceGetAttribute(&optin_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0) != cudaSuccess) {
+      cudaGetLastError();
+      cudaDeviceGetAttribute(&optin_limit, cudaDevAttrMaxSharedMemoryPerBlock, 0);
+    }
+    int over_r = 39;
+    while (over_r < 200) {
+      const size_t s = static_cast<size_t>(2 * over_r + 1) * static_cast<size_t>(2 * over_r + 1);
+      const size_t legacy_bytes = sizeof(double) * 128 * 6 + sizeof(float) * (s * 4 + 128 * 2 + 6 + 36);
+      if (legacy_bytes > static_cast<size_t>(optin_limit)) break;
+      ++over_r;
+    }
+    bool rejected = false;
+    try {
+      ICGN2D1CudaMvp legacy_over(over_r, over_r, 0.001f, 15, 0);
+      legacy_over.setIterationKernelMode(ICGN2D1IterationKernelMode::Legacy);
+      legacy_over.setImages(ref, tar);
+      legacy_over.prepareRef();
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    check("GPU-legacy-over-optin-limit-rejected", rejected);
+  }
+}
 #endif
 }
 int main() {
@@ -125,6 +241,7 @@ int main() {
       rejects("GPU-invalid-or-rectangular-radius",[&]{ FFTCC2DCuda solver(r.first,r.second); });
     cacheTest([]{return std::make_unique<FFTCC2DCuda>(7,7);});
     gpuImageSizeMismatch();
+    gpuIcgnSharedMemoryDecouplingAndQ4();
 #endif
 #ifdef OPENCORR_HAS_FFTW
     for(auto r:std::vector<std::pair<int,int>>{{7,15},{15,7},{0,0},{-1,-1},{23171,23171}})

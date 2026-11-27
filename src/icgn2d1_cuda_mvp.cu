@@ -116,6 +116,8 @@ struct CudaBuffers
   float* d_ref_grad_y = nullptr;
   float* d_tar_b = nullptr;
   size_t tar_capacity_pixels = 0;
+  float* h_tar = nullptr;
+  size_t h_tar_capacity_pixels = 0;
 
   GpuPoiInput* d_poi_in = nullptr;
   GpuPoiOutput* d_poi_out = nullptr;
@@ -138,6 +140,13 @@ struct CudaBuffers
   int stream_count = 0;
   int precompute_block_size = kDefaultThreadsPerBlock;
   int iteration_block_size = kDefaultThreadsPerBlock;
+  bool precompute_smem_optin = false;
+  bool legacy_smem_configured = false;
+  bool legacy_smem_optin = false;
+  bool warp_smem_configured = false;
+  bool warp_smem_optin = false;
+  bool warp_use_smem_cache = false;
+  size_t warp_shared_bytes = 0;
 };
 
 struct DeviceWork
@@ -188,7 +197,16 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
 // the definition for the design and determinism notes).  Same arguments as
 // the legacy kernel plus poi_count (the launch grid is ceil(poi_count / 4),
 // so whole warps whose POI index is out of range exit immediately).
-__global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_height,
+enum class WarpSampleCacheMode
+{
+  RegCache,
+  SmemCache,
+  NoCache
+};
+
+template <WarpSampleCacheMode CacheMode>
+__global__ void __launch_bounds__(kWarpKernelBlockSize, 7)
+icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_height,
                                         const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
                                         int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
                                         int subset_radius_y, int subset_size, float conv_criterion,
@@ -293,6 +311,16 @@ size_t iterationSharedBytes(int block_size, int subset_size)
                          + kParamCount + kHessianCount);
 }
 
+size_t warpIterationSharedBytes(int subset_size)
+{
+  if (subset_size <= 32 * kWarpCacheSlots)
+  {
+    return 0;
+  }
+  return sizeof(float) * static_cast<size_t>(kWarpsPerIterationBlock)
+       * static_cast<size_t>(subset_size);
+}
+
 int clampBlockSize(int block_size)
 {
   if (block_size >= 128)
@@ -358,11 +386,37 @@ void tuneLaunchConfig(CudaBuffers& buffers)
   }
 }
 
-void configureDynamicSharedMemory(CudaBuffers& buffers, int device_id)
+struct SharedMemConfigKey
 {
-  const size_t precompute_shared = precomputeSharedBytes(buffers.precompute_block_size);
-  const size_t iteration_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
+  int device_id = 0;
+  const void* func = nullptr;
+};
 
+// open-items Q-4: cudaFuncSetAttribute sets process-wide per-(device, kernel)
+// dynamic shared-memory limits.  Guard updates with a mutex and only ever raise
+// the high-water mark so concurrent or multi-radius instances cannot lower
+// another instance's configured limit.
+std::mutex& sharedMemConfigMutex()
+{
+  static std::mutex mutex;
+  return mutex;
+}
+
+// Caller holds sharedMemConfigMutex().
+std::vector<std::pair<SharedMemConfigKey, size_t>>& sharedMemHighWaterMarks()
+{
+  static std::vector<std::pair<SharedMemConfigKey, size_t>> table;
+  return table;
+}
+
+struct DeviceSharedMemLimits
+{
+  size_t default_limit = 0;
+  size_t optin_limit = 0;
+};
+
+DeviceSharedMemLimits queryDeviceSharedMemLimits(int device_id)
+{
   int default_limit = 0;
   checkCuda(cudaDeviceGetAttribute(&default_limit, cudaDevAttrMaxSharedMemoryPerBlock, device_id),
             "cudaDeviceGetAttribute MaxSharedMemoryPerBlock");
@@ -374,47 +428,164 @@ void configureDynamicSharedMemory(CudaBuffers& buffers, int device_id)
     cudaGetLastError();
     optin_limit = default_limit;
   }
+  return {static_cast<size_t>(default_limit), static_cast<size_t>(optin_limit)};
+}
 
-  auto requireLimit = [&](size_t shared_bytes, const char* kernel_name) {
-    if (shared_bytes > static_cast<size_t>(optin_limit))
+bool ensureKernelDynamicSharedMemory(const void* func, const char* kernel_name,
+                                     int device_id, size_t requested_bytes,
+                                     const DeviceSharedMemLimits& limits,
+                                     bool throw_on_exceed, bool& optin_applied)
+{
+  optin_applied = false;
+  if (requested_bytes == 0)
+  {
+    return true;
+  }
+
+  cudaFuncAttributes attr{};
+  checkCuda(cudaFuncGetAttributes(&attr, func), "cudaFuncGetAttributes");
+  const size_t static_smem = attr.sharedSizeBytes;
+  const size_t max_dyn_optin = limits.optin_limit > static_smem ? (limits.optin_limit - static_smem) : 0;
+  const size_t max_dyn_default = limits.default_limit > static_smem ? (limits.default_limit - static_smem) : 0;
+
+  if (requested_bytes > max_dyn_optin)
+  {
+    if (throw_on_exceed)
     {
       throw std::runtime_error(std::string(kernel_name) + " needs "
-          + std::to_string(shared_bytes) + " dynamic shared-memory bytes, exceeding device opt-in limit "
-          + std::to_string(optin_limit));
+          + std::to_string(requested_bytes) + " dynamic shared-memory bytes, exceeding device opt-in limit "
+          + std::to_string(max_dyn_optin));
     }
-  };
-
-  requireLimit(precompute_shared, "precomputePoiKernel");
-  requireLimit(iteration_shared, "icgnIterationKernel");
-
-  if (precompute_shared > static_cast<size_t>(default_limit))
-  {
-    checkCuda(cudaFuncSetAttribute(precomputePoiKernel,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(precompute_shared)),
-              "set precomputePoiKernel dynamic shared memory limit");
-  }
-  if (iteration_shared > static_cast<size_t>(default_limit))
-  {
-    checkCuda(cudaFuncSetAttribute(icgnIterationKernel,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(iteration_shared)),
-              "set icgnIterationKernel dynamic shared memory limit");
+    return false;
   }
 
-  std::cerr << "CUDA ICGN launch config: device=" << device_id
-            << ", precompute_block=" << buffers.precompute_block_size
-            << ", precompute_shared=" << precompute_shared << " bytes"
-            << ", iteration_block=" << buffers.iteration_block_size
-            << ", iteration_shared=" << iteration_shared << " bytes"
-            << ", default_shared_limit=" << default_limit << " bytes"
-            << ", optin_shared_limit=" << optin_limit << " bytes";
-  if (precompute_shared > static_cast<size_t>(default_limit)
-      || iteration_shared > static_cast<size_t>(default_limit))
+  if (requested_bytes > max_dyn_default)
   {
-    std::cerr << " (dynamic shared-memory opt-in applied)";
+    std::lock_guard<std::mutex> lock(sharedMemConfigMutex());
+    auto& table = sharedMemHighWaterMarks();
+    size_t* slot = nullptr;
+    for (auto& entry : table)
+    {
+      if (entry.first.device_id == device_id && entry.first.func == func)
+      {
+        slot = &entry.second;
+        break;
+      }
+    }
+    if (slot == nullptr || requested_bytes > *slot)
+    {
+      const std::string ctx = std::string("set ") + kernel_name + " dynamic shared memory limit";
+      checkCuda(cudaFuncSetAttribute(func,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(requested_bytes)),
+                ctx.c_str());
+      if (slot == nullptr)
+      {
+        table.push_back({SharedMemConfigKey{device_id, func}, requested_bytes});
+      }
+      else
+      {
+        *slot = requested_bytes;
+      }
+    }
+    optin_applied = true;
   }
-  std::cerr << std::endl;
+  return true;
+}
+
+void ensureIterationKernelConfigured(const ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers,
+                                     int device_id, bool log_config)
+{
+  const bool warp_mode = (impl.iteration_kernel_mode == ICGN2D1IterationKernelMode::Warp);
+  if (!log_config)
+  {
+    if (warp_mode && buffers.warp_smem_configured)
+    {
+      return;
+    }
+    if (!warp_mode && buffers.legacy_smem_configured)
+    {
+      return;
+    }
+  }
+
+  const DeviceSharedMemLimits limits = queryDeviceSharedMemLimits(device_id);
+  const size_t precompute_shared = precomputeSharedBytes(buffers.precompute_block_size);
+  int reported_iter_block = buffers.iteration_block_size;
+  size_t reported_iter_shared = 0;
+  bool iter_optin = false;
+
+  if (warp_mode)
+  {
+    if (!buffers.warp_smem_configured)
+    {
+      const size_t wanted = warpIterationSharedBytes(buffers.subset_size);
+      const void* smem_kernel = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache>);
+      const bool fits = ensureKernelDynamicSharedMemory(
+          smem_kernel, "icgnIterationKernelWarp", device_id, wanted, limits,
+          /*throw_on_exceed=*/false, iter_optin);
+      buffers.warp_use_smem_cache = (wanted > 0 && fits);
+      buffers.warp_shared_bytes = buffers.warp_use_smem_cache ? wanted : 0;
+      buffers.warp_smem_optin = buffers.warp_use_smem_cache && iter_optin;
+      buffers.warp_smem_configured = true;
+    }
+    iter_optin = buffers.warp_smem_optin;
+    reported_iter_block = kWarpKernelBlockSize;
+    reported_iter_shared = buffers.warp_shared_bytes;
+  }
+  else
+  {
+    const size_t iteration_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
+    if (!buffers.legacy_smem_configured)
+    {
+      const void* legacy_kernel = reinterpret_cast<const void*>(icgnIterationKernel);
+      ensureKernelDynamicSharedMemory(
+          legacy_kernel, "icgnIterationKernel", device_id, iteration_shared, limits,
+          /*throw_on_exceed=*/true, iter_optin);
+      buffers.legacy_smem_optin = iter_optin;
+      buffers.legacy_smem_configured = true;
+    }
+    iter_optin = buffers.legacy_smem_optin;
+    reported_iter_block = buffers.iteration_block_size;
+    reported_iter_shared = iteration_shared;
+  }
+
+  if (log_config)
+  {
+    std::cerr << "CUDA ICGN launch config: device=" << device_id
+              << ", precompute_block=" << buffers.precompute_block_size
+              << ", precompute_shared=" << precompute_shared << " bytes"
+              << ", iteration_block=" << reported_iter_block
+              << ", iteration_shared=" << reported_iter_shared << " bytes"
+              << ", default_shared_limit=" << limits.default_limit << " bytes"
+              << ", optin_shared_limit=" << limits.optin_limit << " bytes";
+    if (buffers.precompute_smem_optin || iter_optin)
+    {
+      std::cerr << " (dynamic shared-memory opt-in applied)";
+    }
+    std::cerr << std::endl;
+  }
+}
+
+void configureDynamicSharedMemory(const ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers, int device_id)
+{
+  const DeviceSharedMemLimits limits = queryDeviceSharedMemLimits(device_id);
+  const size_t precompute_shared = precomputeSharedBytes(buffers.precompute_block_size);
+  bool precompute_optin = false;
+  ensureKernelDynamicSharedMemory(
+      reinterpret_cast<const void*>(precomputePoiKernel), "precomputePoiKernel",
+      device_id, precompute_shared, limits, /*throw_on_exceed=*/true, precompute_optin);
+
+  buffers.precompute_smem_optin = precompute_optin;
+  buffers.legacy_smem_configured = false;
+  buffers.legacy_smem_optin = false;
+  buffers.warp_smem_configured = false;
+  buffers.warp_smem_optin = false;
+  buffers.warp_use_smem_cache = false;
+  buffers.warp_shared_bytes = 0;
+
+  ensureIterationKernelConfigured(impl, buffers, device_id, /*log_config=*/true);
 }
 
 std::vector<int> activeDevices(const ICGN2D1CudaMvp::Impl& impl)
@@ -785,12 +956,14 @@ __device__ float interpolateBicubic(const float* coeff, float dx, float dy)
 // nan_seen, which the caller turns into the POI failure flag, and
 // out-of-range coordinates set oob_seen, which the caller turns into the
 // partially-out-of-bounds rejection (see kOobRejectZncc).
-__device__ float sampleTargetValue(const float* __restrict__ tar_b, int tar_width, int tar_height,
-                                   float poi_x, float poi_y, const float* params,
-                                   int lx, int ly, bool& nan_seen, bool& oob_seen, bool& sampled)
+__device__ __forceinline__ float sampleTargetValueParams(
+    const float* __restrict__ tar_b, int tar_width, int tar_height,
+    float poi_x, float poi_y,
+    float p0, float w00, float p2, float p3, float p4, float w11,
+    int lx, int ly, bool& nan_seen, bool& oob_seen, bool& sampled)
 {
-  float x = (1.0f + params[1]) * lx + params[2] * ly + params[0];
-  float y = params[4] * lx + (1.0f + params[5]) * ly + params[3];
+  float x = w00 * lx + p2 * ly + p0;
+  float y = p4 * lx + w11 * ly + p3;
   float gx = poi_x + x;
   float gy = poi_y + y;
   if (isnan(gx) || isnan(gy))
@@ -810,11 +983,6 @@ __device__ float sampleTargetValue(const float* __restrict__ tar_b, int tar_widt
   int iy = static_cast<int>(floorf(gy));
   float dx = gx - ix;
   float dy = gy - iy;
-  // Texel index stays 32-bit (iy * tar_width + ix is valid up to 2^31 pixels);
-  // only the x16 element scaling is widened, which is where the ~134 Mpx int32
-  // overflow lived.  A 64-bit multiply per sample costs ~8% of the warp
-  // kernel on Ada, so the widening is confined to the final shift.  For
-  // in-range images the computed address is identical (bit-identical).
   const float* coeff = tar_b + static_cast<size_t>(iy * tar_width + ix) * 16;
   sampled = true;
   return interpolateBicubic(coeff, dx, dy);
@@ -1305,6 +1473,19 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
     }
 #endif
 
+    // Correlation is undefined for a constant warped target. Compare samples
+    // directly: summing equal floats can produce an inexact mean.
+    bool varies = false;
+    for (int idx = tid; idx < subset_size; idx += blockDim.x)
+    {
+      varies |= tar_values[idx] != tar_values[0];
+    }
+    if (!__syncthreads_or(varies))
+    {
+      if (tid == 0) failed_flag = 1;
+      break;
+    }
+
     for (int idx = tid; idx < subset_size; idx += blockDim.x)
     {
       float centered = tar_values[idx] - tar_mean;
@@ -1533,7 +1714,9 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
 // Shared memory footprint: 96 bytes per block (static s_params, 4 warps x 6
 // floats), zero dynamic shared memory — the launch needs no
 // cudaFuncSetAttribute opt-in and no occupancy auto-tune.
-__global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_height,
+template <WarpSampleCacheMode CacheMode>
+__global__ void __launch_bounds__(kWarpKernelBlockSize, 7)
+icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_height,
                                         const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
                                         int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
                                         int subset_radius_y, int subset_size, float conv_criterion,
@@ -1544,13 +1727,10 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
                                         GpuPoiOutput* __restrict__ poi_out, int poi_count)
 {
   constexpr unsigned kFullWarp = 0xffffffffu;
-  // Per-warp broadcast slot for the deformation parameters, mirroring the
-  // legacy kernel's shared params[].
   __shared__ float s_params[kWarpsPerIterationBlock][kParamCount];
+  extern __shared__ float s_warp_tar[];
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  // poi_idx is warp-uniform; out-of-range warps (the count % 4 tail) exit
-  // together.
   const int poi_idx = blockIdx.x * kWarpsPerIterationBlock + warp_id;
   if (poi_idx >= poi_count)
   {
@@ -1583,6 +1763,15 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
   const int subset_width = 2 * subset_radius_x + 1;
   const int center_x = static_cast<int>(poi_x);
   const int center_y = static_cast<int>(poi_y);
+  const int center_idx = center_y * ref_width + center_x;
+
+  // Hoist integer division/modulo invariants outside the iteration loop:
+  // stepping (cur_x, cur_y) by +32 with one conditional wrap reproduces
+  // (idx % subset_width, idx / subset_width) exactly for every subset_width >= 1.
+  const int lane_x0 = lane % subset_width;
+  const int lane_y0 = lane / subset_width;
+  const int step_x = 32 % subset_width;
+  const int step_y = 32 / subset_width;
 
   if (lane < kParamCount)
   {
@@ -1590,16 +1779,7 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
   }
   __syncwarp(kFullWarp);
   float* params = s_params[warp_id];
-  // Row lane of the iteration-invariant inverse Hessian (lanes 0-5 only).
-  float invh_row[kParamCount];
-  if (lane < kParamCount)
-  {
-#pragma unroll
-    for (int c = 0; c < kParamCount; ++c)
-    {
-      invh_row[c] = poi_inv_hessian[lane * kParamCount + c];
-    }
-  }
+
 
   float final_znssd = 4.0f;
   float final_conv = 0.0f;
@@ -1607,8 +1787,10 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
   bool failed = false;
   bool oob_rejected = false;
 
-  const bool cache_samples = subset_size <= 32 * kWarpCacheSlots;
-  float tar_cache[kWarpCacheSlots] = {};
+  float tar_cache[CacheMode == WarpSampleCacheMode::RegCache ? kWarpCacheSlots : 1] = {};
+  float* warp_tar_cache = (CacheMode == WarpSampleCacheMode::SmemCache)
+      ? (s_warp_tar + warp_id * subset_size)
+      : nullptr;
 
   while (iteration < stop_condition)
   {
@@ -1616,61 +1798,100 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
     bool nan_seen = false;
     bool oob_seen = false;
 
-    // Pass 1: sample the warped target subset and reduce the target sum.
-    // Only in-range samples enter the sum, exactly as in the legacy kernel.
+    const float p0 = params[0];
+    const float w00 = 1.0f + params[1];
+    const float p2 = params[2];
+    const float p3 = params[3];
+    const float p4 = params[4];
+    const float w11 = 1.0f + params[5];
+
+    float first_sample = 0.0f;
     float sum_local = 0.0f;
-    if (cache_samples)
+    if constexpr (CacheMode == WarpSampleCacheMode::RegCache)
     {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
 #pragma unroll
       for (int s = 0; s < kWarpCacheSlots; ++s)
       {
         const int idx = lane + s * 32;
         if (idx < subset_size)
         {
-          const int lx = idx % subset_width - subset_radius_x;
-          const int ly = idx / subset_width - subset_radius_y;
+          const int lx = cur_x - subset_radius_x;
+          const int ly = cur_y - subset_radius_y;
           bool sampled = false;
-          const float value = sampleTargetValue(tar_b, tar_width, tar_height, poi_x, poi_y,
-                                                params, lx, ly, nan_seen, oob_seen, sampled);
+          const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+                                                      p0, w00, p2, p3, p4, w11, lx, ly,
+                                                      nan_seen, oob_seen, sampled);
           tar_cache[s] = value;
           if (sampled)
           {
             sum_local += value;
           }
+          cur_x += step_x;
+          cur_y += step_y;
+          if (cur_x >= subset_width)
+          {
+            cur_x -= subset_width;
+            cur_y += 1;
+          }
+        }
+      }
+    }
+    else if constexpr (CacheMode == WarpSampleCacheMode::SmemCache)
+    {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
+      for (int idx = lane; idx < subset_size; idx += 32)
+      {
+        const int lx = cur_x - subset_radius_x;
+        const int ly = cur_y - subset_radius_y;
+        bool sampled = false;
+        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+                                                    p0, w00, p2, p3, p4, w11, lx, ly,
+                                                    nan_seen, oob_seen, sampled);
+        warp_tar_cache[idx] = value;
+        if (idx == 0) first_sample = value;
+        if (sampled)
+        {
+          sum_local += value;
+        }
+        cur_x += step_x;
+        cur_y += step_y;
+        if (cur_x >= subset_width)
+        {
+          cur_x -= subset_width;
+          cur_y += 1;
         }
       }
     }
     else
     {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
       for (int idx = lane; idx < subset_size; idx += 32)
       {
-        const int lx = idx % subset_width - subset_radius_x;
-        const int ly = idx / subset_width - subset_radius_y;
+        const int lx = cur_x - subset_radius_x;
+        const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValue(tar_b, tar_width, tar_height, poi_x, poi_y,
-                                              params, lx, ly, nan_seen, oob_seen, sampled);
+        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+                                                    p0, w00, p2, p3, p4, w11, lx, ly,
+                                                    nan_seen, oob_seen, sampled);
+        if (idx == 0) first_sample = value;
         if (sampled)
         {
           sum_local += value;
         }
+        cur_x += step_x;
+        cur_y += step_y;
+        if (cur_x >= subset_width)
+        {
+          cur_x -= subset_width;
+          cur_y += 1;
+        }
       }
     }
-    // One ballot covers both sampling faults, so the common path (neither
-    // fault) costs exactly the one warp vote this kernel already paid for the
-    // NaN flag; the second ballot runs only when some lane raised a flag.
-    //
-    // Out of range wins over NaN, matching the CPU: there the interpolator
-    // returns its -1.f sentinel for both, and upstream baa3de6's check sees
-    // that sentinel before anything else runs.  The decision is taken at the
-    // same point as the CPU's -- after the warped subset is sampled, before
-    // its mean and norm are formed -- so no fabricated sample ever reaches the
-    // ZNSSD cost or the Newton step.  The vote is warp-uniform, so every lane
-    // leaves the loop together.
-    //
-    // A NaN-only iteration keeps this kernel's pre-existing -5 treatment: as
-    // in the legacy kernel the flag is merely recorded here and acted on at
-    // the end of the iteration, which is why setting it before the sum
-    // reduction rather than after changes nothing.
+
     if (__any_sync(kFullWarp, nan_seen || oob_seen))
     {
       if (__any_sync(kFullWarp, oob_seen))
@@ -1687,32 +1908,63 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
     }
     const float tar_mean = __shfl_sync(kFullWarp, sum_local, 0) / static_cast<float>(subset_size);
 
-    // Pass 2: center the samples and reduce the target norm.
+    const float target_first = __shfl_sync(
+        kFullWarp, (CacheMode == WarpSampleCacheMode::RegCache) ? tar_cache[0] : first_sample, 0);
+    bool varies = false;
+
     float norm_local = 0.0f;
-    if (cache_samples)
+    if constexpr (CacheMode == WarpSampleCacheMode::RegCache)
     {
 #pragma unroll
       for (int s = 0; s < kWarpCacheSlots; ++s)
       {
         if (lane + s * 32 < subset_size)
         {
+          varies |= tar_cache[s] != target_first;
           tar_cache[s] -= tar_mean;
           norm_local += tar_cache[s] * tar_cache[s];
         }
       }
     }
-    else
+    else if constexpr (CacheMode == WarpSampleCacheMode::SmemCache)
     {
       for (int idx = lane; idx < subset_size; idx += 32)
       {
-        const int lx = idx % subset_width - subset_radius_x;
-        const int ly = idx / subset_width - subset_radius_y;
-        bool sampled = false;
-        const float value = sampleTargetValue(tar_b, tar_width, tar_height, poi_x, poi_y,
-                                              params, lx, ly, nan_seen, oob_seen, sampled);
+        const float value = warp_tar_cache[idx];
+        varies |= value != target_first;
         const float centered = value - tar_mean;
+        warp_tar_cache[idx] = centered;
         norm_local += centered * centered;
       }
+    }
+    else
+    {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
+      for (int idx = lane; idx < subset_size; idx += 32)
+      {
+        const int lx = cur_x - subset_radius_x;
+        const int ly = cur_y - subset_radius_y;
+        bool sampled = false;
+        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+                                                    p0, w00, p2, p3, p4, w11, lx, ly,
+                                                    nan_seen, oob_seen, sampled);
+        varies |= value != target_first;
+        const float centered = value - tar_mean;
+        norm_local += centered * centered;
+        cur_x += step_x;
+        cur_y += step_y;
+        if (cur_x >= subset_width)
+        {
+          cur_x -= subset_width;
+          cur_y += 1;
+        }
+      }
+    }
+    if (!__any_sync(kFullWarp, varies))
+    {
+      failed = true;
+      break;
     }
     for (int offset = 16; offset > 0; offset /= 2)
     {
@@ -1720,32 +1972,28 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
     }
     const float tar_norm = sqrtf(fmaxf(__shfl_sync(kFullWarp, norm_local, 0), 1.0e-12f));
 
-    // Pass 3: ZNSSD error sum and the six steepest-descent numerator
-    // components (FP32 accumulation, same as the legacy kernel).  The
-    // per-pixel quotient poi_ref_norm / tar_norm is hoisted to a per-lane
-    // invariant; the division is deterministic, so the value is identical.
     const float norm_scale = poi_ref_norm / tar_norm;
     float err_local = 0.0f;
     float num_local[kParamCount] = {};
-    if (cache_samples)
+    if constexpr (CacheMode == WarpSampleCacheMode::RegCache)
     {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
 #pragma unroll
       for (int s = 0; s < kWarpCacheSlots; ++s)
       {
         const int idx = lane + s * 32;
         if (idx < subset_size)
         {
-          const int lx = idx % subset_width - subset_radius_x;
-          const int ly = idx / subset_width - subset_radius_y;
-          const int gx0 = center_x + lx;
-          const int gy0 = center_y + ly;
-          // K2: same zero-mean reference expression as the legacy preamble.
-          const float ref_zero_mean = ref[gy0 * ref_width + gx0] - poi_ref_mean;
+          const int lx = cur_x - subset_radius_x;
+          const int ly = cur_y - subset_radius_y;
+          const int ref_off = center_idx + ly * ref_width + lx;
+          const float ref_zero_mean = ref[ref_off] - poi_ref_mean;
           const float error = tar_cache[s] * norm_scale - ref_zero_mean;
           err_local += error * error;
 
-          const float gxd = ref_grad_x[gy0 * ref_width + gx0];
-          const float gyd = ref_grad_y[gy0 * ref_width + gx0];
+          const float gxd = ref_grad_x[ref_off];
+          const float gyd = ref_grad_y[ref_off];
           const float lxd = static_cast<float>(lx);
           const float lyd = static_cast<float>(ly);
           const float err_d = error;
@@ -1755,27 +2003,32 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
           {
             num_local[i] += sd[i] * err_d;
           }
+          cur_x += step_x;
+          cur_y += step_y;
+          if (cur_x >= subset_width)
+          {
+            cur_x -= subset_width;
+            cur_y += 1;
+          }
         }
       }
     }
-    else
+    else if constexpr (CacheMode == WarpSampleCacheMode::SmemCache)
     {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
       for (int idx = lane; idx < subset_size; idx += 32)
       {
-        const int lx = idx % subset_width - subset_radius_x;
-        const int ly = idx / subset_width - subset_radius_y;
-        bool sampled = false;
-        const float value = sampleTargetValue(tar_b, tar_width, tar_height, poi_x, poi_y,
-                                              params, lx, ly, nan_seen, oob_seen, sampled);
-        const float centered = value - tar_mean;
-        const int gx0 = center_x + lx;
-        const int gy0 = center_y + ly;
-        const float ref_zero_mean = ref[gy0 * ref_width + gx0] - poi_ref_mean;
+        const int lx = cur_x - subset_radius_x;
+        const int ly = cur_y - subset_radius_y;
+        const float centered = warp_tar_cache[idx];
+        const int ref_off = center_idx + ly * ref_width + lx;
+        const float ref_zero_mean = ref[ref_off] - poi_ref_mean;
         const float error = centered * norm_scale - ref_zero_mean;
         err_local += error * error;
 
-        const float gxd = ref_grad_x[gy0 * ref_width + gx0];
-        const float gyd = ref_grad_y[gy0 * ref_width + gx0];
+        const float gxd = ref_grad_x[ref_off];
+        const float gyd = ref_grad_y[ref_off];
         const float lxd = static_cast<float>(lx);
         const float lyd = static_cast<float>(ly);
         const float err_d = error;
@@ -1785,13 +2038,54 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
         {
           num_local[i] += sd[i] * err_d;
         }
+        cur_x += step_x;
+        cur_y += step_y;
+        if (cur_x >= subset_width)
+        {
+          cur_x -= subset_width;
+          cur_y += 1;
+        }
+      }
+    }
+    else
+    {
+      int cur_x = lane_x0;
+      int cur_y = lane_y0;
+      for (int idx = lane; idx < subset_size; idx += 32)
+      {
+        const int lx = cur_x - subset_radius_x;
+        const int ly = cur_y - subset_radius_y;
+        bool sampled = false;
+        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+                                                    p0, w00, p2, p3, p4, w11, lx, ly,
+                                                    nan_seen, oob_seen, sampled);
+        const float centered = value - tar_mean;
+        const int ref_off = center_idx + ly * ref_width + lx;
+        const float ref_zero_mean = ref[ref_off] - poi_ref_mean;
+        const float error = centered * norm_scale - ref_zero_mean;
+        err_local += error * error;
+
+        const float gxd = ref_grad_x[ref_off];
+        const float gyd = ref_grad_y[ref_off];
+        const float lxd = static_cast<float>(lx);
+        const float lyd = static_cast<float>(ly);
+        const float err_d = error;
+        const float sd[kParamCount] = {gxd, gxd * lxd, gxd * lyd, gyd, gyd * lxd, gyd * lyd};
+#pragma unroll
+        for (int i = 0; i < kParamCount; ++i)
+        {
+          num_local[i] += sd[i] * err_d;
+        }
+        cur_x += step_x;
+        cur_y += step_y;
+        if (cur_x >= subset_width)
+        {
+          cur_x -= subset_width;
+          cur_y += 1;
+        }
       }
     }
 
-    // One fused butterfly reduces the error sum and the six numerator
-    // components; lane 0 then holds every total, which is broadcast back so
-    // lanes 0-5 can each solve one row of dp = invH * num in double (float
-    // numerator promoted, the same split as the legacy K1).
     for (int offset = 16; offset > 0; offset /= 2)
     {
       err_local += __shfl_down_sync(kFullWarp, err_local, offset);
@@ -1813,7 +2107,7 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
 #pragma unroll
       for (int c = 0; c < kParamCount; ++c)
       {
-        dp_d += static_cast<double>(invh_row[c]) * num_local[c];
+        dp_d += static_cast<double>(__ldg(poi_inv_hessian + lane * kParamCount + c)) * num_local[c];
       }
     }
     const float dp_row = static_cast<float>(dp_d);
@@ -1824,10 +2118,6 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
       dp[r] = __shfl_sync(kFullWarp, dp_row, r);
     }
 
-    // Lane 0 runs the unchanged divergence guard, inverse-compositional
-    // warp update and convergence computation.  As in the legacy kernel the
-    // compose still runs when the divergence guard fires; the updated
-    // parameters are discarded only when the output record is written.
     bool solve_failed = false;
     if (lane == 0)
     {
@@ -1867,10 +2157,6 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
       failed = failed || solve_failed;
     }
 
-    // Broadcast lane 0's update: the convergence value and failure flag by
-    // shuffle, the parameters through the shared slot below (the
-    // __syncwarp publishes them before the next iteration reads them), so
-    // the break decision and every lane's state stay warp-uniform.
     final_conv = __shfl_sync(kFullWarp, final_conv, 0);
     int failed_flag = failed ? 1 : 0;
     failed_flag = __shfl_sync(kFullWarp, failed_flag, 0);
@@ -1923,6 +2209,52 @@ __global__ void icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar
         poi_out[poi_idx].zncc = -4.0f;
       }
     }
+  }
+}
+
+void launchWarpIterationKernel(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
+                               int batch_start, int batch_count, cudaStream_t stream)
+{
+  const int warp_grid = (batch_count + kWarpsPerIterationBlock - 1) / kWarpsPerIterationBlock;
+  if (buffers.subset_size <= 32 * kWarpCacheSlots)
+  {
+    icgnIterationKernelWarp<WarpSampleCacheMode::RegCache><<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
+        buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+        buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
+        buffers.subset_size, impl.conv_criterion, impl.stop_condition,
+        buffers.d_ref,
+        buffers.d_ref_mean + batch_start,
+        buffers.d_ref_norm + batch_start,
+        buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
+        buffers.d_poi_precompute + batch_start,
+        buffers.d_poi_out + batch_start, batch_count);
+  }
+  else if (buffers.warp_use_smem_cache)
+  {
+    icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache>
+        <<<warp_grid, kWarpKernelBlockSize, buffers.warp_shared_bytes, stream>>>(
+        buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+        buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
+        buffers.subset_size, impl.conv_criterion, impl.stop_condition,
+        buffers.d_ref,
+        buffers.d_ref_mean + batch_start,
+        buffers.d_ref_norm + batch_start,
+        buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
+        buffers.d_poi_precompute + batch_start,
+        buffers.d_poi_out + batch_start, batch_count);
+  }
+  else
+  {
+    icgnIterationKernelWarp<WarpSampleCacheMode::NoCache><<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
+        buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+        buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
+        buffers.subset_size, impl.conv_criterion, impl.stop_condition,
+        buffers.d_ref,
+        buffers.d_ref_mean + batch_start,
+        buffers.d_ref_norm + batch_start,
+        buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
+        buffers.d_poi_precompute + batch_start,
+        buffers.d_poi_out + batch_start, batch_count);
   }
 }
 
@@ -2148,6 +2480,7 @@ void releaseBuffers(CudaBuffers& buffers)
   destroyPersistentStreams(buffers);
   freeBuffer(buffers.d_ref);
   releaseTarView(buffers);
+  freeHostBuffer(buffers.h_tar);
   freeBuffer(buffers.d_ref_grad_x);
   freeBuffer(buffers.d_ref_grad_y);
   freeBuffer(buffers.d_poi_in);
@@ -2184,6 +2517,28 @@ void stagePoiInputAndLayout(CudaBuffers& buffers, const std::vector<POI2D>& poi_
     input.p[4] = poi.deformation.vx;
     input.p[5] = poi.deformation.vy;
     buffers.staged_layout[i] = makeLayoutPoint(poi.x, poi.y);
+  }
+}
+
+void stagePoiDeformationOnly(CudaBuffers& buffers, const std::vector<POI2D>& poi_queue,
+                             int start, int count)
+{
+  if (count <= 0)
+  {
+    return;
+  }
+
+#pragma omp parallel for if(count >= 4096) schedule(static)
+  for (int i = 0; i < count; ++i)
+  {
+    const POI2D& poi = poi_queue[start + i];
+    GpuPoiInput& input = buffers.h_poi_in[i];
+    input.p[0] = poi.deformation.u;
+    input.p[1] = poi.deformation.ux;
+    input.p[2] = poi.deformation.uy;
+    input.p[3] = poi.deformation.v;
+    input.p[4] = poi.deformation.vx;
+    input.p[5] = poi.deformation.vy;
   }
 }
 
@@ -2273,7 +2628,7 @@ void prepareRefBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers, int dev
   checkCuda(cudaGetLastError(), "launch prepareRef kernel");
   checkCuda(cudaDeviceSynchronize(), "sync prepareRef kernel");
   tuneLaunchConfig(buffers);
-  configureDynamicSharedMemory(buffers, device_id);
+  configureDynamicSharedMemory(impl, buffers, device_id);
   buffers.ref_prepared = true;
   buffers.poi_prepared = false;
   buffers.prepared_poi_count = 0;
@@ -2315,19 +2670,60 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
     malloc_sec = wallSeconds() - malloc_start;
   }
 
-  double host_start = wallSeconds();
-  std::vector<float> tar_host(tar_pixels);
-  for (int y = 0; y < buffers.tar_height; ++y)
+  if (buffers.h_tar == nullptr || tar_pixels > buffers.h_tar_capacity_pixels)
   {
-    for (int x = 0; x < buffers.tar_width; ++x)
+    double free_start = wallSeconds();
+    freeHostBuffer(buffers.h_tar);
+    buffers.h_tar_capacity_pixels = 0;
+    free_sec += wallSeconds() - free_start;
+
+    double malloc_start = wallSeconds();
+    checkCuda(cudaHostAlloc(&buffers.h_tar, tar_bytes, cudaHostAllocDefault),
+              "cudaHostAlloc h_tar");
+    buffers.h_tar_capacity_pixels = tar_pixels;
+    malloc_sec += wallSeconds() - malloc_start;
+  }
+
+  double host_start = wallSeconds();
+  const int width = buffers.tar_width;
+  const int height = buffers.tar_height;
+  float* tar_host = buffers.h_tar;
+  const auto& eg_mat = impl.tar_img->eg_mat;
+  if constexpr (decltype(impl.tar_img->eg_mat)::IsRowMajor)
+  {
+    std::memcpy(tar_host, eg_mat.data(), tar_bytes);
+  }
+  else
+  {
+    // Eigen::MatrixXf is column-major: element (y, x) is at data[x * stride + y].
+    // Tile in 32x32 blocks so column-major reads and row-major writes stay cache-friendly.
+    const float* src = eg_mat.data();
+    const size_t col_stride = static_cast<size_t>(eg_mat.outerStride());
+    constexpr int kTile = 32;
+    const int tile_rows = (height + kTile - 1) / kTile;
+    const int tile_cols = (width + kTile - 1) / kTile;
+    const int total_tiles = tile_rows * tile_cols;
+#pragma omp parallel for if(tar_pixels >= 65536) schedule(static)
+    for (int tile_idx = 0; tile_idx < total_tiles; ++tile_idx)
     {
-      tar_host[y * buffers.tar_width + x] = impl.tar_img->eg_mat(y, x);
+      const int ty = (tile_idx / tile_cols) * kTile;
+      const int tx = (tile_idx % tile_cols) * kTile;
+      const int y_end = std::min(ty + kTile, height);
+      const int x_end = std::min(tx + kTile, width);
+      for (int x = tx; x < x_end; ++x)
+      {
+        const float* col = src + static_cast<size_t>(x) * col_stride;
+        for (int y = ty; y < y_end; ++y)
+        {
+          tar_host[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = col[y];
+        }
+      }
     }
   }
   host_staging_sec = wallSeconds() - host_start;
 
   double h2d_start = wallSeconds();
-  checkCuda(cudaMemcpy(buffers.d_tar, tar_host.data(), tar_bytes, cudaMemcpyHostToDevice), "copy tar image");
+  checkCuda(cudaMemcpy(buffers.d_tar, tar_host, tar_bytes, cudaMemcpyHostToDevice), "copy tar image");
   h2d_sec = wallSeconds() - h2d_start;
 
   dim3 block2d(16, 16);
@@ -2352,7 +2748,9 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
 }
 
 DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi_queue,
-                             int start, int count, int device_id)
+                             int start, int count, int device_id,
+                             bool assume_prepared_layout = false,
+                             const ICGN2D1CudaMvp::PreparedLayoutSeedFillFn* fill_seeds = nullptr)
 {
   DeviceWork work;
   work.device_id = device_id;
@@ -2375,16 +2773,39 @@ DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi
   work.buffers = buffers;
 
   double staging_start = wallSeconds();
-  stagePoiInputAndLayout(*buffers, poi_queue, start, count);
-  impl.profile_stats.compute_poi_in_staging_sec += wallSeconds() - staging_start;
+  bool layout_matches = false;
+  if (assume_prepared_layout)
+  {
+    static_assert(sizeof(GpuPoiInput) == 8 * sizeof(float),
+                  "GpuPoiInput stride must be 8 floats for direct seed fill");
+    if (fill_seeds != nullptr)
+    {
+      (*fill_seeds)(start, count, &buffers->h_poi_in[0].p[0],
+                    sizeof(GpuPoiInput) / sizeof(float));
+    }
+    else
+    {
+      stagePoiDeformationOnly(*buffers, poi_queue, start, count);
+    }
+    impl.profile_stats.compute_poi_in_staging_sec += wallSeconds() - staging_start;
+    layout_matches = true;
+  }
+  else
+  {
+    stagePoiInputAndLayout(*buffers, poi_queue, start, count);
+    impl.profile_stats.compute_poi_in_staging_sec += wallSeconds() - staging_start;
 
-  double guard_start = wallSeconds();
-  bool layout_matches = stagedLayoutMatchesPrepared(*buffers, count);
-  impl.profile_stats.compute_layout_precompute_guard_sec += wallSeconds() - guard_start;
+    double guard_start = wallSeconds();
+    layout_matches = stagedLayoutMatchesPrepared(*buffers, count);
+    impl.profile_stats.compute_layout_precompute_guard_sec += wallSeconds() - guard_start;
+  }
 
   double h2d_start = wallSeconds();
   if (!layout_matches)
   {
+    // Invalidate prepared state before upload/precompute so an exception mid-rebuild
+    // never leaves stale prepared_layout paired with overwritten h_poi_in coordinates.
+    buffers->poi_prepared = false;
     // Layout changed (first frame of an event): keep the legacy whole-array
     // synchronous upload so the precompute kernel sees the complete input
     // before the iteration kernels launch.
@@ -2410,6 +2831,7 @@ DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi
   work.stream_count = stream_count;
   impl.profile_stats.compute_stream_management_sec += wallSeconds() - stream_start;
 
+  ensureIterationKernelConfigured(impl, *buffers, device_id, /*log_config=*/false);
   int batch_size = (count + stream_count - 1) / stream_count;
   size_t iter_shared = iterationSharedBytes(buffers->iteration_block_size, buffers->subset_size);
 
@@ -2444,17 +2866,7 @@ DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi
       // blocks of 128 threads, zero dynamic shared memory; the kernel
       // early-outs whole warps whose POI index is out of range.  The same
       // per-stream chunking as the legacy path applies unchanged.
-      const int warp_grid = (batch_count + kWarpsPerIterationBlock - 1) / kWarpsPerIterationBlock;
-      icgnIterationKernelWarp<<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
-          buffers->d_tar_b, buffers->tar_width, buffers->tar_height, buffers->d_ref_grad_x, buffers->d_ref_grad_y,
-          buffers->ref_width, buffers->d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
-          buffers->subset_size, impl.conv_criterion, impl.stop_condition,
-          buffers->d_ref,
-          buffers->d_ref_mean + batch_start,
-          buffers->d_ref_norm + batch_start,
-          buffers->d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-          buffers->d_poi_precompute + batch_start,
-          buffers->d_poi_out + batch_start, batch_count);
+      launchWarpIterationKernel(impl, *buffers, batch_start, batch_count, stream);
     }
     else
     {
@@ -2632,6 +3044,7 @@ DeviceWork enqueueGatheredDeviceWork(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& bu
   work.stream_count = stream_count;
   impl.profile_stats.compute_stream_management_sec += wallSeconds() - stream_start;
 
+  ensureIterationKernelConfigured(impl, buffers, device_id, /*log_config=*/false);
   int batch_size = (count + stream_count - 1) / stream_count;
   size_t iter_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
 
@@ -2655,17 +3068,7 @@ DeviceWork enqueueGatheredDeviceWork(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& bu
     {
       // Warp-per-POI launch (review-2026-09-02 §2.3); same chunking as the
       // gathered legacy path.
-      const int warp_grid = (batch_count + kWarpsPerIterationBlock - 1) / kWarpsPerIterationBlock;
-      icgnIterationKernelWarp<<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
-          buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
-          buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
-          buffers.subset_size, impl.conv_criterion, impl.stop_condition,
-          buffers.d_ref,
-          buffers.d_ref_mean + batch_start,
-          buffers.d_ref_norm + batch_start,
-          buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-          buffers.d_poi_precompute + batch_start,
-          buffers.d_poi_out + batch_start, batch_count);
+      launchWarpIterationKernel(impl, buffers, batch_start, batch_count, stream);
     }
     else
     {
@@ -2937,6 +3340,64 @@ void icgn2d1CudaMvpCompute(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi_q
     finalizeDeviceWork(impl, work, poi_queue);
   }
   impl.profile_stats.compute_total_sec += wallSeconds() - compute_start;
+}
+
+bool icgn2d1CudaMvpComputePreparedLayout(
+    ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi_queue,
+    const ICGN2D1CudaMvp::PreparedLayoutSeedFillFn* fill_seeds)
+{
+  if (poi_queue.empty())
+  {
+    return true;
+  }
+
+  struct DeviceRange
+  {
+    int device_id;
+    int start;
+    int count;
+  };
+  std::vector<DeviceRange> ranges;
+  if (impl.dual_gpu && poi_queue.size() > 1)
+  {
+    int first_count = static_cast<int>(poi_queue.size() / 2);
+    int second_count = static_cast<int>(poi_queue.size()) - first_count;
+    ranges.push_back({0, 0, first_count});
+    ranges.push_back({1, first_count, second_count});
+  }
+  else
+  {
+    ranges.push_back({impl.device_id, 0, static_cast<int>(poi_queue.size())});
+  }
+
+  for (const auto& range : ranges)
+  {
+    CudaBuffers* buffers = findCudaBuffers(impl, range.device_id);
+    if (buffers == nullptr || !buffers->ref_prepared || !buffers->tar_prepared
+        || !buffers->poi_prepared || buffers->prepared_poi_count != range.count
+        || static_cast<int>(buffers->prepared_layout.size()) != range.count
+        || buffers->h_poi_in == nullptr || buffers->poi_capacity < range.count)
+    {
+      return false;
+    }
+  }
+
+  double compute_start = wallSeconds();
+  impl.profile_stats.compute_calls += 1;
+
+  std::vector<DeviceWork> work_items;
+  work_items.reserve(ranges.size());
+  for (const auto& range : ranges)
+  {
+    work_items.push_back(enqueueDeviceWork(impl, poi_queue, range.start, range.count,
+                                           range.device_id, true, fill_seeds));
+  }
+  for (auto& work : work_items)
+  {
+    finalizeDeviceWork(impl, work, poi_queue);
+  }
+  impl.profile_stats.compute_total_sec += wallSeconds() - compute_start;
+  return true;
 }
 
 bool icgn2d1CudaMvpComputeGathered(ICGN2D1CudaMvp::Impl& impl,

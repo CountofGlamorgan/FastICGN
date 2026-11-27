@@ -112,6 +112,14 @@ has no measurement.
   information bar. `smoke/run_zero_texture_gate.py` (ctest `zero_texture`)
   asserts the rule on both backends.
 
+Both CUDA iteration kernels report `zncc = -5` when all samples in the
+warped target subset are equal. Its normalized correlation is undefined.
+This test uses exact equality and preserves the existing out-of-bounds priority.
+Compared with production a5e16f4 on all six anchor workloads, 20,714 raw
+records changed, all already invalid and still invalid (y = 41..68). Every
+valid record remained byte-identical. The old digests are retained in
+`smoke/run_production_anchors.sh`.
+
 So the two backends' `-3` counts are not comparable as totals, and a difference
 between them is not by itself a parity failure. On this project's reference
 sequence (the author's laboratory dataset, `30 kN/event10` reference frame,
@@ -478,7 +486,7 @@ worth knowing:
 | `warning_details` (top level and per event) | every entry, information included, as `{code, severity, detail}` with severity `info`, `warn` or `fail` and the full detail (saturated percentage, exit code and `Error:` line, ...); the top-level list holds binary, provenance, argument and `--strict` pre-check entries (the latter with `stage: strict_precheck` and `event`). Every code, its severity and what to do are in the contract under `outputs.json_summary.warning_vocabulary` |
 | `events[].status` | `ok` or `fail` for that event, from the same severities; read it for every event, since without `--strict` a campaign exits 0 even when events failed |
 | `events[].cod_csv` | the COD CSV this run wrote, only when the event is `ok`; `null` for a failed event (`stale_cod_csv` then names any older file left at that path) |
-| `events[].field_dir`, `field_dir_exists` | the event's frame directory, as before whether or not it still exists, and whether it does; COD mode deletes it after the aggregation unless `--keep-frames` (an empty COD included; `--strict` keeps those frames for diagnosis) |
+| `events[].field_dir`, `field_dir_exists` | the event's frame directory, as before whether or not it still exists, and whether it does; COD mode retains frames and ledger on CSV publication failure. After successful publication it removes the frames unless `--keep-frames` was requested or `--strict` retained an empty COD for diagnosis |
 | `events[].cod_mode` | the aggregation that actually ran (`naive` by default since 2026-10-05, or `fillboundary`; always equal to `events[].cod_method`); `null` in full-field mode |
 | `events[].valid_ratio` | pooled `finite(zncc) && zncc >= 0` over all parsed frames |
 | `events[].geometry` | subset size and radius, step, the lines `[L0, L1]`, their separation in px and mm, the fill-boundary target `(L0 + L1) / 2` and extrapolation distances (`null` under the default naive), the ROI, and (added 2026-10-05) the event's `interface_y`, its `interface_y_source` (`interface_y` = the `--interface-y` default, `event_interface_y` = an `--event-interface-y` option) and the matching options `interface_y_overrides` (`[]` for the default; all three `null` with `--line-y` or in full-field mode) |
@@ -488,14 +496,6 @@ worth knowing:
 | `events[].input_saturation` | (added 2026-10-04) what `input_8bit_max_255` is graded on, at effective depth 8 (`null` otherwise): `basis` (`line_bands` in COD mode, `frame` in full-field mode), the graded `value` (COD: the largest band fraction), `threshold` (`--saturation-warn-fraction`, default 0.05; `info` up to it, `warn` above), `frame_fraction`, the `severity` the warning got (`null` when no pixel is 255; always `warn` for a container deeper than 8 bits), `container_bit_depth`, and in COD mode `lines`: per measurement line its `y`, the band (`band_rows` = `[L - r, L + r]`, `band_cols` = `[x0 - r, x1 + r]` for `--roi-cols x0,x1`, else the binary's POI range on the line `+/- r`, inclusive and clipped to the image: the pixels of the subsets the COD uses), its `band_fraction` at 255, the number of `subsets` and the fractions of them with any pixel at 255 (`subsets_with_saturation`) and with more than 10 % at 255 (`subsets_over_10pct`). See [quality checks](quality-checks.md#5-saturation) |
 | `events[].target_frames_available`, `target_frames_selected` | targets found after the reference, and how many ran (`--max-frames`) |
 | `events[].binary_exit_code`, `binary_stderr_log`, `binary_totals`, `remediation` | the binary's exit code, its stderr log (written while the binary runs: the command line first, the exit code appended at the end, so a killed pipeline still leaves it), the end-of-run counters it printed (processed frames, whole-frame and POI-level fallback, verified resume), and one actionable sentence when it failed |
-
-For a 16-bit grayscale PNG, `container_bit_depth` is 16 in both the dry-run's
-`first_frame` and `input_saturation`, including on older Pillow versions that
-decode it into a 32-bit integer array. `first_frame.dtype` and `pillow_mode`
-still describe that decoded array; neither pixels nor their conversion to
-8-bit are changed. Other formats retain their existing depth reporting,
-including 32-bit integer TIFF. A dark 16-bit PNG is still 16-bit even when all
-observed values fit in 8 bits.
 
 Exit codes: 0, 1 and 2 keep their historical meaning; `--strict` adds 3 (the run
 finished but an event failed) and refuses with 2 whatever the dry-run would
@@ -515,3 +515,14 @@ or `max_frames_applied`) are context only.
 The full machine-readable contract — every parameter, default, error code and
 output field — is `pipeline/interface_contract.json`, also printed by
 `python3 pipeline/dic_pipeline.py --describe`.
+
+For PNG input the pipeline reads the per-sample bit depth from IHDR (with a
+mode `I` fallback to 16 bits for older Pillow versions that decode 16-bit
+grayscale PNG into a 32-bit integer array; `first_frame.dtype` and `pillow_mode`
+still describe the decoded array, and a dark 16-bit PNG remains 16-bit even when
+all observed values fit in 8 bits). For TIFF it reads BitsPerSample and uses it
+when it is deeper than the decoded preview, while genuine 32-bit integer TIFF
+retains `container_bit_depth` 32. When Pillow decodes 16-bit colour (PNG or
+TIFF) as uint8, native extrema and the low-four-bit pattern are unknown (null).
+The probe recommends 16-bit input; explicit 12-bit camera settings can still be
+used.

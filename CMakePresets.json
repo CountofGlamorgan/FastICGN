@@ -27,6 +27,15 @@
       }
     },
     {
+      "name": "cuda-portable",
+      "inherits": "cuda-release",
+      "displayName": "CUDA Release (portable multi-architecture)",
+      "description": "CUDA ICGN + cuFFT FFTCC compiled for Turing, Ampere, Ada, and Hopper GPUs (sm_75/80/86/89/90), no FFTW, no tests.",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90"
+      }
+    },
+    {
       "name": "cuda-tests",
       "inherits": "cuda-release",
       "displayName": "CUDA Release + regression tests",
@@ -62,6 +71,10 @@
       "configurePreset": "cuda-release"
     },
     {
+      "name": "cuda-portable",
+      "configurePreset": "cuda-portable"
+    },
+    {
       "name": "cuda-tests",
       "configurePreset": "cuda-tests"
     },
@@ -79,6 +92,17 @@
       "name": "cuda-release",
       "configurePreset": "cuda-release",
       "description": "The production configuration registers no tests; this preset succeeds instead of failing. Use cuda-tests to actually run them.",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "ignore"
+      }
+    },
+    {
+      "name": "cuda-portable",
+      "configurePreset": "cuda-portable",
+      "description": "The portable release configuration registers no tests; this preset succeeds instead of failing. Use cuda-tests to actually run them.",
       "output": {
         "outputOnFailure": true
       },

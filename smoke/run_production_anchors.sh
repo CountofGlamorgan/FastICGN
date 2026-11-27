@@ -36,6 +36,16 @@ THREADS="${ANCHOR_THREADS:-10}"
 KEEP_RAW="${ANCHOR_KEEP_RAW:-0}"
 
 # Recorded anchors. Override only with new evidence.
+# Target-side zero texture (2026-11-18): stop the iteration with -5 on an
+# exactly constant sampled target. 20,714 records across all six runs change,
+# all invalid before and after, at y=41..68; all valid records match bytewise.
+# Previous (reference-side zero-texture rule only, production a5e16f4):
+#   60_default      9de34b035eabf21162580100f3f3abf7ffca3a3b384975144275b6edecc28183
+#   60_nofb         c40cbd8b9b66be0a137a6ac3a2cac4e05f061253cbe8f15cb91eaf8e38dec3e2
+#   800_default     3cfea4add5d99363be0bcb4ca6383f776852401a6323e74d28f8b51395b2db12
+#   60_legacy       061248cd3a4557f4619f5654e644ec3b472b9e0392a83ff8dfb627c78e067763
+#   800_legacy      196b4cd2b282432f4f4bf9618376d4a12a1731321bf7f49d24e79a8c39e9f03f
+#   800_fftcc_cpu   86258f57d932028f5d7339839af7436513cdc00709690c80f77d792215543bd5
 #
 # Current values date from 2026-10-19: the CUDA precompute kernel now rejects a
 # zero-texture reference subset (every sampled value equal) before iterating
@@ -65,14 +75,14 @@ KEEP_RAW="${ANCHOR_KEEP_RAW:-0}"
 #     60f no-fallback f12e0cb991692e4c31962a501c5774323d1b31d11ff4101244f48c0b85febf87
 #     800f default   2412d5df4c827110a2f3b207b5c962c24d89c676d4eead489acea01be1b18910
 #     800f fftcc cpu ff4b2e57d9dbdf93c7d44b7c020a4498555dfac30d0f8463e5fc5846fb38d45d
-SHA_60_DEFAULT="${ANCHOR_SHA_60_DEFAULT:-9de34b035eabf21162580100f3f3abf7ffca3a3b384975144275b6edecc28183}"
-SHA_60_NOFB="${ANCHOR_SHA_60_NOFB:-c40cbd8b9b66be0a137a6ac3a2cac4e05f061253cbe8f15cb91eaf8e38dec3e2}"
-SHA_800_DEFAULT="${ANCHOR_SHA_800_DEFAULT:-3cfea4add5d99363be0bcb4ca6383f776852401a6323e74d28f8b51395b2db12}"
-SHA_800_FFTCC_CPU="${ANCHOR_SHA_800_FFTCC_CPU:-86258f57d932028f5d7339839af7436513cdc00709690c80f77d792215543bd5}"
+SHA_60_DEFAULT="${ANCHOR_SHA_60_DEFAULT:-502035985fcc08becae73a8adf5d40ef84f8b796c63c2f0c89db97897665e749}"
+SHA_60_NOFB="${ANCHOR_SHA_60_NOFB:-cc9ecc753b6a8a86f203066c452074749caa4ac20830f50f18626d27525051c7}"
+SHA_800_DEFAULT="${ANCHOR_SHA_800_DEFAULT:-626db840313a088b906dbd3b9afb15a55da5e7e1a2546a567736b339e16272d6}"
+SHA_800_FFTCC_CPU="${ANCHOR_SHA_800_FFTCC_CPU:-75ffe817cf7104ede2ae334f402da043bb1351530d5caea98d3804ece82bd9c6}"
 # The legacy block-per-POI kernel is a separate numerics baseline (see
 # docs/output-format.md), so it carries its own anchors.
-SHA_60_LEGACY="${ANCHOR_SHA_60_LEGACY:-061248cd3a4557f4619f5654e644ec3b472b9e0392a83ff8dfb627c78e067763}"
-SHA_800_LEGACY="${ANCHOR_SHA_800_LEGACY:-196b4cd2b282432f4f4bf9618376d4a12a1731321bf7f49d24e79a8c39e9f03f}"
+SHA_60_LEGACY="${ANCHOR_SHA_60_LEGACY:-e8c13227f6f48729b4cae17f07eb0544cc81969bfd8edc0748ed719f12b11504}"
+SHA_800_LEGACY="${ANCHOR_SHA_800_LEGACY:-2d09bbaee435e7549be894183f5f0d0f81411e44920a693d3571af3d9998c702}"
 
 missing=0
 for var in ANCHOR_BIN ANCHOR_REF ANCHOR_TAR_LIST_60 ANCHOR_TAR_LIST_800; do

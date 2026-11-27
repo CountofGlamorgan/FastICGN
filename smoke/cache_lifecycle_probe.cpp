@@ -260,6 +260,61 @@ void icgnGatherThenCompute(const std::string& dir, int device, ICGN2D1IterationK
   compare(tag + "-compute-after-gather", actual, expected, true);
   check(tag + "-compute-rebuilds-layout", recipient->hasPreparedReference(ref));
 }
+
+void icgnPreparedLayoutFastPath(const std::string& dir, int device, ICGN2D1IterationKernelMode mode)
+{
+  const std::string tag = std::string("icgn-prepared-fast-")
+                          + (mode == ICGN2D1IterationKernelMode::Legacy ? "legacy" : "warp");
+  Image2D ref(dir + "/ref.pgm"), tar(dir + "/tar5.pgm");
+  const auto layout = grid(5.f);
+  auto make = [&] {
+    auto solver = std::make_unique<ICGN2D1CudaMvp>(7, 7, .001f, 10, device);
+    solver->setIterationKernelMode(mode);
+    solver->setImages(ref, tar);
+    return solver;
+  };
+  auto solver = make();
+  auto uncached = layout;
+  check(tag + "-rejects-before-prepare", !solver->computePreparedLayout(uncached));
+
+  solver->prepareRef(layout);
+  solver->prepareTar();
+  auto fast = layout, expected = layout;
+  check(tag + "-prepared-taken", solver->computePreparedLayout(fast));
+  make()->compute(expected);
+  compare(tag + "-prepared-matches-compute", fast, expected, true);
+  check(tag + "-prepared-hits-cache", solver->profileStats().compute_layout_cache_hits == 1);
+
+  auto seeded = layout;
+  for (auto& p : seeded)
+  {
+    p.deformation.u = 0.f;
+    p.deformation.v = 0.f;
+  }
+  const auto seed_source = layout;
+  auto fill = [&](int start, int count, float* dst_p0, size_t stride_floats) {
+    for (int i = 0; i < count; ++i)
+    {
+      const auto& src = seed_source[static_cast<size_t>(start + i)];
+      float* dst = dst_p0 + static_cast<size_t>(i) * stride_floats;
+      dst[0] = src.deformation.u;
+      dst[1] = src.deformation.ux;
+      dst[2] = src.deformation.uy;
+      dst[3] = src.deformation.v;
+      dst[4] = src.deformation.vx;
+      dst[5] = src.deformation.vy;
+    }
+  };
+  check(tag + "-seeded-taken", solver->computePreparedLayoutSeeded(seeded, fill));
+  compare(tag + "-seeded-matches-compute", seeded, expected, true);
+
+  std::vector<POI2D> shorter(layout.begin(), layout.begin() + 4);
+  check(tag + "-rejects-size-mismatch", !solver->computePreparedLayout(shorter));
+
+  solver->setRefImage(ref);
+  auto after_ref_reset = layout;
+  check(tag + "-rejects-after-setRefImage", !solver->computePreparedLayout(after_ref_reset));
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -281,7 +336,10 @@ int main(int argc, char** argv)
         reference(dir, device, indexed, replace_object);
     cacheContract(dir, "gpu-fft", [device] { return std::make_unique<FFTCC2DCuda>(7, 7, device); });
     for (auto mode : {ICGN2D1IterationKernelMode::Warp, ICGN2D1IterationKernelMode::Legacy})
+    {
       icgnGatherThenCompute(dir, device, mode);
+      icgnPreparedLayoutFastPath(dir, device, mode);
+    }
 #ifdef OPENCORR_HAS_FFTW
     cacheContract(dir, "cpu-fft", [] { return std::make_unique<FFTCC2D>(7, 7, 2); });
     // A caller using the upstream DIC interface must still invalidate FFTCC.

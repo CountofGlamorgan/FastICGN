@@ -2149,9 +2149,7 @@ def snapshot(started, ended=False):
     # its frame directory, COD CSV or binary log exists; it is finished once
     # its COD CSV exists, a later event has started or the pipeline has ended.
     # The frames of an event are the most frame files ever seen in its frame
-    # directory: the pipeline deletes that directory after the aggregation and
-    # only then publishes the COD CSV, and the count must not fall back to 0 in
-    # between (seen on the 30 kN campaign, 2026-10-05).
+    # directory: completed COD runs normally remove their frame directory.
     progress = {"updated_at": utc(), "elapsed_s": round(time.monotonic() - started, 1),
                 "events_total": len(plan_events), "events_done": 0,
                 "frames_total": sum(frames for _, frames in plan_events), "frames_done": 0,
@@ -4270,6 +4268,8 @@ def dic_aggregate_cod(
     }
 
     def operation() -> dict[str, Any]:
+        import numpy as np
+
         source = _resolve_read_path(frames_dir, "frames_dir", kind="dir")
         frame_count = _validate_frame_files(source)
         destination = _resolve_write_path(output_path, "output_path")
@@ -4305,7 +4305,7 @@ def dic_aggregate_cod(
             destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
                 cod_um, x_mm, frame_numbers, gauge_mm = pipeline.aggregate_cod(
-                    source, l0_y, l1_y, calibration, roi, method,
+                    source, l0_y, l1_y, calibration, roi, method, validate_csv=True,
                 )
             except pipeline.CodAggregationError as exc:
                 raise InterfaceError(
@@ -4321,7 +4321,9 @@ def dic_aggregate_cod(
             if cod_um is None:
                 raise InterfaceError("aggregation_failed", f"no frame_*.csv files found in {source}",
                                      field="frames_dir")
-            rows = int(sum(math.isfinite(float(value)) for value in cod_um.flat))
+            finite = np.isfinite(cod_um)
+            rows = int(finite.sum())
+            missing_points = frame_numbers[~finite.any(axis=1)].tolist()
             if rows == 0:
                 available = _available_rows(source)
                 raise InterfaceError(
@@ -4332,6 +4334,8 @@ def dic_aggregate_cod(
                     expected="two rows listed in available_line_ys",
                     hint="use the run's resolved_params.line_ys (with interface_y: interface_y -/+ gauge//2, "
                          "gauge default 35)",
+                    frames_with_points=0, frames_without_points=len(missing_points),
+                    frame_numbers_without_points=missing_points,
                     **available,
                 )
             fd, temporary_name = tempfile.mkstemp(prefix=".cod-", suffix=".csv", dir=destination.parent)
@@ -4354,6 +4358,11 @@ def dic_aggregate_cod(
                 if temporary.exists():
                     temporary.unlink()
         warnings: list[dict[str, str]] = []
+        if missing_points:
+            warnings.append({
+                "code": "cod_frames_without_points",
+                "message": f"{len(missing_points)} frame(s) have no valid COD point; see frame_numbers_without_points",
+            })
         if l0_y > l1_y:
             warnings.append({
                 "code": "line_y_descending",
@@ -4365,6 +4374,9 @@ def dic_aggregate_cod(
             "output_path": str(destination),
             "method": method,
             "frames": int(len(frame_numbers)),
+            "frames_with_points": len(frame_numbers) - len(missing_points),
+            "frames_without_points": len(missing_points),
+            "frame_numbers_without_points": missing_points,
             "x_positions": int(len(x_mm)),
             "rows": rows,
             "gauge_mm": float(gauge_mm),

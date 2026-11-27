@@ -29,6 +29,9 @@ void icgn2d1CudaMvpAdoptPreparedTar(ICGN2D1CudaMvp::Impl& impl,
                                     const ICGN2D1CudaMvp::Impl& donor);
 bool icgn2d1CudaMvpDetachBorrowedTar(ICGN2D1CudaMvp::Impl& impl);
 void icgn2d1CudaMvpCompute(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi_queue);
+bool icgn2d1CudaMvpComputePreparedLayout(
+    ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi_queue,
+    const ICGN2D1CudaMvp::PreparedLayoutSeedFillFn* fill_seeds);
 bool icgn2d1CudaMvpComputeGathered(ICGN2D1CudaMvp::Impl& impl,
                                    const ICGN2D1CudaMvp::Impl& donor,
                                    const std::vector<int>& donor_indices,
@@ -236,6 +239,64 @@ void ICGN2D1CudaMvp::compute(std::vector<POI2D>& poi_queue)
   icgn2d1CudaMvpCompute(*impl_, poi_queue);
 #else
   impl_->cpu_fallback->compute(poi_queue);
+#endif
+}
+
+bool ICGN2D1CudaMvp::computePreparedLayout(std::vector<POI2D>& poi_queue)
+{
+  if (impl_->ref_img == nullptr || impl_->tar_img == nullptr)
+  {
+    throw std::runtime_error("ICGN2D1CudaMvp::setImages must be called before computePreparedLayout()");
+  }
+  if (poi_queue.empty())
+  {
+    return true;
+  }
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  if (!impl_->ref_ready)
+  {
+    return false;
+  }
+  if (!impl_->tar_ready)
+  {
+    prepareTar();
+  }
+  return icgn2d1CudaMvpComputePreparedLayout(*impl_, poi_queue, nullptr);
+#else
+  (void)poi_queue;
+  return false;
+#endif
+}
+
+bool ICGN2D1CudaMvp::computePreparedLayoutSeeded(
+    std::vector<POI2D>& poi_queue,
+    const PreparedLayoutSeedFillFn& fill_seeds)
+{
+  if (impl_->ref_img == nullptr || impl_->tar_img == nullptr)
+  {
+    throw std::runtime_error("ICGN2D1CudaMvp::setImages must be called before computePreparedLayoutSeeded()");
+  }
+  if (!fill_seeds)
+  {
+    throw std::invalid_argument("ICGN2D1CudaMvp::computePreparedLayoutSeeded requires a seed callback");
+  }
+  if (poi_queue.empty())
+  {
+    return true;
+  }
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  if (!impl_->ref_ready)
+  {
+    return false;
+  }
+  if (!impl_->tar_ready)
+  {
+    prepareTar();
+  }
+  return icgn2d1CudaMvpComputePreparedLayout(*impl_, poi_queue, &fill_seeds);
+#else
+  (void)poi_queue;
+  return false;
 #endif
 }
 

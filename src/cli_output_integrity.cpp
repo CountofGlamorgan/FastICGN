@@ -441,6 +441,7 @@ struct OutputSession::Impl {
   std::map<fs::path, OutputSpec> outputs;
   std::map<std::string, Json> intents;
   std::set<std::string> committed;
+  std::set<std::string> prior_output_keys;
   std::vector<fs::path> metadata;
   std::mutex mutex;
   size_t existing = 0;
@@ -551,6 +552,12 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
         || !std::equal(old_targets.begin(), old_targets.end(), new_targets.begin()))
       throw std::runtime_error("resume rejected: targets changed/reordered; only an identical prefix plus append is allowed"
                                + describeTargetChange(old_targets, new_targets));
+    for (const auto& target : old_targets) {
+      if (!target.is_object() || !target.contains("file") || !target["file"].is_string()) continue;
+      const auto file = target["file"].get<std::string>();
+      p.prior_output_keys.insert("frame/" + file);
+      p.prior_output_keys.insert("diagnostics/" + fs::path(file).stem().string() + ".diagnostics.csv");
+    }
   }
   // Quarantine only ever applies to files this contract already describes.
   const bool repairing = p.repair && prior;
@@ -764,7 +771,8 @@ uint64_t OutputSession::verifiedBytes() const { return impl_->verified_bytes; }
 size_t OutputSession::repairedFiles() const { return impl_->repaired; }
 fs::path OutputSession::quarantineDirectory() const { return impl_->quarantine; }
 
-void OutputSession::publish(const fs::path& path, const char* data, size_t size) {
+void OutputSession::publish(const fs::path& path, const char* data, size_t size,
+                            const std::string* precomputed_digest) {
   auto& p = *impl_;
   if (!p.begun) throw std::logic_error("output session has not begun");
   auto mark = Clock::now();
@@ -777,7 +785,17 @@ void OutputSession::publish(const fs::path& path, const char* data, size_t size)
   }
   profile.resolve.add(mark);
   mark = Clock::now();
-  const auto payload_digest = digest(data, size);
+  std::string payload_digest;
+  if (precomputed_digest != nullptr && !precomputed_digest->empty()) {
+    if (precomputed_digest->size() != 32
+        || !std::all_of(precomputed_digest->begin(), precomputed_digest->end(),
+                        [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) {
+      throw std::invalid_argument("invalid precomputed digest format");
+    }
+    payload_digest = *precomputed_digest;
+  } else {
+    payload_digest = digest(data, size);
+  }
   profile.digest.add(mark);
   Json intent{{"schema_version", 1}, {"key", spec.key}, {"rows", spec.rows},
               {"algorithm", algorithm}, {"bytes", size}, {"digest", payload_digest}};
@@ -797,7 +815,12 @@ void OutputSession::publish(const fs::path& path, const char* data, size_t size)
               FileTiming{&profile.payload_open, &profile.payload_write, &profile.payload_link});
   profile.frames.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> guard(p.mutex);
-  p.promoteContract(); // the old target list stopped being a valid resume point
+  // Only promote an appended contract once an appended target output (outside
+  // prior_contract["targets"]) is published; backfilling a missing old output
+  // must keep the shorter prior contract resumable if the append fails early.
+  if (p.pending_contract && !p.prior_output_keys.count(spec.key)) {
+    p.promoteContract();
+  }
   p.committed.insert(spec.key);
 }
 

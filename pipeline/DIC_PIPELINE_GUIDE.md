@@ -159,7 +159,7 @@ COD 模式的测线位置（三选一；都不给就是全场模式）：
 | `--max-frames` | 全部 | 只算参考帧之后的前 N 个目标帧（N≥1，试跑用）；dry-run、真跑、摘要一致 |
 | `--events` | 全部 | 只限 `--photo-dir`：只跑部分事件。逗号分隔的事件名或 glob（fnmatch，区分大小写），如 `'event0*,event1*,event20'`、`'event2[1-5]'`。每一项都必须匹配到至少一个含图片的事件子目录，否则读图之前报错（`event_not_found` / `event_pattern_no_match` / `no_events_selected` 等），**不加 `--strict` 也 exit 2**，不跑 binary、不写输出（给了 `--json-summary` 只写失败摘要，同 `--strict` 预检拒绝）。筛选条件、选中数与被筛掉的事件名进 dry-run 与摘要顶层的 `event_selection`；被筛掉的事件不规划、不运行、不报 |
 | `--event-interface-y` | — | 只限 `--photo-dir`，可重复，`PATTERN=Y`：事件名匹配 `PATTERN`（事件名或 glob，一条一个）的事件用界面行 `Y`，其余用 `--interface-y`（必须给）；测线 `Y∓gauge//2`。下列情况读图之前报错、**任何模式都 exit 2**：格式不对或 `Y` 不是非负整数（`invalid_event_interface_y`）、与 `--line-y` 同给、缺 `--interface-y`、某条不匹配任何选中的事件（包括只匹配被 `--events` 筛掉的事件）、一个事件命中两条不同的 `Y`（值相同的重复不算冲突）。每个事件实际用的界面行、来源（`interface_y` / `event_interface_y`）和命中的覆盖见 dry-run 与摘要的 `events[].geometry` |
-| `--keep-frames` | 否 | 保留 COD 模式的中间 frame CSV（全场模式的帧就是产物，总是保留；binary 或聚合失败时也保留）。COD 为空时和 638ad18 一样照常删除，好让改参后往同一目录重跑不被 binary 拒绝 |
+| `--keep-frames` | 否 | 保留 COD 模式的中间 frame CSV（全场模式的帧就是产物，总是保留；binary、聚合或最终 CSV 发布失败时也保留；发布失败后同参数重跑会复用这些帧，改了参数要换输出目录）。COD 为空时和 638ad18 一样照常删除，好让改参后往同一目录重跑不被 binary 拒绝 |
 | `--strict` | 否 | 严格模式：先做 dry-run 的全部校验（不通过 exit 2，什么都不写），另外拒绝 16-bit 文件按 8-bit 读（`input_depth_truncates_container`，报错里给出探针建议的参数）；campaign 的预检是全有或全无（一个事件不过，整批都不跑）；预检的 warning 写进摘要顶层 `warning_details`；全零 COD、目标帧号重复按失败处理，COD 为空时保留帧；有失败事件 exit 3。不加时退出码保持旧行为 |
 | `--saturation-warn-fraction` | 0.05 | =255 像素比例超过它，`input_8bit_max_255` 才记为 warn，否则 info。COD 模式看各测线带的最大占比（测线带 = 该测线参与 COD 聚合的子区像素：行 L±r，列为 `--roi-cols` 两端各扩 r，没给 ROI 时为 binary 在该测线上的 POI 范围各扩 r，裁剪到图像内）；全场模式看参考帧整帧。启发式、可调，见下文"结构化运行摘要" |
 | `--json-summary` | 否 | 写入结构化运行摘要 JSON；含全量参数、binary provenance、事件质量统计、几何与 COD 统计、`warnings`（只放 warn/fail 条目，沿用旧文本）、`warning_details`（全部条目带级别）与 verdict |
@@ -350,7 +350,7 @@ pipeline）持有：客户端关闭会话、server 被 SIGTERM 后作业照常�
 拒绝一律返回 `ok: false` + `code`/`error`，并尽量带 `field`、`expected`、`hint`、`retryable`。
 `dic_query_manifest` 的 `max_bytes`（默认 16 KB）是硬上限，整个回复都算在内（大数组折叠为计数和统计，
 并列出 status 不是 ok 的条目，可按 `fields` 取片段）；
-`dic_aggregate_cod` 测线不在数据里时报 `no_cod_rows` 并列出可用行号，输出只能是新的 `.csv`。
+`dic_aggregate_cod` 在帧 CSV 读坏时返回 `aggregation_failed` 并保留已有输出。若部分帧可读但没有有效滑移点，回复中的 `frame_numbers_without_points` 列出对应的输入帧号，`frames_with_points` / `frames_without_points` 给出有值和无值的帧数（与 `cod_stats` 的同名字段同义）。测线不在数据里时报 `no_cod_rows` 并列出可用行号，输出只能是新的 `.csv`。
 每次调用写 job root 下 `mcp_audit.log` 的 JSONL 审计记录；middleware 也记录被 MCP
 schema 直接拒绝、未进入工具函数的畸形调用。
 

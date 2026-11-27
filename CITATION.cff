@@ -20,8 +20,8 @@ type: software
 authors:
   - family-names: "Wang"
     given-names: "Chonglang"
-version: "v1.2.0"
-date-released: "2026-10-19"
+version: "v1.0.0"
+date-released: "2026-11-27"
 license: MPL-2.0
 repository-code: "https://github.com/CountofGlamorgan/FastICGN"
 url: "https://github.com/CountofGlamorgan/FastICGN"

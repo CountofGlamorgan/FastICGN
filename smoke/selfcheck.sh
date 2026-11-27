@@ -24,7 +24,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-BUILD_SUBDIRS=(build/cuda-release build/cuda-tests build/cuda-fftw build/cpu-only build)
+BUILD_SUBDIRS=(build/cuda-release build/cuda-portable build/cuda-tests build/cuda-fftw build/cpu-only build)
 
 BUILD_DIR=""
 WORK_DIR=""

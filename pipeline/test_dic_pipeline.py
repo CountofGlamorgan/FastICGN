@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -312,6 +313,76 @@ class CodAggregationTests(unittest.TestCase):
         # No extrapolation by default: 1.0 - 0.5 px = 500 um, not the 1500 um above.
         self.assertAlmostEqual(float(cod_um[0, 0]), 500.0)
 
+    def test_aggregate_cod_handles_header_only_and_zero_byte_frames(self) -> None:
+        # 续56: header-only or 0-byte frame CSVs must not raise IndexError, and
+        # all-header-only frames under fillboundary must not misreport 1 column.
+        (self.root / "frame_000002.csv").write_text(CSV_HEADER, encoding="utf-8")
+        (self.root / "frame_000003.csv").write_text("", encoding="utf-8")
+        (self.root / "frame_000004.csv").write_text(
+            CSV_HEADER + "10,10,1.0,0,0.99,0.0,0,0,0\n10,20,0.5,0,0.99,0.0,0,0,0\n",
+            encoding="utf-8",
+        )
+        diag: dict = {}
+        cod_um, x_mm, frames, _ = pipeline.aggregate_cod(
+            self.root, 10, 20, 1.0, None, "naive", diagnostics=diag,
+        )
+        self.assertEqual(list(frames), [2, 3, 4])
+        self.assertEqual(cod_um.shape, (3, 1))
+        self.assertTrue(np.isnan(cod_um[0, 0]))
+        self.assertTrue(np.isnan(cod_um[1, 0]))
+        self.assertAlmostEqual(float(cod_um[2, 0]), 500.0)
+        self.assertEqual(diag["unreadable_frames"], 1)
+        diag_stats: dict = {}
+        pipeline.aggregate_cod(
+            self.root, 10, 20, 1.0, None, "naive", diagnostics=diag_stats, collect_stats=True,
+        )
+        self.assertEqual(diag_stats["frame_stats"], pipeline.collect_frame_stats(self.root))
+
+        # All frames header-only under both naive and fillboundary -> 0 rows, no crash.
+        only_empty = self.root / "all_empty"
+        only_empty.mkdir()
+        (only_empty / "frame_000002.csv").write_text(CSV_HEADER, encoding="utf-8")
+        for method in ("naive", "fillboundary"):
+            with self.subTest(method=method):
+                d: dict = {}
+                cod, xs, fns, _ = pipeline.aggregate_cod(
+                    only_empty, 10, 20, 1.0, None, method, diagnostics=d, collect_stats=True,
+                )
+                self.assertEqual(cod.shape, (1, 0))
+                self.assertEqual(len(xs), 0)
+                self.assertEqual(list(fns), [2])
+                self.assertEqual(d["unreadable_frames"], 0)
+                self.assertEqual(d["frame_stats"]["frames"], 1)
+                self.assertEqual(d["frame_stats"]["poi_per_frame"], 0)
+
+    def test_aggregate_cod_rejects_nonfinite_zncc_consistently(self) -> None:
+        # 续56: default and validated aggregation paths plus collect_frame_stats
+        # must all require finite(zncc) & (zncc >= 0), rejecting +inf.
+        with (self.root / "frame_000002.csv").open("w", encoding="utf-8") as handle:
+            handle.write(CSV_HEADER)
+            handle.write("10,10,1.0,0,inf,0,0,0,0\n")
+            handle.write("10,20,0.5,0,0.99,0,0,0,0\n")
+            handle.write("20,10,2.0,0,0.95,0,0,0,0\n")
+            handle.write("20,20,1.0,0,0.95,0,0,0,0\n")
+        cod_default, _, _, _ = pipeline.aggregate_cod(
+            self.root, 10, 20, 1.0, None, "naive", validate_csv=False,
+        )
+        cod_validated, _, _, _ = pipeline.aggregate_cod(
+            self.root, 10, 20, 1.0, None, "naive", validate_csv=True,
+        )
+        np.testing.assert_array_equal(np.isfinite(cod_default), np.isfinite(cod_validated))
+        self.assertTrue(np.isnan(cod_default[0, 0]))
+        self.assertAlmostEqual(float(cod_default[0, 1]), 1000.0)
+        diag_default: dict = {}
+        pipeline.aggregate_cod(
+            self.root, 10, 20, 1.0, None, "naive",
+            diagnostics=diag_default, validate_csv=False, collect_stats=True,
+        )
+        stats = pipeline.collect_frame_stats(self.root)
+        self.assertEqual(diag_default["frame_stats"], stats)
+        self.assertAlmostEqual(stats["valid_ratio"], 3 / 4)
+
+
 
 class SaturationBandTests(unittest.TestCase):
     """2026-10-04: input_8bit_max_255 grades the pixels the COD actually correlates."""
@@ -586,6 +657,22 @@ class CsvIoAndRunStatusTests(unittest.TestCase):
                 if raw:
                     self.assertTrue(status["manifest"]["matches_targets"])
 
+    def test_raw_manifest_must_follow_contract_order(self) -> None:
+        run = self.make_run()
+        path = fasticgn_io.manifest_path(run)
+        manifest = json.loads(path.read_text())
+        manifest["frames"].reverse()
+        path.write_text(json.dumps(manifest))
+        status = fasticgn_io.run_status(run)
+        self.assertFalse(status["complete"])
+        self.assertFalse(status["manifest"]["matches_targets"])
+        # A contract is allowed to have a non-numeric order.
+        contract_path = run / fasticgn_io.STATE_DIR_NAME / "contract.json"
+        contract = json.loads(contract_path.read_text())
+        contract["targets"].reverse()
+        contract_path.write_text(json.dumps(contract))
+        self.assertTrue(fasticgn_io.run_status(run)["manifest"]["matches_targets"])
+
     def test_run_status_reports_each_kind_of_damage(self) -> None:
         run = self.make_run(raw=True)
         (run / "frame_000003.bin").unlink()
@@ -798,6 +885,38 @@ class FakeBinaryIntegrationTests(unittest.TestCase):
             "--subset", "5",
             "--gpu-bin", str(self.fake_bin),
         ]
+
+    def test_failed_cod_publication_preserves_frames_for_retry(self) -> None:
+        event = self.make_event(self.root, "event")
+        out = self.root / "out"
+        out.mkdir()
+        csv = out / "cod_result.csv"
+        csv.mkdir()  # a real rename error after the binary has finished
+        args = self.base_args(event, out) + ["--strict", "--json-summary", str(out / "summary.json")]
+        self.assertEqual(self.run_main(args)[0], 3)
+        frames = out / "_frames_event"
+        self.assertTrue((frames / "frame_000002.csv").is_file())
+        csv.rmdir()
+        self.assertEqual(self.run_main(args)[0], 0)
+        self.assertTrue(csv.is_file())
+        self.assertFalse(frames.exists())
+
+    def test_full_field_height_must_leave_a_poi_row(self) -> None:
+        margin = pipeline.binary_poi_margin(7)
+        for height, expected in ((16, 2), (2 * margin, 2), (2 * margin + 1, 0)):
+            with self.subTest(height=height):
+                event = self.make_event(self.root, f"height-{height}",
+                                        pixels=np.zeros((height, 80), dtype=np.uint8))
+                out = self.root / f"out-{height}"
+                args = ["--image-dir", str(event), "--output-dir", str(out), "--subset", "15",
+                        "--gpu-bin", str(self.fake_bin), "--strict"]
+                rc, stdout, _ = self.run_main(args + ["--dry-run"])
+                self.assertEqual(rc, expected)
+                errors = [issue["code"] for issue in json.loads(stdout)["errors"]]
+                self.assertEqual("image_too_short_for_subset" in errors, bool(expected))
+                if expected:
+                    self.assertEqual(self.run_main(args)[0], 2)
+                    self.assertFalse(out.exists())
 
     def test_single_event_summary_and_no_flag_compatibility(self) -> None:
         event = self.make_event(self.root, "事件 with spaces")
@@ -1172,47 +1291,6 @@ class FakeBinaryIntegrationTests(unittest.TestCase):
         self.assertEqual(recommendation["input_depth"], "12")
         self.assertEqual(recommendation["input_align"], "left")
         self.assertNotIn("highspeed2", recommendation["auto_limitation"])
-
-    def test_png_probe_reports_storage_depth_even_for_dark_or_renamed_files(self) -> None:
-        # A dark uint16 PNG must not be guessed to be 8-bit from its maximum.
-        # On older Pillow its decoded dtype is int32, but its storage is 16-bit.
-        for name, values, depth in (
-            ("eight", np.array([[0, 16], [100, 255]], dtype=np.uint8), 8),
-            ("dark16", np.array([[0, 16], [100, 255]], dtype=np.uint16), 16),
-            ("bright16", np.array([[0, 16], [30000, 65535]], dtype=np.uint16), 16),
-        ):
-            with self.subTest(name=name):
-                path = self.root / f"{name}.dat"
-                Image.fromarray(values).save(path, format="PNG")
-                self.assertEqual(path.read_bytes()[24], depth)  # PNG IHDR bit depth
-                with Image.open(path) as image:
-                    mode, dtype = image.mode, str(np.asarray(image).dtype)
-                    np.testing.assert_array_equal(np.asarray(image), values)
-                probe = pipeline.probe_image(str(path))
-                saturation = pipeline.probe_input_saturation(str(path), "8")
-                self.assertEqual(probe["container_bit_depth"], depth)
-                self.assertEqual(saturation["container_bit_depth"], depth)
-                self.assertEqual((probe["pillow_mode"], probe["dtype"]), (mode, dtype))
-                self.assertEqual(probe["pixel_max"], int(values.max()))
-                expected = values.astype(np.uint64) >> 8 if depth == 16 else values
-                self.assertEqual(saturation["pixel_max"], int(expected.max()))
-                self.assertEqual(saturation["saturated_fraction"],
-                                 float(np.count_nonzero(expected == 255) / expected.size))
-
-    def test_int32_tiff_probe_keeps_its_real_storage_depth(self) -> None:
-        path = self.root / "integer32.tif"
-        values = np.array([[0, 255], [65535, 100000]], dtype=np.int32)
-        Image.fromarray(values).save(path)
-        with Image.open(path) as image:
-            self.assertEqual(image.tag_v2[258], (32,))  # TIFF BitsPerSample
-            self.assertEqual(image.mode, "I")
-        probe = pipeline.probe_image(str(path))
-        saturation = pipeline.probe_input_saturation(str(path), "16")
-        self.assertEqual(probe["container_bit_depth"], 32)
-        self.assertEqual(saturation["container_bit_depth"], 32)
-        self.assertEqual(probe["dtype"], "int32")
-        self.assertEqual(probe["pixel_max"], 100000)
-        self.assertEqual(saturation["pixel_max"], 100000)
 
     # ── review-2026-10-03 batch 2: truthful results, --strict, diagnostics ──
 
@@ -2037,6 +2115,141 @@ class FakeBinaryIntegrationTests(unittest.TestCase):
         explicit = self.base_args(event, self.root / "deep-explicit") + [
             "--strict", "--input-depth", "12", "--input-align", "right"]
         self.assertEqual(self.run_main(explicit)[0], 0)
+
+    def test_strict_uses_rgb_png_storage_depth(self) -> None:
+        event = self.root / "rgb16"
+        event.mkdir()
+        fixture = Path(__file__).resolve().parents[1] / "smoke/fixtures/rgb16.png"
+        first = event / "frame_000001.png"
+        first.write_bytes(fixture.read_bytes())
+        (event / "frame_000002.png").write_bytes(first.read_bytes())
+        args = self.base_args(event, self.root / "out") + ["--dry-run", "--strict"]
+        code, stdout, _ = self.run_main(args)
+        self.assertEqual(code, 2)
+        self.assertIn("input_depth_truncates_container", [e["code"] for e in json.loads(stdout)["errors"]])
+        probe = pipeline.probe_image(str(first))
+        self.assertEqual(probe["container_bit_depth"], 16)
+        self.assertEqual(pipeline.recommend_input_mode(probe)["input_depth"], "16")
+        self.assertIsNone(probe["low_4_bits_all_zero"])
+        sat = pipeline.probe_input_saturation(str(first), "8")
+        self.assertEqual(sat["container_bit_depth"], 16)
+        self.assertEqual(sat["pixel_max"], 128)
+        self.assertEqual(self.run_main(args + ["--input-depth", "16"])[0], 0)
+
+    def test_strict_uses_rgb_tiff_storage_depth(self) -> None:
+        """A 16-bit RGB TIFF is previewed as uint8 too: its depth is BitsPerSample."""
+        event = self.root / "rgb16tif"
+        event.mkdir()
+        samples = np.full((32, 32, 3), 0x8000, dtype="<u2")
+        samples[::2, ::2] += 0x00FF  # texture in the low byte only
+        data = samples.tobytes()
+        tags = [(256, 4, 32), (257, 4, 32), (258, 3, 122), (259, 3, 1), (262, 3, 2),
+                (273, 4, 128), (277, 3, 3), (278, 4, 32), (279, 4, len(data))]
+        ifd = b"".join(
+            struct.pack("<HHI", tag, kind, 3 if tag == 258 else 1)
+            + (struct.pack("<HH", value, 0) if kind == 3 and tag != 258 else struct.pack("<I", value))
+            for tag, kind, value in tags)
+        first = event / "frame_000001.tif"
+        # Pillow cannot write this layout: header, 9-entry IFD, BitsPerSample at 122, strip at 128.
+        first.write_bytes(struct.pack("<2sHIH", b"II", 42, 8, len(tags)) + ifd + struct.pack("<I", 0)
+                          + struct.pack("<3H", 16, 16, 16) + data)
+        (event / "frame_000002.tif").write_bytes(first.read_bytes())
+        args = self.base_args(event, self.root / "out") + ["--dry-run", "--strict"]
+        code, stdout, _ = self.run_main(args)
+        self.assertEqual(code, 2)
+        errors = {e["code"]: e["message"] for e in json.loads(stdout)["errors"]}
+        self.assertIn("native max unknown", errors["input_depth_truncates_container"])
+        probe = pipeline.probe_image(str(first))
+        self.assertEqual((probe["container_bit_depth"], probe["dtype"]), (16, "uint8"))
+        self.assertEqual(pipeline.recommend_input_mode(probe)["input_depth"], "16")
+        self.assertIsNone(probe["pixel_max"])
+        sat = pipeline.probe_input_saturation(str(first), "8")
+        self.assertEqual((sat["container_bit_depth"], sat["pixel_max"]), (16, 128))
+        self.assertIsNone(pipeline.probe_input_saturation(str(first), "16")["pixel_max"])
+        self.assertEqual(self.run_main(args + ["--input-depth", "16"])[0], 0)
+
+    def test_png_probe_reports_storage_depth_even_for_dark_or_renamed_files(self) -> None:
+        # Backported from public 6797627 (R-10): a dark uint16 PNG must not be guessed
+        # to be 8-bit from its maximum, and older Pillow mode I / int32 must still report 16.
+        for name, values, depth in (
+            ("eight", np.array([[0, 16], [100, 255]], dtype=np.uint8), 8),
+            ("dark16", np.array([[0, 16], [100, 255]], dtype=np.uint16), 16),
+            ("bright16", np.array([[0, 16], [30000, 65535]], dtype=np.uint16), 16),
+        ):
+            with self.subTest(name=name):
+                path = self.root / f"{name}.dat"
+                Image.fromarray(values).save(path, format="PNG")
+                self.assertEqual(path.read_bytes()[24], depth)  # PNG IHDR bit depth
+                with Image.open(path) as image:
+                    mode, dtype = image.mode, str(np.asarray(image).dtype)
+                    np.testing.assert_array_equal(np.asarray(image), values)
+                probe = pipeline.probe_image(str(path))
+                saturation = pipeline.probe_input_saturation(str(path), "8")
+                self.assertEqual(probe["container_bit_depth"], depth)
+                self.assertEqual(saturation["container_bit_depth"], depth)
+                self.assertEqual((probe["pillow_mode"], probe["dtype"]), (mode, dtype))
+                self.assertEqual(probe["pixel_max"], int(values.max()))
+                expected = values.astype(np.uint64) >> 8 if depth == 16 else values
+                self.assertEqual(saturation["pixel_max"], int(expected.max()))
+                self.assertEqual(saturation["saturated_fraction"],
+                                 float(np.count_nonzero(expected == 255) / expected.size))
+
+    def test_int32_tiff_probe_keeps_its_real_storage_depth(self) -> None:
+        # Backported from public 6797627 (R-10): genuine int32 TIFF stays 32-bit.
+        path = self.root / "integer32.tif"
+        values = np.array([[0, 255], [65535, 100000]], dtype=np.int32)
+        Image.fromarray(values).save(path)
+        with Image.open(path) as image:
+            self.assertEqual(image.tag_v2[258], (32,))  # TIFF BitsPerSample
+            self.assertEqual(image.mode, "I")
+        probe = pipeline.probe_image(str(path))
+        saturation = pipeline.probe_input_saturation(str(path), "16")
+        self.assertEqual(probe["container_bit_depth"], 32)
+        self.assertEqual(saturation["container_bit_depth"], 32)
+        self.assertEqual(probe["dtype"], "int32")
+        self.assertEqual(probe["pixel_max"], 100000)
+        self.assertEqual(saturation["pixel_max"], 100000)
+
+    def test_older_pillow_grayscale_png_mode_i_reports_16_bit(self) -> None:
+        # Simulate Pillow 10.2 decoding a 16-bit grayscale PNG into mode I / int32,
+        # including when fp is unavailable.
+        class FakePngModeI:
+            format = "PNG"
+            mode = "I"
+            fp = None
+
+        self.assertEqual(pipeline.stored_sample_depth(FakePngModeI()), 16)
+        self.assertEqual(pipeline.container_depth("PNG", 16, 32), 16)
+        self.assertEqual(pipeline.container_depth("TIFF", 32, 32), 32)
+
+    def test_cod_json_summary_reads_each_frame_csv_only_once(self) -> None:
+        # Single-pass COD aggregation + stats: no second np.loadtxt pass over frame CSVs.
+        event = self.make_event(self.root, "singlepass", frames=4)
+        output = self.root / "singlepass-out"
+        summary_path = output / "summary.json"
+        args = self.base_args(event, output) + [
+            "--keep-frames", "--json-summary", str(summary_path),
+        ]
+        real_loadtxt = np.loadtxt
+        calls = []
+
+        def counting_loadtxt(*a, **kw):
+            calls.append(a[0])
+            return real_loadtxt(*a, **kw)
+
+        with mock.patch.object(np, "loadtxt", side_effect=counting_loadtxt):
+            code, _, _ = self.run_main(args)
+        self.assertEqual(code, 0)
+        # 4 images -> 1 reference + 3 target frames -> 3 frame CSV reads total, not 6.
+        self.assertEqual(len(calls), 3)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        ev = summary["events"][0]
+        frame_dir = output / f"_frames_{event.name}"
+        expected = pipeline.collect_frame_stats(frame_dir)
+        for key in ("frames", "poi_per_frame", "poi_per_frame_min", "poi_per_frame_max",
+                    "valid_ratio", "zncc_median"):
+            self.assertEqual(ev[key], expected[key], msg=f"mismatch on {key}")
+
 
     def test_strict_precheck_warnings_reach_the_summary(self) -> None:
         """R6b: the pre-check's warnings are recorded at the top level of the summary."""

@@ -32,6 +32,7 @@ from generate_synthetic_dic import make_base, write_pgm
 parser = argparse.ArgumentParser()
 parser.add_argument('--binary', required=True, type=Path)
 parser.add_argument('--fault-lib', type=Path)
+parser.add_argument('--cpu-ref-binary', type=Path)
 parser.add_argument('--work-dir', type=Path)
 parser.add_argument('--expect-version')
 parser.add_argument('--expect-backend', choices=('cuda', 'cpu'))
@@ -39,6 +40,7 @@ parser.add_argument('--expect-fftw', choices=('0', '1'))
 args = parser.parse_args()
 args.binary = args.binary.resolve()
 if args.fault_lib: args.fault_lib = args.fault_lib.resolve()
+if args.cpu_ref_binary: args.cpu_ref_binary = args.cpu_ref_binary.resolve()
 ROOT = args.work_dir.resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix='fasticgn-cli-interface-')).resolve()
 if args.work_dir: ROOT.mkdir(parents=True, exist_ok=False)
 print('Evidence:', ROOT, flush=True)
@@ -1059,6 +1061,40 @@ class CliInterfaceTests(unittest.TestCase):
         rerun = self.run_cli(out, extra=['--diagnostics'], success=False)
         self.assertIn('untracked entry in output directory', rerun.stderr)
         self.assertEqual(stat_snapshot(out), before)
+
+    def test_cpu_ref_cli_rejects_unrecognized_options(self):
+        # review-2026-11-18 #9: opencorr_cli_cpu must reject unsupported options
+        # such as --input-depth 16 instead of silently ignoring them.
+        if not args.cpu_ref_binary:
+            self.skipTest('opencorr_cli_cpu not built in this configuration')
+        out_csv = self.root / 'cpu-ref.csv'
+        base = [str(args.cpu_ref_binary), str(self.inputs / 'ref.pgm'),
+                str(self.inputs / 'tar0.pgm'), '7', '10', str(out_csv)]
+        for extra, expected in (
+            (['--input-depth', '16'], 'opencorr_cli_cuda_mvp'),
+            (['--unknown-flag'], 'unrecognized option'),
+            (['--threads'], '--threads requires'),
+            (['--line'], '--line requires'),
+        ):
+            with self.subTest(extra=extra):
+                run = subprocess.run(base + extra, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(run.returncode, 0, run.stderr)
+                self.assertIn(expected, run.stderr)
+                self.assertFalse(out_csv.exists())
+
+    def test_cpu_ref_cli_fails_nonzero_on_write_error(self):
+        # review-2026-11-18 #10: writing CSV to /dev/full must report failure
+        # and exit non-zero rather than claiming success.
+        if not args.cpu_ref_binary:
+            self.skipTest('opencorr_cli_cpu not built in this configuration')
+        if not Path('/dev/full').exists():
+            self.skipTest('/dev/full not available on this platform')
+        cmd = [str(args.cpu_ref_binary), str(self.inputs / 'ref.pgm'),
+               str(self.inputs / 'tar0.pgm'), '7', '20', '/dev/full', '--threads', '2']
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(run.returncode, 0, run.stderr)
+        self.assertIn('failed to write output file', run.stderr)
+        self.assertNotIn('Results saved to /dev/full', run.stderr)
 
 
 if __name__ == '__main__':

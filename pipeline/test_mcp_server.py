@@ -867,6 +867,36 @@ class McpGuardrailTests(McpTestBase):
         self.assertEqual(queried["documents"]["summary.json"]["verdict"], "ok")
         self.assertTrue(queried["complete"])
 
+    def test_aggregate_reports_frames_without_measurements(self) -> None:
+        frames = _write_frames(self.data / "partial", {10: 1, 20: 0.5}, frames=(4, 7, 12))
+        middle = frames / "frame_000007.csv"
+        middle.write_text(middle.read_text().replace("0.98", "-4"))
+        dst = self.jobs / "partial.csv"
+        result = server.dic_aggregate_cod(str(frames), str(dst), [10, 20], 1.0)
+        self.assertTrue(result["ok"], result)
+        # Counts mean what they mean in cod_stats; the frame numbers have their own key.
+        self.assertEqual(
+            (result["frames"], result["frames_with_points"], result["frames_without_points"]), (3, 2, 1))
+        self.assertEqual(result["frame_numbers_without_points"], [7])
+        self.assertIn("cod_frames_without_points", [w["code"] for w in result["warnings"]])
+        self.assertEqual([r.split(",")[0] for r in dst.read_text().splitlines()[1:]], ["4", "12"])
+
+    def test_aggregate_refuses_an_unreadable_frame_before_publishing(self) -> None:
+        frames = _write_frames(self.data / "broken", {10: 1, 20: 0.5})
+        dst = self.jobs / "existing.csv"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text("previous result")
+        for frame in sorted(frames.glob("*.csv"), reverse=True):
+            with self.subTest(frame=frame.name):
+                original = frame.read_text()
+                frame.write_text(original + "8,20,broken\n")
+                result = server.dic_aggregate_cod(str(frames), str(dst), [10, 20], 1.0, overwrite=True)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["code"], "aggregation_failed")
+                self.assertIn(frame.name, result["error"])
+                self.assertEqual(dst.read_text(), "previous result")
+                frame.write_text(original)
+
     def test_aggregation_reports_missing_rows_and_protects_pipeline_products(self) -> None:
         frames = _write_frames(self.data / "rows", {10: 1, 20: 0.5})
         missing = server.dic_aggregate_cod(str(frames), str(self.jobs / "agg" / "none.csv"), [11, 21], 1.0)

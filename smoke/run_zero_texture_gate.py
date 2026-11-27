@@ -246,6 +246,20 @@ def main() -> int:
                   f"outside={counts['outside']}"
                   + (f" reference-diff={run_summary['reference']}" if args.reference_binary else ""))
 
+    # This textured 41x41 reference previously gave eight valid rows on y=17
+    # against a black target, including zncc=0.5 at (17,17) in both kernels.
+    textured = Path(__file__).parent / "fixtures" / "target-texture-reference.pgm"
+    black = root / "black-target.pgm"
+    write_pgm(black, 41, 41, bytearray(41 * 41))
+    for name, extra in variants:
+        rows = run_cli(args.binary, textured, black, root / f"black-{name}.csv",
+                       root / f"black-{name}.log", 7, device + extra + ["--line", "17"])
+        valid = sum(fields(record)[8] >= 0 for record in rows.values())
+        center = fields(rows[(17, 17)])[8]
+        summary["runs"][f"{name}/black-target"] = {"valid": valid, "center_zncc": center}
+        if valid or center != -5:
+            errors.append(f"{name}/black-target: {valid} valid rows, center zncc={center}")
+
     (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     for message in errors:
         print("FAIL:", message)

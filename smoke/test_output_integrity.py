@@ -433,6 +433,95 @@ class OutputIntegrityTests(unittest.TestCase):
             self.assertEqual(hashes(out,'.bin'),hashes(fresh,'.bin'))
             self.assertEqual(hashes(out/'diagnostics','.csv'),hashes(fresh/'diagnostics','.csv'))
 
+    def test_backfilling_missing_old_frame_does_not_promote_appended_contract(self):
+        # review-2026-11-18 #4: when an append run backfills a missing frame from
+        # the prior target list and then fails before publishing any appended
+        # target, contract.json must keep the prior target list so the caller can
+        # either resume the original list or retry with a fixed appended image.
+        out = self.root / "out"
+        self.set_targets(2)
+        self.run_cli(out)
+        two = hashes(out, ".bin")
+        # Remove the first old frame and completion record to force backfill.
+        (out / "frame_000000.bin").unlink()
+        (out / ".opencorr-state/complete.json").unlink()
+        (out / "manifest.opencorr-raw.json").unlink()
+
+        bad_tar = self.inputs / "tar2_corrupt.pgm"
+        bad_tar.write_bytes(b"not-a-valid-pgm-image")
+        self.listing.write_text(
+            f"{self.inputs}/tar0.pgm frame_000000.csv\n"
+            f"{self.inputs}/tar1.pgm frame_000001.csv\n"
+            f"{bad_tar} frame_000002.csv\n"
+        )
+        run = self.run_cli(out, success=False)
+        self.assertNotEqual(run.returncode, 0)
+        # Old frame 0 was backfilled, but no appended frame was published.
+        self.assertTrue((out / "frame_000000.bin").is_file())
+        self.assertFalse((out / "frame_000002.bin").exists())
+        contract = json.loads((out / ".opencorr-state/contract.json").read_text())
+        self.assertEqual(len(contract["targets"]), 2)
+        self.assertTrue((out / ".opencorr-state/contract.pending.json").is_file())
+
+        # Recovery path A: original 2-target list still resumes and completes.
+        copy_short = self.root / "out-short"
+        shutil.copytree(out, copy_short)
+        self.set_targets(2)
+        self.run_cli(copy_short)
+        self.assertEqual(hashes(copy_short, ".bin"), two)
+
+        # Recovery path B: replacing the broken 3rd target succeeds and promotes.
+        self.set_targets(3)
+        self.run_cli(out)
+        self.assertFalse((out / ".opencorr-state/contract.pending.json").exists())
+        contract_after = json.loads((out / ".opencorr-state/contract.json").read_text())
+        self.assertEqual(len(contract_after["targets"]), 3)
+        fresh3 = self.root / "fresh3"
+        self.run_cli(fresh3)
+        self.assertEqual(hashes(out, ".bin"), hashes(fresh3, ".bin"))
+
+    def test_raw_resume_from_different_cwd_with_absolute_paths(self):
+        # review-2026-11-18 #6: a raw run recorded with relative paths in one
+        # cwd must still verify and append from a different cwd using absolute paths.
+        out = self.root / "raw_rel"
+        rel_list = self.inputs / "targets_rel.txt"
+        rel_list.write_text("tar0.pgm frame_000000.csv\ntar1.pgm frame_000001.csv\n")
+        cmd = [
+            str(args.binary), "--multi-frame", "--ref", "ref.pgm",
+            "--tar-list", "targets_rel.txt", "--output-dir", str(out),
+            "7", "5", "--threads", "2", "--gpu-device", "0", "--output-format", "raw",
+        ]
+        init = subprocess.run(cmd, cwd=self.inputs, capture_output=True, text=True, timeout=120)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        manifest = json.loads((out / "manifest.opencorr-raw.json").read_text())
+        self.assertEqual([f["tar_path"] for f in manifest["frames"]], ["tar0.pgm", "tar1.pgm"])
+        two = hashes(out, ".bin")
+
+        other_cwd = self.root / "other_cwd"
+        other_cwd.mkdir()
+        self.set_targets(2)
+        resumed = self.run_cli(out, cwd=other_cwd)
+        self.assertIn("Verified complete run", resumed.stderr)
+        self.assertEqual(hashes(out, ".bin"), two)
+
+        # Negative guard: tampered relative tar_path must still be rejected.
+        tampered = self.root / "raw_tampered"
+        shutil.copytree(out, tampered)
+        bad_manifest = json.loads((tampered / "manifest.opencorr-raw.json").read_text())
+        bad_manifest["frames"][0]["tar_path"] = "other_image.pgm"
+        (tampered / "manifest.opencorr-raw.json").write_text(json.dumps(bad_manifest))
+        (tampered / ".opencorr-state/complete.json").unlink()
+        rejected = self.run_cli(tampered, cwd=other_cwd, success=False)
+        self.assertIn("existing raw manifest does not describe the requested frames", rejected.stderr)
+
+        # Appending a 3rd frame from other_cwd with absolute paths also succeeds.
+        self.set_targets(3)
+        self.run_cli(out, cwd=other_cwd)
+        fresh3 = self.root / "fresh3"
+        self.run_cli(fresh3)
+        self.assertEqual(hashes(out, ".bin"), hashes(fresh3, ".bin"))
+
+
 
 if __name__=='__main__':
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(OutputIntegrityTests)
