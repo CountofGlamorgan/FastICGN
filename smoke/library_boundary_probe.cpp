@@ -237,9 +237,11 @@ int main() {
   omp_set_num_threads(2);
   try {
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
-    for(auto r:std::vector<std::pair<int,int>>{{7,15},{15,7},{0,0},{-1,-1},{23171,23171}})
-      rejects("GPU-invalid-or-rectangular-radius",[&]{ FFTCC2DCuda solver(r.first,r.second); });
+    for(auto r:std::vector<std::pair<int,int>>{{0,0},{-1,-1},{23171,23171},{7,0},{0,7}})
+      rejects("GPU-invalid-radius",[&]{ FFTCC2DCuda solver(r.first,r.second); });
     cacheTest([]{return std::make_unique<FFTCC2DCuda>(7,7);});
+    cacheTest([]{return std::make_unique<FFTCC2DCuda>(7,15);});
+    cacheTest([]{return std::make_unique<FFTCC2DCuda>(15,7);});
     gpuImageSizeMismatch();
     gpuIcgnSharedMemoryDecouplingAndQ4();
 #endif

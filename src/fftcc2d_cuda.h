@@ -36,9 +36,12 @@ namespace opencorr
 //    deformation or result), and the prepared-reference cache semantics of
 //    prepareRef/compute/compute(queue, cache_indices) mirror the CPU class,
 //    with lazy cache rebuilds and checked indexed calls.
-// Only positive square radii are supported. Rectangles are rejected by the
-// host constructor before CUDA allocation, and the packed FFT geometry behind
-// that rejection is square-only in two independent ways:
+// Positive square and rectangular radii (subset_radius_x, subset_radius_y in
+// 1..23170 without area overflow) are supported. The cuFFT R2C/C2R plans use
+// row-major n = {subset_height, subset_width} with freq_len =
+// subset_height * (subset_width / 2 + 1). For rectangular CPU parity without
+// modifying vendored src/oc_fftcc.cpp, see src/fftcc2d_rect_cpu.h.
+// Historical note on the legacy square-only guard:
 //  - the cuFFT plan is built with n = {height, width}, the correct row-major
 //    H x W mapping, while upstream FFTW calls fftwf_plan_dft_r2c_2d(width,
 //    height, ...) and so reinterprets the packed subset with swapped
@@ -91,6 +94,19 @@ public:
   void setImages(const Image2D& ref_img, const Image2D& tar_img);
   void setRefImage(const Image2D& ref_img);
   void setTarImage(const Image2D& tar_img);
+  // Borrow an already-uploaded row-major float32 target image on the same CUDA
+  // device (non-owning). Avoids a duplicate host transpose and H2D copy when
+  // ICGN2D1CudaMvp has already prepared the target frame. Calling setTarImage()
+  // or setImages() detaches the borrowed view.
+  void setTarDeviceView(const float* d_tar, int width, int height);
+  // Device-resident FFTCC using the prepared reference spectra: reads (x, y)
+  // pairs from device `d_poi_xy` (float2[total_pois]) either for all POIs
+  // (`d_indices == nullptr`, `count == total_pois`) or for the indexed subset
+  // `d_indices[0..count-1]`, with zero initial guess, and writes (u, v) pairs
+  // directly into device `d_out_uv` (float2[count]) on `cuda_stream`.
+  void computeDeviceSeeds(const float* d_poi_xy, int total_pois,
+                          const int* d_indices, int count,
+                          float* d_out_uv, void* cuda_stream = nullptr);
   const Image2D* refImage() const noexcept { return impl_->ref_img; }
   bool hasPreparedReference(const Image2D& ref) const noexcept
   { return impl_->ref_img == &ref && impl_->ref_ready && impl_->prepared_ready; }

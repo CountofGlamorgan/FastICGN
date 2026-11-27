@@ -2,7 +2,8 @@
 
 > **实验室专用。** 本文件只描述原作者实验室那台机器（Simulacrum）上的部署、数据集
 > 和 agent 操作约定，**不是 FastICGN 的通用用法**；主机名、绝对路径和数据目录只对那套
-> 部署有效。通用入口是仓库根 [`README.md`](../../README.md)；结果可信度检查见
+> 部署有效。通用入口是仓库根 [`AGENTS.md`](../../AGENTS.md)（agent 指南、数值改动协议）
+> 和 [`README.md`](../../README.md)；结果可信度检查见
 > [`docs/quality-checks.md`](../quality-checks.md)。
 >
 > 文中带日期的实测值（hash、行数、耗时）是当天的记录，不是验收标准；现场以
@@ -24,7 +25,7 @@
     binary，只用于回滚和对照。除 `*.pre-stage2c-*`、`*.pre-stage2d-*`、`*.pre-stage2e-*`、
     `*.pre-fallback-merge-*` 四个备份外，它们都早于输出 ledger（`.opencorr-state/`），不认它，
     **不得**用来续跑已有输出目录。
-  - `run_dic.sh`、`dic_pipeline.py`、`DIC_PIPELINE_GUIDE.md` 是指向源码
+  - `run_dic.sh`、`dic_pipeline.py`、`DIC_PIPELINE_GUIDE.md`、`AGENTS.md` 是指向源码
     仓库 master 工作树的 symlink：**master 上 `pipeline/` 的任何改动立即进生产**，
     开发一律在分支 / worktree 上做。
   - `.venv/`：生产 Python 3.12 venv（2026-10-03：numpy 2.4.4、Pillow 12.2.0、
@@ -532,8 +533,8 @@ info，所以这里顶层 `warnings` 是 `[]`）；`warn` 要逐条读原因。`
 - GPU 作业前先看 `nvidia-smi`。
 - 契约、dry-run、摘要和实际文件互相矛盾时停下来报告，不要猜。带日期的记录值（本文的
   hash、行数、耗时）与现场不同不算矛盾。
-- 改代码、尤其是任何可能改变输出字节的数值改动，按根 [`README.md`](../../README.md) 中
-  Numerical parity 的要求执行；替换生产 binary 是另一步，需要 Boss 再次明确批准。改脚本时同一提交
+- 改代码、尤其是任何可能改变输出字节的数值改动，按根 [`AGENTS.md`](../../AGENTS.md) 的
+  数值改动协议执行；替换生产 binary 是另一步，需要 Boss 再次明确批准。改脚本时同一提交
   更新对应文档。
 - 验收命令必须真实运行并保留原始输出；区分 verified fact 与 inference。
 

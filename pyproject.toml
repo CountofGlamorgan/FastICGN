@@ -1,6 +1,5 @@
-# Optional packaging for the FastICGN Python pipeline. The C++ CLIs are built
-# with CMake (see CMakePresets.json); this file only installs the Python entry
-# points and their dependencies.
+# Optional packaging for the FastICGN Python pipeline and zero-copy streaming API.
+# The C++ CLIs and libfasticgn_capi.so are built with CMake (see CMakePresets.json).
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
@@ -8,7 +7,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fasticgn-pipeline"
 version = "1.0.0"
-description = "FastICGN pipeline: GPU-accelerated 2D-DIC sequence processing built on OpenCorr"
+description = "FastICGN pipeline and zero-copy Python API: GPU-accelerated 2D-DIC sequence processing built on OpenCorr"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MPL-2.0" }
@@ -23,7 +22,8 @@ mcp = ["fastmcp==3.4.4"]
 fasticgn-pipeline = "dic_pipeline:main"
 
 [tool.setuptools]
-package-dir = { "" = "pipeline" }
+package-dir = { "" = "pipeline", "fasticgn" = "python/fasticgn" }
+packages = ["fasticgn"]
 py-modules = ["dic_pipeline", "fasticgn_io", "mcp_server", "sync_agent_docs"]
 
 # dic_pipeline.py --describe and the MCP server read interface_contract.json at

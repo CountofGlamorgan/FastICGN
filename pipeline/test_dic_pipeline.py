@@ -25,13 +25,27 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dic_pipeline as pipeline
-import fasticgn_io
+try:
+    import fasticgn_io
+except ImportError:
+    fasticgn_io = None  # type: ignore[assignment]
 import sync_agent_docs
+
+_REQUIRES_NUMPY_PIL = unittest.skipIf(
+    np is None or Image is None or fasticgn_io is None,
+    "requires numpy and Pillow (pass --python <venv-python> to run full suite)",
+)
 
 
 CSV_HEADER = "x,y,u,v,zncc,uy,vy,ux,vx\n"
@@ -81,6 +95,7 @@ def argparse_namespace(**values):
     return argparse.Namespace(**values)
 
 
+@_REQUIRES_NUMPY_PIL
 class FrameStatsTests(unittest.TestCase):
     def test_pooled_stats_use_binary_valid_ratio_semantics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -259,6 +274,7 @@ class ImageDiscoveryTests(unittest.TestCase):
         self.assertEqual([number for number, _ in images], [3, 12])
 
 
+@_REQUIRES_NUMPY_PIL
 class CodAggregationTests(unittest.TestCase):
     """review-2026-09-16 section 4: a missing uy column must not degrade silently."""
 
@@ -384,6 +400,7 @@ class CodAggregationTests(unittest.TestCase):
 
 
 
+@_REQUIRES_NUMPY_PIL
 class SaturationBandTests(unittest.TestCase):
     """2026-10-04: input_8bit_max_255 grades the pixels the COD actually correlates."""
 
@@ -471,6 +488,7 @@ class SaturationBandTests(unittest.TestCase):
                       pipeline.saturation_warning_detail(skipped, 8))
 
 
+@_REQUIRES_NUMPY_PIL
 class RawIoTests(unittest.TestCase):
     def test_reader_round_trips_a_constructed_raw_frame(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -533,6 +551,7 @@ class RawIoTests(unittest.TestCase):
             self.assertEqual(ledger["complete.json"]["schema_version"], 1)
 
 
+@_REQUIRES_NUMPY_PIL
 class CsvIoAndRunStatusTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -730,6 +749,7 @@ class CsvIoAndRunStatusTests(unittest.TestCase):
         self.assertEqual(status["diagnostics"]["unexpected_entries"], ["stray.txt"])
 
 
+@_REQUIRES_NUMPY_PIL
 class FakeBinaryIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -2532,6 +2552,7 @@ class FakeBinaryIntegrationTests(unittest.TestCase):
         self.assertEqual(pipeline.parse_event_interface_y(" event2[1-5] = 133 "), ("event2[1-5]", 133))
 
 
+@_REQUIRES_NUMPY_PIL
 class CodPublicationTests(unittest.TestCase):
     def test_publication_is_atomic_and_byte_identical_to_write_cod_csv(self) -> None:
         cod = np.array([[1.23456, np.nan], [-0.00004, 7.0]])
@@ -2735,6 +2756,132 @@ class InterfaceContractTests(unittest.TestCase):
             agents_text,
         )
 
+
+
+@_REQUIRES_NUMPY_PIL
+class FastIcgn20PipelineTests(unittest.TestCase):
+    def test_rectangular_subset_and_v2_cli_flags(self) -> None:
+        self.assertEqual(pipeline.parse_subset_arg("15"), 15)
+        self.assertEqual(pipeline.parse_subset_arg("31x11"), "31x11")
+        self.assertEqual(pipeline.subset_dimensions("31x11"), (31, 11, 15, 5))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            pipeline.parse_subset_arg("not-a-subset")
+
+        cmd_sq = pipeline.build_dic_command(
+            "/bin/dic", "/tmp/ref.tif", Path("/tmp/tars.txt"), Path("/tmp/out"),
+            subset_radius=(7, 7), step=1, l0_y=None, l1_y=None, gpu_device=0,
+            extra_cli=["--interp", "onthefly", "--uncertainty"],
+        )
+        self.assertIn("7", cmd_sq)
+        self.assertNotIn("--subset-size", cmd_sq)
+        self.assertIn("--interp", cmd_sq)
+        self.assertIn("--uncertainty", cmd_sq)
+
+        cmd_rect = pipeline.build_dic_command(
+            "/bin/dic", "/tmp/ref.tif", Path("/tmp/tars.txt"), Path("/tmp/out"),
+            subset_radius=(15, 5), step=2, l0_y=None, l1_y=None, gpu_device=0,
+            extra_cli=[
+                "--output-format", "raw-pack",
+                "--shape-order", "2", "--compute-roi", "10,200,20,100",
+                "--mask", "/tmp/m.png", "--mask-policy", "subset", "--poi-fallback-backoff",
+            ],
+        )
+        self.assertIn("--subset-size", cmd_rect)
+        self.assertIn("31x11", cmd_rect)
+        self.assertIn("--output-format", cmd_rect)
+        self.assertIn("raw-pack", cmd_rect)
+        self.assertIn("--shape-order", cmd_rect)
+        self.assertIn("--compute-roi", cmd_rect)
+        self.assertIn("--poi-fallback-backoff", cmd_rect)
+
+    def test_uncertainty_aggregation_from_schema1_ocraw_and_13col_csv(self) -> None:
+        import struct
+        import fasticgn_io as fio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cal = 0.05  # 50 um/px
+
+            # 1) Schema 1 frames.ocraw
+            pack_dir = root / "pack"
+            pack_dir.mkdir()
+            xs = np.array([10, 12, 10, 12], dtype=np.int32)
+            ys = np.array([20, 20, 30, 30], dtype=np.int32)
+            _, dt = fio.RAW_PACK_SCHEMAS[1]
+            grid = np.empty(4, dtype=fio.RAW_PACK_GRID_DTYPE)
+            grid["x"] = xs
+            grid["y"] = ys
+            rec = np.zeros(4, dtype=dt)
+            rec["u"] = [0.2, 0.3, 1.2, 1.5]
+            rec["uy"] = [0.01, 0.01, -0.01, -0.01]
+            rec["zncc"] = [0.99, 0.99, 0.99, 0.99]
+            rec["sigma_u"] = [0.03, 0.04, 0.04, 0.03]
+            rec["sigma_uy"] = [0.002, 0.002, 0.002, 0.002]
+            rec["cov_u_uy"] = [2e-5, -2e-5, -2e-5, 2e-5]
+            hdr = bytearray(fio.RAW_PACK_HEADER_BYTES)
+            hdr[0:4] = fio.RAW_PACK_MAGIC
+            struct.pack_into("<7I4Q", hdr, 4, 1, 0, 44, 1, 4, 4096, 1, 4096, 8192, 4096, 4 * 44)
+            pad_grid = b"\x00" * (4096 - grid.nbytes)
+            pad_frame = b"\x00" * (4096 - rec.nbytes)
+            (pack_dir / fio.RAW_PACK_FILE_NAME).write_bytes(
+                bytes(hdr) + grid.tobytes() + pad_grid + rec.tobytes() + pad_frame
+            )
+            (pack_dir / fio.RAW_PACK_MANIFEST_NAME).write_text(
+                json.dumps({"format": fio.RAW_PACK_FORMAT, "endianness": "little", "record_bytes": 44, "schema": 1,
+                            "container": fio.RAW_PACK_FILE_NAME, "frames": [{"index": 0, "output_name": "frame_0005.bin"}]}),
+                encoding="utf-8",
+            )
+
+            diag_n: dict = {}
+            cod_n, x_n, f_n, _ = pipeline.aggregate_cod(
+                pack_dir, 20, 30, cal, None, cod_method="naive", diagnostics=diag_n, include_uncertainty=True,
+            )
+            sig_n = diag_n["cod_sigma_um"]
+            self.assertEqual(list(f_n), [5])
+            np.testing.assert_allclose(cod_n[0], [-50.0, -60.0], rtol=1e-5)
+            np.testing.assert_allclose(sig_n[0], [2.5, 2.5], rtol=1e-5)
+
+            diag_fb: dict = {}
+            cod_fb, _, _, _ = pipeline.aggregate_cod(
+                pack_dir, 20, 30, cal, None, cod_method="fillboundary", diagnostics=diag_fb, include_uncertainty=True,
+            )
+            sig_fb = diag_fb["cod_sigma_um"]
+            # y0=25, d0=+5, d1=-5
+            var0_0 = 0.03**2 + 2 * 5 * 2e-5 + 25 * 0.002**2
+            var1_0 = 0.04**2 + 2 * (-5) * (-2e-5) + 25 * 0.002**2
+            var0_1 = 0.04**2 + 2 * 5 * (-2e-5) + 25 * 0.002**2
+            var1_1 = 0.03**2 + 2 * (-5) * 2e-5 + 25 * 0.002**2
+            np.testing.assert_allclose(
+                sig_fb[0],
+                [50.0 * math.sqrt(var0_0 + var1_0), 50.0 * math.sqrt(var0_1 + var1_1)],
+                rtol=1e-5,
+            )
+
+            # Verify 3-column vs 4-column CSV publication
+            csv3 = root / "cod3.csv"
+            csv4 = root / "cod4.csv"
+            pipeline.publish_cod_csv(csv3, cod_fb, x_n, f_n)
+            pipeline.publish_cod_csv(csv4, cod_fb, x_n, f_n, cod_sigma_um=sig_fb)
+            self.assertEqual(csv3.read_text(encoding="utf-8").splitlines()[0], "frame,x_mm,cod_um")
+            self.assertEqual(csv4.read_text(encoding="utf-8").splitlines()[0], "frame,x_mm,cod_um,cod_sigma_um")
+
+            # 2) 13-column CSV frame
+            csv_dir = root / "csv13"
+            csv_dir.mkdir()
+            (csv_dir / "frame_0005.csv").write_text(
+                "x,y,u,v,zncc,uy,vy,ux,vx,sigma_u,sigma_v,sigma_uy,cov_u_uy\n"
+                "10,20,0.2,0.0,0.99,0.01,0.0,0.0,0.0,0.03,0.03,0.002,2e-5\n"
+                "12,20,0.3,0.0,0.99,0.01,0.0,0.0,0.0,0.04,0.03,0.002,-2e-5\n"
+                "10,30,1.2,0.0,0.99,-0.01,0.0,0.0,0.0,0.04,0.03,0.002,-2e-5\n"
+                "12,30,1.5,0.0,0.99,-0.01,0.0,0.0,0.0,0.03,0.03,0.002,2e-5\n",
+                encoding="utf-8",
+            )
+            diag_csv: dict = {}
+            pipeline.aggregate_cod(
+                csv_dir, 20, 30, cal, None, cod_method="fillboundary", diagnostics=diag_csv, include_uncertainty=True,
+            )
+            sig_csv_fb = diag_csv["cod_sigma_um"]
+            np.testing.assert_allclose(sig_csv_fb[0], sig_fb[0], rtol=1e-5)
 
 if __name__ == "__main__":
     unittest.main()

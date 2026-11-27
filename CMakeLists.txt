@@ -33,6 +33,9 @@ option(OPENCORR_GPU_MVP_WITH_FFTW
   "Build the FFTW-based CPU FFTCC path (fftw3f, GPL-2.0-or-later; see NOTICE.md)"
   ${OPENCORR_GPU_MVP_WITH_FFTW_DEFAULT})
 
+option(OPENCORR_GPU_MVP_WITH_NANOBIND
+  "Build optional nanobind Python module (requires Python3 Development and nanobind; default OFF; pure C99 libfasticgn_capi.so is always built)"
+  OFF)
 option(OPENCORR_GPU_MVP_BUILD_TESTS
   "Register the ctest regression suite for the selected backend" OFF)
 
@@ -196,8 +199,18 @@ target_link_libraries(opencorr_gpu_mvp_core
     OpenMP::OpenMP_CXX
 )
 
+set_target_properties(opencorr_gpu_mvp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/icgn2d2_cuda.cpp")
+  target_sources(opencorr_gpu_mvp_core PRIVATE src/icgn2d2_cuda.cpp)
+endif()
+
 if(OPENCORR_GPU_MVP_WITH_FFTW)
   target_sources(opencorr_gpu_mvp_core PUBLIC src/oc_fftcc.cpp)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/fftcc2d_rect_cpu.cpp")
+    target_sources(opencorr_gpu_mvp_core PRIVATE src/fftcc2d_rect_cpu.cpp)
+    target_compile_definitions(opencorr_gpu_mvp_core PUBLIC OPENCORR_HAS_FFTCC2D_RECT_CPU=1)
+  endif()
   target_compile_definitions(opencorr_gpu_mvp_core PUBLIC OPENCORR_HAS_FFTW=1)
   target_link_libraries(opencorr_gpu_mvp_core
     PUBLIC
@@ -215,6 +228,19 @@ if(OPENCORR_GPU_MVP_ENABLE_CUDA)
     src/fftcc2d_cuda.cpp
     src/fftcc2d_cuda.cu
   )
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/device_sequence_loop.cu")
+    target_sources(opencorr_gpu_mvp_core PRIVATE src/device_sequence_loop.cu)
+    target_compile_definitions(opencorr_gpu_mvp_core PUBLIC OPENCORR_HAS_DEVICE_SEQUENCE_LOOP=1)
+  endif()
+  file(READ "${OPENCORR_GPU_MVP_SRC_DIR}/icgn2d1_cuda_mvp.h" _ICGN1_HDR_TEXT)
+  string(FIND "${_ICGN1_HDR_TEXT}" "CudaInterpMode" _HAS_M3_CUDA1_POS)
+  if(NOT _HAS_M3_CUDA1_POS EQUAL -1)
+    target_compile_definitions(opencorr_gpu_mvp_core PUBLIC OPENCORR_HAS_M3_CUDA1=1)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/icgn2d2_cuda.cu")
+    target_sources(opencorr_gpu_mvp_core PRIVATE src/icgn2d2_cuda.cu)
+    target_compile_definitions(opencorr_gpu_mvp_core PUBLIC OPENCORR_HAS_ICGN2D2_CUDA=1)
+  endif()
   target_compile_definitions(opencorr_gpu_mvp_core PUBLIC OPENCORR_GPU_MVP_USE_CUDA=1)
   foreach(openmp_flag IN LISTS OPENCORR_OPENMP_CXX_FLAGS)
     target_compile_options(opencorr_gpu_mvp_core PRIVATE
@@ -229,10 +255,11 @@ endif()
 
 add_library(opencorr_cli_io STATIC
   src/cli_output_integrity.cpp
-  src/cli_image_probe.cpp)
+  src/cli_image_probe.cpp
+  src/ocraw_pack.cpp)
 target_include_directories(opencorr_cli_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-add_executable(opencorr_cli_cuda_mvp opencorr_cli_cuda_mvp.cpp)
+add_executable(opencorr_cli_cuda_mvp opencorr_cli_cuda_mvp.cpp src/sequence_domain.cpp)
 target_link_libraries(opencorr_cli_cuda_mvp PRIVATE opencorr_gpu_mvp_core opencorr_cli_io)
 # The CLI is the only translation unit that includes the generated version
 # header; refresh it before the CLI is compiled.
@@ -256,15 +283,34 @@ endif()
 add_executable(image_input_depth_probe smoke/image_input_depth_probe.cpp)
 target_link_libraries(image_input_depth_probe PRIVATE opencorr_gpu_mvp_core)
 
+add_library(fasticgn_capi SHARED
+  src/fasticgn_c_api.cpp
+  src/sequence_domain.cpp
+)
+target_include_directories(fasticgn_capi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(fasticgn_capi PRIVATE opencorr_gpu_mvp_core)
+set_target_properties(fasticgn_capi PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  OUTPUT_NAME fasticgn_capi
+)
+
+if(OPENCORR_GPU_MVP_WITH_NANOBIND)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
+  find_package(nanobind CONFIG REQUIRED)
+  message(STATUS "nanobind support requested; core C99 libfasticgn_capi.so is also built.")
+endif()
+
 install(TARGETS opencorr_cli_cuda_mvp
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(TARGET opencorr_cli_cpu)
   install(TARGETS opencorr_cli_cpu
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
-install(TARGETS opencorr_gpu_mvp_core
+install(TARGETS opencorr_gpu_mvp_core fasticgn_capi
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # Headers for C++ embedding. docs/library-contracts.md names the supported
 # public API (FFTCC2DCuda, the vendored FFTCC2D, ICGN2D1CudaMvp); this list is
 # the transitive include closure of those three headers and nothing else, so
@@ -288,11 +334,16 @@ set(OPENCORR_GPU_MVP_PUBLIC_HEADERS
   ${OPENCORR_GPU_MVP_SRC_DIR}/oc_interpolation.h
   ${OPENCORR_GPU_MVP_SRC_DIR}/oc_poi.h
   ${OPENCORR_GPU_MVP_SRC_DIR}/oc_point.h
-  ${OPENCORR_GPU_MVP_SRC_DIR}/oc_subset.h)
+  ${OPENCORR_GPU_MVP_SRC_DIR}/oc_subset.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/opencorr-gpu/fasticgn_c_api.h)
 if(OPENCORR_GPU_MVP_ENABLE_CUDA)
   # FFTCC2DCuda only exists in a CUDA build.
   list(APPEND OPENCORR_GPU_MVP_PUBLIC_HEADERS
     ${OPENCORR_GPU_MVP_SRC_DIR}/fftcc2d_cuda.h)
+endif()
+if(EXISTS "${OPENCORR_GPU_MVP_SRC_DIR}/icgn2d2_cuda.h")
+  list(APPEND OPENCORR_GPU_MVP_PUBLIC_HEADERS
+    ${OPENCORR_GPU_MVP_SRC_DIR}/icgn2d2_cuda.h)
 endif()
 if(OPENCORR_GPU_MVP_WITH_FFTW)
   # FFTCC2D is compiled into the core library, and its header includes
@@ -380,6 +431,21 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
     add_executable(registry_thread_probe smoke/registry_thread_probe.cpp)
     target_link_libraries(registry_thread_probe PRIVATE opencorr_gpu_mvp_core Threads::Threads)
     add_test(NAME registry_threads COMMAND registry_thread_probe 0)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/smoke/device_sequence_probe.cpp")
+      add_executable(device_sequence_probe smoke/device_sequence_probe.cpp)
+      target_link_libraries(device_sequence_probe PRIVATE opencorr_gpu_mvp_core)
+      add_test(NAME device_sequence_loop COMMAND device_sequence_probe)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/smoke/m3_spline_uncert_rect_probe.cpp")
+      add_executable(m3_spline_uncert_rect_probe smoke/m3_spline_uncert_rect_probe.cpp)
+      target_link_libraries(m3_spline_uncert_rect_probe PRIVATE opencorr_gpu_mvp_core)
+      add_test(NAME m3_spline_uncert_rect COMMAND m3_spline_uncert_rect_probe)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/smoke/icgn2d2_parity_probe.cpp")
+      add_executable(icgn2d2_parity_probe smoke/icgn2d2_parity_probe.cpp)
+      target_link_libraries(icgn2d2_parity_probe PRIVATE opencorr_gpu_mvp_core)
+      add_test(NAME icgn2d2_parity COMMAND icgn2d2_parity_probe)
+    endif()
   else()
     add_executable(cpu_lifecycle_probe smoke/cpu_lifecycle_probe.cpp)
     target_link_libraries(cpu_lifecycle_probe PRIVATE opencorr_gpu_mvp_core)
@@ -408,9 +474,25 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
   # kernel and -5 by the CPU backend's 0/0 cost; the gate asserts whichever
   # backend this configuration built and that the POIs outside the constant
   # blocks are untouched.
+  add_executable(c_api_dlpack_probe smoke/c_api_dlpack_probe.cpp)
+  target_link_libraries(c_api_dlpack_probe PRIVATE fasticgn_capi)
+  if(OPENCORR_GPU_MVP_ENABLE_CUDA)
+    target_compile_definitions(c_api_dlpack_probe PRIVATE OPENCORR_GPU_MVP_USE_CUDA=1)
+    target_link_libraries(c_api_dlpack_probe PRIVATE CUDA::cudart)
+  endif()
+  add_test(NAME c_api_dlpack COMMAND c_api_dlpack_probe)
   add_test(NAME zero_texture
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/run_zero_texture_gate.py
       --binary $<TARGET_FILE:opencorr_cli_cuda_mvp>)
+  if(OPENCORR_GPU_MVP_ENABLE_CUDA)
+    add_test(NAME v2_domain_and_raw_pack
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/test_v2_domain_and_raw_pack.py
+        --binary $<TARGET_FILE:opencorr_cli_cuda_mvp> --cuda)
+  else()
+    add_test(NAME v2_domain_and_raw_pack
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/test_v2_domain_and_raw_pack.py
+        --binary $<TARGET_FILE:opencorr_cli_cuda_mvp>)
+  endif()
 
   # Labels for `ctest -L` / `-LE`, and timeouts.
   #   cpu | gpu   runs without a CUDA device | launches a CUDA binary, needs one
@@ -438,8 +520,18 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
   # reads source files and runs no binary, so it is cpu in every build and
   # `ctest -LE gpu` (the CI's CUDA compile job) reaches it. Their timeout, and
   # that of registry_threads, comes from the closing loop.
-  set_tests_properties(cli_interface PROPERTIES
+  set_tests_properties(cli_interface v2_domain_and_raw_pack PROPERTIES
     LABELS "${OPENCORR_TEST_DEVICE_LABEL};integrity")
+  set_tests_properties(c_api_dlpack PROPERTIES LABELS "${OPENCORR_TEST_DEVICE_LABEL};numeric" TIMEOUT 300)
+  if(TARGET device_sequence_probe)
+    set_tests_properties(device_sequence_loop PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
+  endif()
+  if(TARGET m3_spline_uncert_rect_probe)
+    set_tests_properties(m3_spline_uncert_rect PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
+  endif()
+  if(TARGET icgn2d2_parity_probe)
+    set_tests_properties(icgn2d2_parity PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
+  endif()
   set_tests_properties(version_metadata PROPERTIES LABELS "cpu;unit")
   if(OPENCORR_GPU_MVP_ENABLE_CUDA)
     set_tests_properties(cache_lifecycle PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)

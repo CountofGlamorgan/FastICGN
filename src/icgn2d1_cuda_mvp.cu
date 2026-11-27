@@ -116,6 +116,10 @@ struct CudaBuffers
   float* d_ref_grad_y = nullptr;
   float* d_tar_b = nullptr;
   size_t tar_capacity_pixels = 0;
+  size_t tar_b_capacity_pixels = 0;
+  bool tar_use_on_the_fly = false;
+  bool tar_external_view = false;
+  const float* d_tar_external = nullptr;
   float* h_tar = nullptr;
   size_t h_tar_capacity_pixels = 0;
 
@@ -124,6 +128,9 @@ struct CudaBuffers
   GpuPoiOutput* d_poi_precompute = nullptr;
   GpuPoiInput* h_poi_in = nullptr;
   GpuPoiOutput* h_poi_out = nullptr;
+  PoiUncertainty2D1* d_poi_uncert = nullptr;
+  PoiUncertainty2D1* h_poi_uncert = nullptr;
+  int uncert_capacity = 0;
   // per-POI reference subset mean only; the zero-mean subset is recomputed
   // in the iteration kernel preamble (review-2026-09-02 K2)
   float* d_ref_mean = nullptr;
@@ -183,7 +190,25 @@ __global__ void gatherPrecomputedPoiKernel(const int* __restrict__ indices, int 
                                            float* __restrict__ dst_inv_hessian,
                                            GpuPoiOutput* __restrict__ dst_poi_precompute);
 
-__global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_width, int tar_height,
+inline bool resolveOnTheFlyInterp(CudaInterpMode mode, int width, int height) noexcept
+{
+  if (mode == CudaInterpMode::OnTheFly) return true;
+  if (mode == CudaInterpMode::Lut) return false;
+  return static_cast<size_t>(width) * static_cast<size_t>(height) > kAutoOnTheFlyPixelThreshold;
+}
+
+inline const float* activeTarPtr(const CudaBuffers& buffers) noexcept
+{
+  return buffers.tar_external_view ? buffers.d_tar_external : buffers.d_tar;
+}
+
+inline const float* activeTarSamplePtr(const CudaBuffers& buffers) noexcept
+{
+  return buffers.tar_use_on_the_fly ? activeTarPtr(buffers) : buffers.d_tar_b;
+}
+
+template <bool Indexed = false, bool OnTheFly = false>
+__global__ void icgnIterationKernel(const float* __restrict__ tar_data, int tar_width, int tar_height,
                                     const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
                                     int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
                                     int subset_radius_y, int subset_size, float conv_criterion,
@@ -191,12 +216,10 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
                                     const float* __restrict__ ref_mean,
                                     const float* __restrict__ ref_norm, const float* __restrict__ inv_hessian,
                                     const GpuPoiOutput* __restrict__ poi_precompute,
-                                    GpuPoiOutput* __restrict__ poi_out);
+                                    GpuPoiOutput* __restrict__ poi_out,
+                                    const int* __restrict__ donor_indices = nullptr,
+                                    PoiUncertainty2D1* __restrict__ uncert_out = nullptr);
 
-// review-2026-09-02 §2.3: warp-per-POI variant of icgnIterationKernel (see
-// the definition for the design and determinism notes).  Same arguments as
-// the legacy kernel plus poi_count (the launch grid is ceil(poi_count / 4),
-// so whole warps whose POI index is out of range exit immediately).
 enum class WarpSampleCacheMode
 {
   RegCache,
@@ -204,17 +227,19 @@ enum class WarpSampleCacheMode
   NoCache
 };
 
-template <WarpSampleCacheMode CacheMode>
+template <WarpSampleCacheMode CacheMode, bool Indexed = false, bool OnTheFly = false>
 __global__ void __launch_bounds__(kWarpKernelBlockSize, 7)
-icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_height,
-                                        const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
-                                        int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
-                                        int subset_radius_y, int subset_size, float conv_criterion,
-                                        int stop_condition, const float* __restrict__ ref,
-                                        const float* __restrict__ ref_mean,
-                                        const float* __restrict__ ref_norm, const float* __restrict__ inv_hessian,
-                                        const GpuPoiOutput* __restrict__ poi_precompute,
-                                        GpuPoiOutput* __restrict__ poi_out, int poi_count);
+icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int tar_height,
+                        const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
+                        int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
+                        int subset_radius_y, int subset_size, float conv_criterion,
+                        int stop_condition, const float* __restrict__ ref,
+                        const float* __restrict__ ref_mean,
+                        const float* __restrict__ ref_norm, const float* __restrict__ inv_hessian,
+                        const GpuPoiOutput* __restrict__ poi_precompute,
+                        GpuPoiOutput* __restrict__ poi_out, int poi_count,
+                        const int* __restrict__ donor_indices = nullptr,
+                        PoiUncertainty2D1* __restrict__ uncert_out = nullptr);
 
 struct RegistryEntry
 {
@@ -373,7 +398,7 @@ void tuneLaunchConfig(CudaBuffers& buffers)
   }
 
   status = cudaOccupancyMaxPotentialBlockSizeVariableSMem(
-      &min_grid, &block_size, icgnIterationKernel,
+      &min_grid, &block_size, icgnIterationKernel<false>,
       IterationSharedMemSizer{buffers.subset_size}, 0);
   if (status == cudaSuccess)
   {
@@ -520,11 +545,21 @@ void ensureIterationKernelConfigured(const ICGN2D1CudaMvp::Impl& impl, CudaBuffe
     if (!buffers.warp_smem_configured)
     {
       const size_t wanted = warpIterationSharedBytes(buffers.subset_size);
-      const void* smem_kernel = reinterpret_cast<const void*>(
-          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache>);
-      const bool fits = ensureKernelDynamicSharedMemory(
-          smem_kernel, "icgnIterationKernelWarp", device_id, wanted, limits,
-          /*throw_on_exceed=*/false, iter_optin);
+      const void* smem_k0 = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, false>);
+      const void* smem_k1 = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, false>);
+      const void* smem_k2 = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, true>);
+      const void* smem_k3 = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, true>);
+      bool opt1 = false, opt2 = false, opt3 = false;
+      const bool fits =
+          ensureKernelDynamicSharedMemory(smem_k0, "icgnIterationKernelWarp", device_id, wanted, limits, false, iter_optin)
+          && ensureKernelDynamicSharedMemory(smem_k1, "icgnIterationKernelWarp<Idx>", device_id, wanted, limits, false, opt1)
+          && ensureKernelDynamicSharedMemory(smem_k2, "icgnIterationKernelWarp<OTF>", device_id, wanted, limits, false, opt2)
+          && ensureKernelDynamicSharedMemory(smem_k3, "icgnIterationKernelWarp<Idx,OTF>", device_id, wanted, limits, false, opt3);
+      iter_optin = iter_optin || opt1 || opt2 || opt3;
       buffers.warp_use_smem_cache = (wanted > 0 && fits);
       buffers.warp_shared_bytes = buffers.warp_use_smem_cache ? wanted : 0;
       buffers.warp_smem_optin = buffers.warp_use_smem_cache && iter_optin;
@@ -539,10 +574,20 @@ void ensureIterationKernelConfigured(const ICGN2D1CudaMvp::Impl& impl, CudaBuffe
     const size_t iteration_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
     if (!buffers.legacy_smem_configured)
     {
-      const void* legacy_kernel = reinterpret_cast<const void*>(icgnIterationKernel);
+      bool leg_opt1 = false, leg_opt2 = false, leg_opt3 = false;
       ensureKernelDynamicSharedMemory(
-          legacy_kernel, "icgnIterationKernel", device_id, iteration_shared, limits,
-          /*throw_on_exceed=*/true, iter_optin);
+          reinterpret_cast<const void*>(icgnIterationKernel<false, false>),
+          "icgnIterationKernel", device_id, iteration_shared, limits, true, iter_optin);
+      ensureKernelDynamicSharedMemory(
+          reinterpret_cast<const void*>(icgnIterationKernel<true, false>),
+          "icgnIterationKernel<Idx>", device_id, iteration_shared, limits, true, leg_opt1);
+      ensureKernelDynamicSharedMemory(
+          reinterpret_cast<const void*>(icgnIterationKernel<false, true>),
+          "icgnIterationKernel<OTF>", device_id, iteration_shared, limits, true, leg_opt2);
+      ensureKernelDynamicSharedMemory(
+          reinterpret_cast<const void*>(icgnIterationKernel<true, true>),
+          "icgnIterationKernel<Idx,OTF>", device_id, iteration_shared, limits, true, leg_opt3);
+      iter_optin = iter_optin || leg_opt1 || leg_opt2 || leg_opt3;
       buffers.legacy_smem_optin = iter_optin;
       buffers.legacy_smem_configured = true;
     }
@@ -988,6 +1033,160 @@ __device__ __forceinline__ float sampleTargetValueParams(
   return interpolateBicubic(coeff, dx, dy);
 }
 
+// Exact separable basis weights of OpenCorr BC_MATRIX (denominator 336 = 56 * 6).
+__device__ __forceinline__ void evalOpenCorrSplineWeights(float t, float w[4])
+{
+  w[0] = t * ((-198.0f / 336.0f) + t * ((342.0f / 336.0f) + t * (-144.0f / 336.0f)));
+  w[1] = 1.0f + t * ((-18.0f / 336.0f) + t * ((-702.0f / 336.0f) + t * (384.0f / 336.0f)));
+  w[2] = t * ((270.0f / 336.0f) + t * ((450.0f / 336.0f) + t * (-384.0f / 336.0f)));
+  w[3] = t * ((-54.0f / 336.0f) + t * ((-90.0f / 336.0f) + t * (144.0f / 336.0f)));
+}
+
+__device__ __forceinline__ float interpolateOnTheFly(const float* __restrict__ tar,
+                                                     int tar_width, int tar_height,
+                                                     int ix, int iy, float dx, float dy)
+{
+  if (ix < 1 || iy < 1 || ix >= tar_width - 2 || iy >= tar_height - 2)
+  {
+    return 0.0f;
+  }
+  float wx[4], wy[4];
+  evalOpenCorrSplineWeights(dx, wx);
+  evalOpenCorrSplineWeights(dy, wy);
+  float value = 0.0f;
+  const size_t stride = static_cast<size_t>(tar_width);
+#pragma unroll
+  for (int r = 0; r < 4; ++r)
+  {
+    const float* row_ptr = tar + static_cast<size_t>(iy - 1 + r) * stride + static_cast<size_t>(ix - 1);
+    float row_sum = 0.0f;
+    row_sum += wx[0] * __ldg(row_ptr + 0);
+    row_sum += wx[1] * __ldg(row_ptr + 1);
+    row_sum += wx[2] * __ldg(row_ptr + 2);
+    row_sum += wx[3] * __ldg(row_ptr + 3);
+    value += wy[r] * row_sum;
+  }
+  return value;
+}
+
+template <bool OnTheFly>
+__device__ __forceinline__ float sampleTargetValueParamsMode(
+    const float* __restrict__ tar_data, int tar_width, int tar_height,
+    float poi_x, float poi_y,
+    float p0, float w00, float p2, float p3, float p4, float w11,
+    int lx, int ly, bool& nan_seen, bool& oob_seen, bool& sampled)
+{
+  if constexpr (!OnTheFly)
+  {
+    return sampleTargetValueParams(tar_data, tar_width, tar_height, poi_x, poi_y,
+                                   p0, w00, p2, p3, p4, w11, lx, ly,
+                                   nan_seen, oob_seen, sampled);
+  }
+  else
+  {
+    float x = w00 * lx + p2 * ly + p0;
+    float y = p4 * lx + w11 * ly + p3;
+    float gx = poi_x + x;
+    float gy = poi_y + y;
+    if (isnan(gx) || isnan(gy))
+    {
+      nan_seen = true;
+      sampled = false;
+      return 0.0f;
+    }
+    if (gx < 1.0f || gy < 1.0f || gx >= tar_width - 2.0f || gy >= tar_height - 2.0f)
+    {
+      oob_seen = true;
+      sampled = false;
+      return 0.0f;
+    }
+    int ix = static_cast<int>(floorf(gx));
+    int iy = static_cast<int>(floorf(gy));
+    if (ix < 1 || iy < 1 || ix >= tar_width - 2 || iy >= tar_height - 2)
+    {
+      oob_seen = true;
+      sampled = false;
+      return 0.0f;
+    }
+    float dx = gx - ix;
+    float dy = gy - iy;
+    sampled = true;
+    return interpolateOnTheFly(tar_data, tar_width, tar_height, ix, iy, dx, dy);
+  }
+}
+
+__device__ __forceinline__ PoiUncertainty2D1 makeNanUncertainty2D1()
+{
+  const float qnan = __int_as_float(0x7fc00000);
+  return PoiUncertainty2D1{qnan, qnan, qnan, qnan};
+}
+
+__device__ __forceinline__ PoiUncertainty2D1 computeUncertainty2D1(
+    float rss_ref, int subset_size, const float* __restrict__ poi_inv_hessian)
+{
+  const int dof = (subset_size > kParamCount) ? (subset_size - kParamCount) : 1;
+  const float s2 = fmaxf(rss_ref, 0.0f) / static_cast<float>(dof);
+  const float h00 = __ldg(poi_inv_hessian + 0);
+  const float h02 = __ldg(poi_inv_hessian + 2);
+  const float h22 = __ldg(poi_inv_hessian + 14);
+  const float h33 = __ldg(poi_inv_hessian + 21);
+  PoiUncertainty2D1 u;
+  u.sigma_u = sqrtf(fmaxf(s2 * h00, 0.0f));
+  u.sigma_v = sqrtf(fmaxf(s2 * h33, 0.0f));
+  u.sigma_uy = sqrtf(fmaxf(s2 * h22, 0.0f));
+  u.cov_u_uy = s2 * h02;
+  return u;
+}
+
+// Bank-conflict-free 32x32 shared-memory transpose from contiguous column-major
+// Eigen::MatrixXf (src[x * height + y]) to row-major d_tar (dst[y * width + x]).
+// Pure bit copy: 0 arithmetic, 100% bit-identical to host transpose, eliminates
+// OpenMP barrier jitter under high host thread counts.
+__global__ void transposeColToRowKernel(const float* __restrict__ src_col_major,
+                                        float* __restrict__ dst_row_major,
+                                        int width, int height)
+{
+  constexpr int kTile = 32;
+  constexpr int kBlockRows = 8;
+  __shared__ float tile[kTile][kTile + 1];
+
+  const int x0 = blockIdx.x * kTile;
+  const int y0 = blockIdx.y * kTile;
+
+  // Coalesced reads along y (column-major inner dimension): threadIdx.x -> dy, threadIdx.y -> dx
+  const int ry = y0 + threadIdx.x;
+  if (ry < height)
+  {
+#pragma unroll
+    for (int off = 0; off < kTile; off += kBlockRows)
+    {
+      const int rx = x0 + threadIdx.y + off;
+      if (rx < width)
+      {
+        tile[threadIdx.y + off][threadIdx.x] =
+            src_col_major[static_cast<size_t>(rx) * static_cast<size_t>(height) + static_cast<size_t>(ry)];
+      }
+    }
+  }
+  __syncthreads();
+
+  // Coalesced writes along x (row-major inner dimension): threadIdx.x -> dx, threadIdx.y -> dy
+  const int wx = x0 + threadIdx.x;
+  if (wx < width)
+  {
+#pragma unroll
+    for (int off = 0; off < kTile; off += kBlockRows)
+    {
+      const int wy = y0 + threadIdx.y + off;
+      if (wy < height)
+      {
+        dst_row_major[static_cast<size_t>(wy) * static_cast<size_t>(width) + static_cast<size_t>(wx)] =
+            tile[threadIdx.x][threadIdx.y + off];
+      }
+    }
+  }
+}
+
 __global__ void precomputeBMatrixKernel(const float* __restrict__ tar, int width, int height,
                                         float* __restrict__ out_b)
 {
@@ -1244,7 +1443,8 @@ __global__ void gatherPrecomputedPoiKernel(const int* __restrict__ indices, int 
   (void)subset_size;  // subset body no longer copied (K2)
 }
 
-__global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_width, int tar_height,
+template <bool Indexed, bool OnTheFly>
+__global__ void icgnIterationKernel(const float* __restrict__ tar_data, int tar_width, int tar_height,
                                     const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
                                     int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
                                     int subset_radius_y, int subset_size, float conv_criterion,
@@ -1252,7 +1452,9 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
                                     const float* __restrict__ ref_mean,
                                     const float* __restrict__ ref_norm, const float* __restrict__ inv_hessian,
                                     const GpuPoiOutput* __restrict__ poi_precompute,
-                                    GpuPoiOutput* __restrict__ poi_out)
+                                    GpuPoiOutput* __restrict__ poi_out,
+                                    const int* __restrict__ donor_indices,
+                                    PoiUncertainty2D1* __restrict__ uncert_out)
 {
   __shared__ int failed_flag;
   // Set by any thread whose warped sample left the target image's
@@ -1263,11 +1465,12 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
   __shared__ float s_final_znssd;
   __shared__ float s_dp[kParamCount];
   int poi_idx = blockIdx.x;
+  int ref_idx = Indexed ? donor_indices[poi_idx] : poi_idx;
   int tid = threadIdx.x;
   const GpuPoiInput* poi = poi_in + poi_idx;
   const float poi_x = poi->x;
   const float poi_y = poi->y;
-  const float precompute_status = poi_precompute[poi_idx].status;
+  const float precompute_status = poi_precompute[ref_idx].status;
   if (precompute_status < 0.0f)
   {
     if (tid == 0)
@@ -1276,10 +1479,14 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
       {
         poi_out[poi_idx].p[i] = poi->p[i];
       }
-      poi_out[poi_idx].zncc = poi_precompute[poi_idx].zncc;
-      poi_out[poi_idx].iteration = poi_precompute[poi_idx].iteration;
-      poi_out[poi_idx].convergence = poi_precompute[poi_idx].convergence;
+      poi_out[poi_idx].zncc = poi_precompute[ref_idx].zncc;
+      poi_out[poi_idx].iteration = poi_precompute[ref_idx].iteration;
+      poi_out[poi_idx].convergence = poi_precompute[ref_idx].convergence;
       poi_out[poi_idx].status = precompute_status;
+      if (uncert_out != nullptr)
+      {
+        uncert_out[poi_idx] = makeNanUncertainty2D1();
+      }
     }
     return;
   }
@@ -1312,9 +1519,9 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
   }
   __syncthreads();
 
-  const float poi_ref_mean = ref_mean[poi_idx];
-  const float* poi_inv_hessian = inv_hessian + static_cast<long long>(poi_idx) * kHessianCount;
-  const float poi_ref_norm = ref_norm[poi_idx];
+  const float poi_ref_mean = ref_mean[ref_idx];
+  const float* poi_inv_hessian = inv_hessian + static_cast<long long>(ref_idx) * kHessianCount;
+  const float poi_ref_norm = ref_norm[ref_idx];
   const int subset_width = 2 * subset_radius_x + 1;
   const int center_x = static_cast<int>(poi_x);
   const int center_y = static_cast<int>(poi_y);
@@ -1338,6 +1545,7 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
   __syncthreads();
 
   float final_znssd = 4.0f;
+  float last_err_local = 0.0f;
   float final_conv = 0.0f;
   int iteration = 0;
   bool oob_rejected = false;
@@ -1440,11 +1648,16 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
       int iy = static_cast<int>(floorf(gy));
       float dx = gx - ix;
       float dy = gy - iy;
-      // Same widening as sampleTargetValue(): the texel index stays 32-bit and
-      // only the x16 element scaling is done in size_t (the int32 product
-      // overflowed past ~134 Mpx).  In-range addresses are unchanged.
-      const float* coeff = tar_b + static_cast<size_t>(iy * tar_width + ix) * 16;
-      float value = interpolateBicubic(coeff, dx, dy);
+      float value = 0.0f;
+      if constexpr (OnTheFly)
+      {
+        value = interpolateOnTheFly(tar_data, tar_width, tar_height, ix, iy, dx, dy);
+      }
+      else
+      {
+        const float* coeff = tar_data + static_cast<size_t>(iy * tar_width + ix) * 16;
+        value = interpolateBicubic(coeff, dx, dy);
+      }
       tar_values[idx] = value;
       sum_local += value;
     }
@@ -1597,7 +1810,8 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
                        + dp[3] * dp[3]
                        + dp[4] * dp[4] * subset_rx2
                        + dp[5] * dp[5] * subset_ry2);
-      final_znssd = sum_err_buf[0] / fmaxf(poi_ref_norm * poi_ref_norm, 1.0e-12f);
+      last_err_local = sum_err_buf[0];
+      final_znssd = last_err_local / fmaxf(poi_ref_norm * poi_ref_norm, 1.0e-12f);
       s_final_conv = final_conv;
       s_final_znssd = final_znssd;
 #ifdef ICGN_DEBUG_POI
@@ -1634,6 +1848,10 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
       poi_out[poi_idx].status = kOobRejectZncc;
       poi_out[poi_idx].iteration = 0.0f;
       poi_out[poi_idx].convergence = 0.0f;
+      if (uncert_out != nullptr)
+      {
+        uncert_out[poi_idx] = makeNanUncertainty2D1();
+      }
       return;
     }
 
@@ -1652,14 +1870,30 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
       }
       poi_out[poi_idx].zncc = -5.0f;
       poi_out[poi_idx].status = -5.0f;
+      if (uncert_out != nullptr)
+      {
+        uncert_out[poi_idx] = makeNanUncertainty2D1();
+      }
     }
     else
     {
-      poi_out[poi_idx].zncc = 0.5f * (2.0f - final_znssd);
-      poi_out[poi_idx].status = (final_conv >= conv_criterion && iteration >= stop_condition) ? -4.0f : 1.0f;
-      if (poi_out[poi_idx].status < 0.0f)
+      const float out_zncc = 0.5f * (2.0f - final_znssd);
+      const float out_status = (final_conv >= conv_criterion && iteration >= stop_condition) ? -4.0f : 1.0f;
+      poi_out[poi_idx].zncc = (out_status < 0.0f) ? -4.0f : out_zncc;
+      poi_out[poi_idx].status = out_status;
+      if (uncert_out != nullptr)
       {
-        poi_out[poi_idx].zncc = -4.0f;
+        const float final_zncc = poi_out[poi_idx].zncc;
+        if (isfinite(final_zncc) && final_zncc >= 0.0f)
+        {
+          uncert_out[poi_idx] = computeUncertainty2D1(
+              last_err_local, subset_size,
+              inv_hessian + static_cast<long long>(ref_idx) * kHessianCount);
+        }
+        else
+        {
+          uncert_out[poi_idx] = makeNanUncertainty2D1();
+        }
       }
     }
   }
@@ -1714,17 +1948,19 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_b, int tar_wid
 // Shared memory footprint: 96 bytes per block (static s_params, 4 warps x 6
 // floats), zero dynamic shared memory — the launch needs no
 // cudaFuncSetAttribute opt-in and no occupancy auto-tune.
-template <WarpSampleCacheMode CacheMode>
+template <WarpSampleCacheMode CacheMode, bool Indexed, bool OnTheFly>
 __global__ void __launch_bounds__(kWarpKernelBlockSize, 7)
-icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_height,
-                                        const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
-                                        int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
-                                        int subset_radius_y, int subset_size, float conv_criterion,
-                                        int stop_condition, const float* __restrict__ ref,
-                                        const float* __restrict__ ref_mean,
-                                        const float* __restrict__ ref_norm, const float* __restrict__ inv_hessian,
-                                        const GpuPoiOutput* __restrict__ poi_precompute,
-                                        GpuPoiOutput* __restrict__ poi_out, int poi_count)
+icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int tar_height,
+                        const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
+                        int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
+                        int subset_radius_y, int subset_size, float conv_criterion,
+                        int stop_condition, const float* __restrict__ ref,
+                        const float* __restrict__ ref_mean,
+                        const float* __restrict__ ref_norm, const float* __restrict__ inv_hessian,
+                        const GpuPoiOutput* __restrict__ poi_precompute,
+                        GpuPoiOutput* __restrict__ poi_out, int poi_count,
+                        const int* __restrict__ donor_indices,
+                        PoiUncertainty2D1* __restrict__ uncert_out)
 {
   constexpr unsigned kFullWarp = 0xffffffffu;
   __shared__ float s_params[kWarpsPerIterationBlock][kParamCount];
@@ -1737,10 +1973,11 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
     return;
   }
 
+  const int ref_idx = Indexed ? donor_indices[poi_idx] : poi_idx;
   const GpuPoiInput* poi = poi_in + poi_idx;
   const float poi_x = poi->x;
   const float poi_y = poi->y;
-  const float precompute_status = poi_precompute[poi_idx].status;
+  const float precompute_status = poi_precompute[ref_idx].status;
   if (precompute_status < 0.0f)
   {
     if (lane == 0)
@@ -1749,17 +1986,21 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
       {
         poi_out[poi_idx].p[i] = poi->p[i];
       }
-      poi_out[poi_idx].zncc = poi_precompute[poi_idx].zncc;
-      poi_out[poi_idx].iteration = poi_precompute[poi_idx].iteration;
-      poi_out[poi_idx].convergence = poi_precompute[poi_idx].convergence;
+      poi_out[poi_idx].zncc = poi_precompute[ref_idx].zncc;
+      poi_out[poi_idx].iteration = poi_precompute[ref_idx].iteration;
+      poi_out[poi_idx].convergence = poi_precompute[ref_idx].convergence;
       poi_out[poi_idx].status = precompute_status;
+      if (uncert_out != nullptr)
+      {
+        uncert_out[poi_idx] = makeNanUncertainty2D1();
+      }
     }
     return;
   }
 
-  const float poi_ref_mean = ref_mean[poi_idx];
-  const float* poi_inv_hessian = inv_hessian + static_cast<long long>(poi_idx) * kHessianCount;
-  const float poi_ref_norm = ref_norm[poi_idx];
+  const float poi_ref_mean = ref_mean[ref_idx];
+  const float* poi_inv_hessian = inv_hessian + static_cast<long long>(ref_idx) * kHessianCount;
+  const float poi_ref_norm = ref_norm[ref_idx];
   const int subset_width = 2 * subset_radius_x + 1;
   const int center_x = static_cast<int>(poi_x);
   const int center_y = static_cast<int>(poi_y);
@@ -1782,6 +2023,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
 
 
   float final_znssd = 4.0f;
+  float last_err_local = 0.0f;
   float final_conv = 0.0f;
   int iteration = 0;
   bool failed = false;
@@ -1820,7 +2062,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
           const int lx = cur_x - subset_radius_x;
           const int ly = cur_y - subset_radius_y;
           bool sampled = false;
-          const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+          const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                       p0, w00, p2, p3, p4, w11, lx, ly,
                                                       nan_seen, oob_seen, sampled);
           tar_cache[s] = value;
@@ -1847,7 +2089,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         warp_tar_cache[idx] = value;
@@ -1874,7 +2116,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         if (idx == 0) first_sample = value;
@@ -1946,7 +2188,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         varies |= value != target_first;
@@ -2056,7 +2298,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParams(tar_b, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         const float centered = value - tar_mean;
@@ -2153,6 +2395,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
                        + dp[3] * dp[3]
                        + dp[4] * dp[4] * subset_rx2
                        + dp[5] * dp[5] * subset_ry2);
+      last_err_local = err_local;
       final_znssd = err_local / fmaxf(poi_ref_norm * poi_ref_norm, 1.0e-12f);
       failed = failed || solve_failed;
     }
@@ -2181,6 +2424,10 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
       poi_out[poi_idx].status = kOobRejectZncc;
       poi_out[poi_idx].iteration = 0.0f;
       poi_out[poi_idx].convergence = 0.0f;
+      if (uncert_out != nullptr)
+      {
+        uncert_out[poi_idx] = makeNanUncertainty2D1();
+      }
       return;
     }
 
@@ -2199,63 +2446,137 @@ icgnIterationKernelWarp(const float* __restrict__ tar_b, int tar_width, int tar_
       }
       poi_out[poi_idx].zncc = -5.0f;
       poi_out[poi_idx].status = -5.0f;
+      if (uncert_out != nullptr)
+      {
+        uncert_out[poi_idx] = makeNanUncertainty2D1();
+      }
     }
     else
     {
-      poi_out[poi_idx].zncc = 0.5f * (2.0f - final_znssd);
-      poi_out[poi_idx].status = (final_conv >= conv_criterion && iteration >= stop_condition) ? -4.0f : 1.0f;
-      if (poi_out[poi_idx].status < 0.0f)
+      const float out_zncc = 0.5f * (2.0f - final_znssd);
+      const float out_status = (final_conv >= conv_criterion && iteration >= stop_condition) ? -4.0f : 1.0f;
+      poi_out[poi_idx].zncc = (out_status < 0.0f) ? -4.0f : out_zncc;
+      poi_out[poi_idx].status = out_status;
+      if (uncert_out != nullptr)
       {
-        poi_out[poi_idx].zncc = -4.0f;
+        const float final_zncc = poi_out[poi_idx].zncc;
+        if (isfinite(final_zncc) && final_zncc >= 0.0f)
+        {
+          uncert_out[poi_idx] = computeUncertainty2D1(last_err_local, subset_size, poi_inv_hessian);
+        }
+        else
+        {
+          uncert_out[poi_idx] = makeNanUncertainty2D1();
+        }
       }
     }
   }
 }
 
-void launchWarpIterationKernel(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
-                               int batch_start, int batch_count, cudaStream_t stream)
+template <bool Indexed, bool OnTheFly>
+void launchIterationKernelTyped(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
+                                const GpuPoiInput* d_poi_in, GpuPoiOutput* d_poi_out,
+                                PoiUncertainty2D1* d_uncert_out,
+                                const float* d_ref_mean, const float* d_ref_norm,
+                                const float* d_inv_hessian, const GpuPoiOutput* d_poi_precompute,
+                                const int* d_donor_indices, int count, cudaStream_t stream)
 {
-  const int warp_grid = (batch_count + kWarpsPerIterationBlock - 1) / kWarpsPerIterationBlock;
-  if (buffers.subset_size <= 32 * kWarpCacheSlots)
+  const float* tar_sample = activeTarSamplePtr(buffers);
+  if (impl.iteration_kernel_mode == ICGN2D1IterationKernelMode::Warp)
   {
-    icgnIterationKernelWarp<WarpSampleCacheMode::RegCache><<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
-        buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
-        buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
-        buffers.subset_size, impl.conv_criterion, impl.stop_condition,
-        buffers.d_ref,
-        buffers.d_ref_mean + batch_start,
-        buffers.d_ref_norm + batch_start,
-        buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-        buffers.d_poi_precompute + batch_start,
-        buffers.d_poi_out + batch_start, batch_count);
-  }
-  else if (buffers.warp_use_smem_cache)
-  {
-    icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache>
-        <<<warp_grid, kWarpKernelBlockSize, buffers.warp_shared_bytes, stream>>>(
-        buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
-        buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
-        buffers.subset_size, impl.conv_criterion, impl.stop_condition,
-        buffers.d_ref,
-        buffers.d_ref_mean + batch_start,
-        buffers.d_ref_norm + batch_start,
-        buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-        buffers.d_poi_precompute + batch_start,
-        buffers.d_poi_out + batch_start, batch_count);
+    const int warp_grid = (count + kWarpsPerIterationBlock - 1) / kWarpsPerIterationBlock;
+    if (buffers.subset_size <= 32 * kWarpCacheSlots)
+    {
+      icgnIterationKernelWarp<WarpSampleCacheMode::RegCache, Indexed, OnTheFly>
+          <<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
+              tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+              buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
+              buffers.subset_size, impl.conv_criterion, impl.stop_condition,
+              buffers.d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+              d_poi_out, count, d_donor_indices, d_uncert_out);
+    }
+    else if (buffers.warp_use_smem_cache)
+    {
+      icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, Indexed, OnTheFly>
+          <<<warp_grid, kWarpKernelBlockSize, buffers.warp_shared_bytes, stream>>>(
+              tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+              buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
+              buffers.subset_size, impl.conv_criterion, impl.stop_condition,
+              buffers.d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+              d_poi_out, count, d_donor_indices, d_uncert_out);
+    }
+    else
+    {
+      icgnIterationKernelWarp<WarpSampleCacheMode::NoCache, Indexed, OnTheFly>
+          <<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
+              tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+              buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
+              buffers.subset_size, impl.conv_criterion, impl.stop_condition,
+              buffers.d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+              d_poi_out, count, d_donor_indices, d_uncert_out);
+    }
   }
   else
   {
-    icgnIterationKernelWarp<WarpSampleCacheMode::NoCache><<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
-        buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
-        buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
+    const size_t iter_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
+    icgnIterationKernel<Indexed, OnTheFly><<<count, buffers.iteration_block_size, iter_shared, stream>>>(
+        tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
+        buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
         buffers.subset_size, impl.conv_criterion, impl.stop_condition,
-        buffers.d_ref,
-        buffers.d_ref_mean + batch_start,
-        buffers.d_ref_norm + batch_start,
-        buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-        buffers.d_poi_precompute + batch_start,
-        buffers.d_poi_out + batch_start, batch_count);
+        buffers.d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+        d_poi_out, d_donor_indices, d_uncert_out);
   }
+}
+
+void launchIterationKernelDispatch(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
+                                   const GpuPoiInput* d_poi_in, GpuPoiOutput* d_poi_out,
+                                   PoiUncertainty2D1* d_uncert_out,
+                                   const float* d_ref_mean, const float* d_ref_norm,
+                                   const float* d_inv_hessian, const GpuPoiOutput* d_poi_precompute,
+                                   const int* d_donor_indices, int count, cudaStream_t stream)
+{
+  const bool indexed = (d_donor_indices != nullptr);
+  const bool on_the_fly = buffers.tar_use_on_the_fly;
+  if (!indexed && !on_the_fly)
+  {
+    launchIterationKernelTyped<false, false>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
+                                             d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+                                             nullptr, count, stream);
+  }
+  else if (indexed && !on_the_fly)
+  {
+    launchIterationKernelTyped<true, false>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
+                                            d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+                                            d_donor_indices, count, stream);
+  }
+  else if (!indexed && on_the_fly)
+  {
+    launchIterationKernelTyped<false, true>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
+                                            d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+                                            nullptr, count, stream);
+  }
+  else
+  {
+    launchIterationKernelTyped<true, true>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
+                                           d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
+                                           d_donor_indices, count, stream);
+  }
+}
+
+void launchBatchIterationKernel(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
+                                int batch_start, int batch_count, cudaStream_t stream)
+{
+  PoiUncertainty2D1* d_uncert = impl.uncertainty_enabled ? (buffers.d_poi_uncert + batch_start) : nullptr;
+  launchIterationKernelDispatch(
+      impl, buffers,
+      buffers.d_poi_in + batch_start,
+      buffers.d_poi_out + batch_start,
+      d_uncert,
+      buffers.d_ref_mean + batch_start,
+      buffers.d_ref_norm + batch_start,
+      buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
+      buffers.d_poi_precompute + batch_start,
+      nullptr, batch_count, stream);
 }
 
 void freeBuffer(float*& ptr)
@@ -2294,6 +2615,10 @@ void clearTarStorageState(CudaBuffers& buffers)
   buffers.d_tar = nullptr;
   buffers.d_tar_b = nullptr;
   buffers.tar_capacity_pixels = 0;
+  buffers.tar_b_capacity_pixels = 0;
+  buffers.tar_use_on_the_fly = false;
+  buffers.tar_external_view = false;
+  buffers.d_tar_external = nullptr;
   buffers.tar_prepared = false;
 }
 
@@ -2359,8 +2684,10 @@ void refreshTarBorrowers(const ICGN2D1CudaMvp::Impl& donor)
     }
 
     CudaBuffers* source = findCudaBuffersLocked(donor, entry.device_id);
-    if (source == nullptr || !source->tar_prepared
-        || source->d_tar == nullptr || source->d_tar_b == nullptr)
+    const bool source_ok = source != nullptr && source->tar_prepared
+        && activeTarPtr(*source) != nullptr
+        && (source->tar_use_on_the_fly || source->d_tar_b != nullptr);
+    if (!source_ok)
     {
       throw std::runtime_error("ICGN2D1CudaMvp tar donor refresh failed");
     }
@@ -2369,6 +2696,10 @@ void refreshTarBorrowers(const ICGN2D1CudaMvp::Impl& donor)
     recipient->d_tar = source->d_tar;
     recipient->d_tar_b = source->d_tar_b;
     recipient->tar_capacity_pixels = source->tar_capacity_pixels;
+    recipient->tar_b_capacity_pixels = source->tar_b_capacity_pixels;
+    recipient->tar_use_on_the_fly = source->tar_use_on_the_fly;
+    recipient->tar_external_view = source->tar_external_view;
+    recipient->d_tar_external = source->d_tar_external;
     recipient->tar_prepared = true;
     refreshed_impls.push_back(entry.impl);
   }
@@ -2461,6 +2792,23 @@ void ensurePoiCapacity(CudaBuffers& buffers, int poi_count, int subset_size)
   buffers.staged_layout.resize(new_poi_capacity);
 }
 
+void ensureUncertaintyBuffers(CudaBuffers& buffers, int count)
+{
+  if (count <= buffers.uncert_capacity)
+  {
+    return;
+  }
+  const int new_cap = std::max(count, std::max(buffers.poi_capacity, buffers.uncert_capacity));
+  freeBuffer(buffers.d_poi_uncert);
+  freeHostBuffer(buffers.h_poi_uncert);
+  checkCuda(cudaMalloc(&buffers.d_poi_uncert, sizeof(PoiUncertainty2D1) * static_cast<size_t>(new_cap)),
+            "cudaMalloc d_poi_uncert");
+  checkCuda(cudaHostAlloc(&buffers.h_poi_uncert, sizeof(PoiUncertainty2D1) * static_cast<size_t>(new_cap),
+                          cudaHostAllocDefault),
+            "cudaHostAlloc h_poi_uncert");
+  buffers.uncert_capacity = new_cap;
+}
+
 void ensureGatherIndexCapacity(CudaBuffers& buffers, int count)
 {
   if (count <= buffers.gather_index_capacity)
@@ -2491,6 +2839,8 @@ void releaseBuffers(CudaBuffers& buffers)
   freeBuffer(buffers.d_ref_mean);
   freeBuffer(buffers.d_ref_norm);
   freeBuffer(buffers.d_inv_hessian);
+  freeBuffer(buffers.d_poi_uncert);
+  freeHostBuffer(buffers.h_poi_uncert);
   freeBuffer(buffers.d_gather_indices);
   buffers = CudaBuffers();
 }
@@ -2645,29 +2995,55 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   double kernel_sec = 0.0;
 
   detachBorrowedTarView(buffers);
+  buffers.tar_external_view = false;
+  buffers.d_tar_external = nullptr;
 
   buffers.tar_width = impl.tar_img->width;
   buffers.tar_height = impl.tar_img->height;
 
-  size_t tar_pixels = static_cast<size_t>(buffers.tar_width) * buffers.tar_height;
-  size_t tar_bytes = sizeof(float) * tar_pixels;
-  size_t b_bytes = sizeof(float) * tar_pixels * 16;
+  const size_t tar_pixels = static_cast<size_t>(buffers.tar_width) * static_cast<size_t>(buffers.tar_height);
+  const size_t tar_bytes = sizeof(float) * tar_pixels;
+  const bool on_the_fly = resolveOnTheFlyInterp(impl.interp_mode, buffers.tar_width, buffers.tar_height);
+  buffers.tar_use_on_the_fly = on_the_fly;
 
-  bool need_alloc = buffers.d_tar == nullptr || buffers.d_tar_b == nullptr
-                    || tar_pixels > buffers.tar_capacity_pixels;
-  if (need_alloc)
+  if (buffers.d_tar == nullptr || tar_pixels > buffers.tar_capacity_pixels)
   {
     double free_start = wallSeconds();
     freeBuffer(buffers.d_tar);
-    freeBuffer(buffers.d_tar_b);
     buffers.tar_capacity_pixels = 0;
-    free_sec = wallSeconds() - free_start;
+    free_sec += wallSeconds() - free_start;
 
     double malloc_start = wallSeconds();
     checkCuda(cudaMalloc(&buffers.d_tar, tar_bytes), "cudaMalloc d_tar");
-    checkCuda(cudaMalloc(&buffers.d_tar_b, b_bytes), "cudaMalloc d_tar_b");
     buffers.tar_capacity_pixels = tar_pixels;
-    malloc_sec = wallSeconds() - malloc_start;
+    malloc_sec += wallSeconds() - malloc_start;
+  }
+
+  if (on_the_fly)
+  {
+    if (buffers.d_tar_b != nullptr)
+    {
+      double free_start = wallSeconds();
+      freeBuffer(buffers.d_tar_b);
+      buffers.tar_b_capacity_pixels = 0;
+      free_sec += wallSeconds() - free_start;
+    }
+  }
+  else
+  {
+    const size_t b_bytes = sizeof(float) * tar_pixels * 16;
+    if (buffers.d_tar_b == nullptr || tar_pixels > buffers.tar_b_capacity_pixels)
+    {
+      double free_start = wallSeconds();
+      freeBuffer(buffers.d_tar_b);
+      buffers.tar_b_capacity_pixels = 0;
+      free_sec += wallSeconds() - free_start;
+
+      double malloc_start = wallSeconds();
+      checkCuda(cudaMalloc(&buffers.d_tar_b, b_bytes), "cudaMalloc d_tar_b");
+      buffers.tar_b_capacity_pixels = tar_pixels;
+      malloc_sec += wallSeconds() - malloc_start;
+    }
   }
 
   if (buffers.h_tar == nullptr || tar_pixels > buffers.h_tar_capacity_pixels)
@@ -2689,33 +3065,41 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   const int height = buffers.tar_height;
   float* tar_host = buffers.h_tar;
   const auto& eg_mat = impl.tar_img->eg_mat;
+  bool gpu_transpose = false;
   if constexpr (decltype(impl.tar_img->eg_mat)::IsRowMajor)
   {
     std::memcpy(tar_host, eg_mat.data(), tar_bytes);
   }
   else
   {
-    // Eigen::MatrixXf is column-major: element (y, x) is at data[x * stride + y].
-    // Tile in 32x32 blocks so column-major reads and row-major writes stay cache-friendly.
-    const float* src = eg_mat.data();
     const size_t col_stride = static_cast<size_t>(eg_mat.outerStride());
-    constexpr int kTile = 32;
-    const int tile_rows = (height + kTile - 1) / kTile;
-    const int tile_cols = (width + kTile - 1) / kTile;
-    const int total_tiles = tile_rows * tile_cols;
-#pragma omp parallel for if(tar_pixels >= 65536) schedule(static)
-    for (int tile_idx = 0; tile_idx < total_tiles; ++tile_idx)
+    if (!on_the_fly && col_stride == static_cast<size_t>(height))
     {
-      const int ty = (tile_idx / tile_cols) * kTile;
-      const int tx = (tile_idx % tile_cols) * kTile;
-      const int y_end = std::min(ty + kTile, height);
-      const int x_end = std::min(tx + kTile, width);
-      for (int x = tx; x < x_end; ++x)
+      std::memcpy(tar_host, eg_mat.data(), tar_bytes);
+      gpu_transpose = true;
+    }
+    else
+    {
+      const float* src = eg_mat.data();
+      constexpr int kTile = 32;
+      const int tile_rows = (height + kTile - 1) / kTile;
+      const int tile_cols = (width + kTile - 1) / kTile;
+      const int total_tiles = tile_rows * tile_cols;
+      const int nthreads = std::max(1, std::min(omp_get_max_threads(), 10));
+#pragma omp parallel for if(tar_pixels >= 65536) num_threads(nthreads) schedule(static)
+      for (int tile_idx = 0; tile_idx < total_tiles; ++tile_idx)
       {
-        const float* col = src + static_cast<size_t>(x) * col_stride;
-        for (int y = ty; y < y_end; ++y)
+        const int ty = (tile_idx / tile_cols) * kTile;
+        const int tx = (tile_idx % tile_cols) * kTile;
+        const int y_end = std::min(ty + kTile, height);
+        const int x_end = std::min(tx + kTile, width);
+        for (int x = tx; x < x_end; ++x)
         {
-          tar_host[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = col[y];
+          const float* col = src + static_cast<size_t>(x) * col_stride;
+          for (int y = ty; y < y_end; ++y)
+          {
+            tar_host[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = col[y];
+          }
         }
       }
     }
@@ -2723,19 +3107,38 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   host_staging_sec = wallSeconds() - host_start;
 
   double h2d_start = wallSeconds();
-  checkCuda(cudaMemcpy(buffers.d_tar, tar_host, tar_bytes, cudaMemcpyHostToDevice), "copy tar image");
+  if (gpu_transpose)
+  {
+    checkCuda(cudaMemcpy(buffers.d_tar_b, tar_host, tar_bytes, cudaMemcpyHostToDevice),
+              "copy tar image (col-major)");
+  }
+  else
+  {
+    checkCuda(cudaMemcpy(buffers.d_tar, tar_host, tar_bytes, cudaMemcpyHostToDevice),
+              "copy tar image");
+  }
   h2d_sec = wallSeconds() - h2d_start;
 
-  dim3 block2d(16, 16);
-  dim3 tar_grid((buffers.tar_width + block2d.x - 1) / block2d.x,
-                (buffers.tar_height + block2d.y - 1) / block2d.y);
+  if (!on_the_fly)
+  {
+    dim3 block2d(16, 16);
+    dim3 tar_grid((buffers.tar_width + block2d.x - 1) / block2d.x,
+                  (buffers.tar_height + block2d.y - 1) / block2d.y);
 
-  double kernel_start = wallSeconds();
-  precomputeBMatrixKernel<<<tar_grid, block2d>>>(buffers.d_tar, buffers.tar_width, buffers.tar_height,
-                                                 buffers.d_tar_b);
-  checkCuda(cudaGetLastError(), "launch prepareTar kernel");
-  checkCuda(cudaDeviceSynchronize(), "sync prepareTar kernel");
-  kernel_sec = wallSeconds() - kernel_start;
+    double kernel_start = wallSeconds();
+    if (gpu_transpose)
+    {
+      dim3 tr_block(32, 8);
+      dim3 tr_grid((width + 31) / 32, (height + 31) / 32);
+      transposeColToRowKernel<<<tr_grid, tr_block>>>(buffers.d_tar_b, buffers.d_tar, width, height);
+      checkCuda(cudaGetLastError(), "launch transposeColToRowKernel");
+    }
+    precomputeBMatrixKernel<<<tar_grid, block2d>>>(buffers.d_tar, buffers.tar_width, buffers.tar_height,
+                                                   buffers.d_tar_b);
+    checkCuda(cudaGetLastError(), "launch prepareTar kernel");
+    checkCuda(cudaDeviceSynchronize(), "sync prepareTar kernel");
+    kernel_sec = wallSeconds() - kernel_start;
+  }
 
   impl.profile_stats.prepare_tar_calls += 1;
   impl.profile_stats.prepare_tar_free_sec += free_sec;
@@ -2769,6 +3172,10 @@ DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi
 
   checkCuda(cudaSetDevice(device_id), "cudaSetDevice");
   ensurePoiCapacity(*buffers, count, buffers->subset_size);
+  if (impl.uncertainty_enabled)
+  {
+    ensureUncertaintyBuffers(*buffers, count);
+  }
 
   work.buffers = buffers;
 
@@ -2860,27 +3267,8 @@ DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi
                                 cudaMemcpyHostToDevice, stream),
                 "async copy poi input chunk");
     }
-    if (impl.iteration_kernel_mode == ICGN2D1IterationKernelMode::Warp)
-    {
-      // Warp-per-POI launch (review-2026-09-02 §2.3): ceil(batch_count / 4)
-      // blocks of 128 threads, zero dynamic shared memory; the kernel
-      // early-outs whole warps whose POI index is out of range.  The same
-      // per-stream chunking as the legacy path applies unchanged.
-      launchWarpIterationKernel(impl, *buffers, batch_start, batch_count, stream);
-    }
-    else
-    {
-      icgnIterationKernel<<<batch_count, buffers->iteration_block_size, iter_shared, stream>>>(
-          buffers->d_tar_b, buffers->tar_width, buffers->tar_height, buffers->d_ref_grad_x, buffers->d_ref_grad_y,
-          buffers->ref_width, buffers->d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
-          buffers->subset_size, impl.conv_criterion, impl.stop_condition,
-          buffers->d_ref,
-          buffers->d_ref_mean + batch_start,
-          buffers->d_ref_norm + batch_start,
-          buffers->d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-          buffers->d_poi_precompute + batch_start,
-          buffers->d_poi_out + batch_start);
-    }
+    (void)iter_shared;
+    launchBatchIterationKernel(impl, *buffers, batch_start, batch_count, stream);
     if (layout_matches)
     {
       checkCuda(cudaMemcpyAsync(buffers->h_poi_out + batch_start,
@@ -2888,6 +3276,14 @@ DeviceWork enqueueDeviceWork(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi
                                 sizeof(GpuPoiOutput) * static_cast<size_t>(batch_count),
                                 cudaMemcpyDeviceToHost, stream),
                 "async copy poi output chunk");
+      if (impl.uncertainty_enabled)
+      {
+        checkCuda(cudaMemcpyAsync(buffers->h_poi_uncert + batch_start,
+                                  buffers->d_poi_uncert + batch_start,
+                                  sizeof(PoiUncertainty2D1) * static_cast<size_t>(batch_count),
+                                  cudaMemcpyDeviceToHost, stream),
+                  "async copy poi uncert chunk");
+      }
     }
   }
   work.d2h_enqueued = layout_matches;
@@ -2928,13 +3324,15 @@ void finalizeDeviceWork(ICGN2D1CudaMvp::Impl& impl, DeviceWork& work, std::vecto
       poi.result.convergence = poi_out.convergence;
       poi.subset_radius.x = static_cast<float>(impl.subset_radius_x);
       poi.subset_radius.y = static_cast<float>(impl.subset_radius_y);
+      if (impl.uncertainty_enabled && static_cast<size_t>(work.start + i) < impl.last_uncertainties.size())
+      {
+        impl.last_uncertainties[static_cast<size_t>(work.start + i)] = work.buffers->h_poi_uncert[i];
+      }
     }
   };
 
   if (!work.d2h_enqueued)
   {
-    // Layout-miss frames keep the legacy order: sync every stream, one
-    // synchronous whole-array copy, then scatter.
     double kernel_sync_start = wallSeconds();
     for (int i = 0; i < work.stream_count; ++i)
     {
@@ -2946,6 +3344,12 @@ void finalizeDeviceWork(ICGN2D1CudaMvp::Impl& impl, DeviceWork& work, std::vecto
     checkCuda(cudaMemcpy(work.buffers->h_poi_out, work.buffers->d_poi_out,
                          sizeof(GpuPoiOutput) * static_cast<size_t>(work.count),
                          cudaMemcpyDeviceToHost), "copy poi output");
+    if (impl.uncertainty_enabled)
+    {
+      checkCuda(cudaMemcpy(work.buffers->h_poi_uncert, work.buffers->d_poi_uncert,
+                           sizeof(PoiUncertainty2D1) * static_cast<size_t>(work.count),
+                           cudaMemcpyDeviceToHost), "copy poi uncert");
+    }
     impl.profile_stats.compute_d2h_sec += wallSeconds() - d2h_start;
 
     double scatter_start = wallSeconds();
@@ -3000,6 +3404,10 @@ DeviceWork enqueueGatheredDeviceWork(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& bu
 
   checkCuda(cudaSetDevice(device_id), "cudaSetDevice");
   ensurePoiCapacity(buffers, count, buffers.subset_size);
+  if (impl.uncertainty_enabled)
+  {
+    ensureUncertaintyBuffers(buffers, count);
+  }
 
   double staging_start = wallSeconds();
   stagePoiInputAndLayout(buffers, poi_queue, 0, count);
@@ -3064,30 +3472,21 @@ DeviceWork enqueueGatheredDeviceWork(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& bu
                               sizeof(GpuPoiInput) * static_cast<size_t>(batch_count),
                               cudaMemcpyHostToDevice, stream),
               "async copy poi input chunk");
-    if (impl.iteration_kernel_mode == ICGN2D1IterationKernelMode::Warp)
-    {
-      // Warp-per-POI launch (review-2026-09-02 §2.3); same chunking as the
-      // gathered legacy path.
-      launchWarpIterationKernel(impl, buffers, batch_start, batch_count, stream);
-    }
-    else
-    {
-      icgnIterationKernel<<<batch_count, buffers.iteration_block_size, iter_shared, stream>>>(
-          buffers.d_tar_b, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
-          buffers.ref_width, buffers.d_poi_in + batch_start, impl.subset_radius_x, impl.subset_radius_y,
-          buffers.subset_size, impl.conv_criterion, impl.stop_condition,
-          buffers.d_ref,
-          buffers.d_ref_mean + batch_start,
-          buffers.d_ref_norm + batch_start,
-          buffers.d_inv_hessian + static_cast<size_t>(batch_start) * kHessianCount,
-          buffers.d_poi_precompute + batch_start,
-          buffers.d_poi_out + batch_start);
-    }
+    (void)iter_shared;
+    launchBatchIterationKernel(impl, buffers, batch_start, batch_count, stream);
     checkCuda(cudaMemcpyAsync(buffers.h_poi_out + batch_start,
                               buffers.d_poi_out + batch_start,
                               sizeof(GpuPoiOutput) * static_cast<size_t>(batch_count),
                               cudaMemcpyDeviceToHost, stream),
               "async copy poi output chunk");
+    if (impl.uncertainty_enabled)
+    {
+      checkCuda(cudaMemcpyAsync(buffers.h_poi_uncert + batch_start,
+                                buffers.d_poi_uncert + batch_start,
+                                sizeof(PoiUncertainty2D1) * static_cast<size_t>(batch_count),
+                                cudaMemcpyDeviceToHost, stream),
+                "async copy poi uncert chunk");
+    }
   }
   work.d2h_enqueued = true;
 
@@ -3248,8 +3647,10 @@ void icgn2d1CudaMvpAdoptPreparedTar(ICGN2D1CudaMvp::Impl& impl,
   for (int device_id : devices)
   {
     CudaBuffers* buffers = findCudaBuffers(donor, device_id);
-    if (buffers == nullptr || !buffers->tar_prepared
-        || buffers->d_tar == nullptr || buffers->d_tar_b == nullptr)
+    const bool ready_ok = buffers != nullptr && buffers->tar_prepared
+        && activeTarPtr(*buffers) != nullptr
+        && (buffers->tar_use_on_the_fly || buffers->d_tar_b != nullptr);
+    if (!ready_ok)
     {
       throw std::runtime_error("ICGN2D1CudaMvp tar donor buffers are not prepared");
     }
@@ -3287,6 +3688,10 @@ void icgn2d1CudaMvpAdoptPreparedTar(ICGN2D1CudaMvp::Impl& impl,
     recipient.d_tar = source.d_tar;
     recipient.d_tar_b = source.d_tar_b;
     recipient.tar_capacity_pixels = source.tar_capacity_pixels;
+    recipient.tar_b_capacity_pixels = source.tar_b_capacity_pixels;
+    recipient.tar_use_on_the_fly = source.tar_use_on_the_fly;
+    recipient.tar_external_view = source.tar_external_view;
+    recipient.d_tar_external = source.d_tar_external;
     recipient.tar_prepared = true;
     {
       std::lock_guard<std::mutex> lock(registryMutex());
@@ -3320,6 +3725,8 @@ void icgn2d1CudaMvpCompute(ICGN2D1CudaMvp::Impl& impl, std::vector<POI2D>& poi_q
 
   double compute_start = wallSeconds();
   impl.profile_stats.compute_calls += 1;
+  if (impl.uncertainty_enabled) impl.last_uncertainties.resize(poi_queue.size());
+  else impl.last_uncertainties.clear();
 
   std::vector<DeviceWork> work_items;
   if (impl.dual_gpu && poi_queue.size() > 1)
@@ -3384,6 +3791,8 @@ bool icgn2d1CudaMvpComputePreparedLayout(
 
   double compute_start = wallSeconds();
   impl.profile_stats.compute_calls += 1;
+  if (impl.uncertainty_enabled) impl.last_uncertainties.resize(poi_queue.size());
+  else impl.last_uncertainties.clear();
 
   std::vector<DeviceWork> work_items;
   work_items.reserve(ranges.size());
@@ -3510,12 +3919,131 @@ bool icgn2d1CudaMvpComputeGathered(ICGN2D1CudaMvp::Impl& impl,
   double compute_start = wallSeconds();
   impl.profile_stats.compute_calls += 1;
   impl.profile_stats.compute_layout_precompute_guard_sec += guard_sec;
+  if (impl.uncertainty_enabled) impl.last_uncertainties.resize(poi_queue.size());
+  else impl.last_uncertainties.clear();
 
   DeviceWork work = enqueueGatheredDeviceWork(impl, *buffers, *donor_buffers,
                                               donor_indices, poi_queue, device_id);
   finalizeDeviceWork(impl, work, poi_queue);
   impl.profile_stats.compute_total_sec += wallSeconds() - compute_start;
   return true;
+}
+
+CudaDeviceImageView icgn2d1CudaMvpPreparedTarDeviceView(const ICGN2D1CudaMvp::Impl& impl) noexcept
+{
+  CudaDeviceImageView view;
+  view.device_id = impl.device_id;
+  if (impl.dual_gpu || !impl.tar_ready)
+  {
+    return view;
+  }
+  const CudaBuffers* buffers = findCudaBuffers(impl, impl.device_id);
+  const float* tar_ptr = (buffers != nullptr) ? activeTarPtr(*buffers) : nullptr;
+  if (buffers == nullptr || !buffers->tar_prepared || tar_ptr == nullptr)
+  {
+    return view;
+  }
+  view.d_data = tar_ptr;
+  view.width = buffers->tar_width;
+  view.height = buffers->tar_height;
+  return view;
+}
+
+void icgn2d1CudaMvpSetTarDeviceView(ICGN2D1CudaMvp::Impl& impl,
+                                    const float* d_tar_row_major, int width, int height,
+                                    void* cuda_stream)
+{
+  if (impl.dual_gpu)
+  {
+    throw std::runtime_error("icgn2d1CudaMvpSetTarDeviceView does not support dual-GPU mode");
+  }
+  if (d_tar_row_major == nullptr || width <= 0 || height <= 0)
+  {
+    throw std::invalid_argument("icgn2d1CudaMvpSetTarDeviceView requires valid device pointer and dimensions");
+  }
+  const int device_id = impl.device_id;
+  checkCuda(cudaSetDevice(device_id), "cudaSetDevice");
+  suspendTarBorrowers(impl);
+  CudaBuffers* buffers = cudaBuffers(impl, device_id);
+  detachBorrowedTarView(*buffers);
+
+  buffers->tar_width = width;
+  buffers->tar_height = height;
+  buffers->tar_external_view = true;
+  buffers->d_tar_external = d_tar_row_major;
+
+  const size_t tar_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+  const bool on_the_fly = resolveOnTheFlyInterp(impl.interp_mode, width, height);
+  buffers->tar_use_on_the_fly = on_the_fly;
+
+  if (on_the_fly)
+  {
+    if (buffers->d_tar_b != nullptr)
+    {
+      freeBuffer(buffers->d_tar_b);
+      buffers->tar_b_capacity_pixels = 0;
+    }
+  }
+  else
+  {
+    const size_t b_bytes = sizeof(float) * tar_pixels * 16;
+    if (buffers->d_tar_b == nullptr || tar_pixels > buffers->tar_b_capacity_pixels)
+    {
+      freeBuffer(buffers->d_tar_b);
+      buffers->tar_b_capacity_pixels = 0;
+      checkCuda(cudaMalloc(&buffers->d_tar_b, b_bytes), "cudaMalloc d_tar_b external");
+      buffers->tar_b_capacity_pixels = tar_pixels;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    dim3 block2d(16, 16);
+    dim3 tar_grid((width + block2d.x - 1) / block2d.x,
+                  (height + block2d.y - 1) / block2d.y);
+    precomputeBMatrixKernel<<<tar_grid, block2d, 0, stream>>>(
+        d_tar_row_major, width, height, buffers->d_tar_b);
+    checkCuda(cudaGetLastError(), "launch precomputeBMatrixKernel external");
+    if (stream == nullptr)
+    {
+      checkCuda(cudaDeviceSynchronize(), "sync precomputeBMatrixKernel external");
+    }
+  }
+  buffers->tar_prepared = true;
+  impl.tar_ready = true;
+  refreshTarBorrowers(impl);
+}
+
+void icgn2d1CudaMvpLaunchResidentIteration(ICGN2D1CudaMvp::Impl& impl,
+                                           const void* d_poi_in_raw, void* d_poi_out_raw,
+                                           const int* d_donor_indices, int count,
+                                           void* cuda_stream,
+                                           void* d_uncert_out_raw)
+{
+  if (count <= 0)
+  {
+    return;
+  }
+  if (impl.dual_gpu)
+  {
+    throw std::runtime_error("icgn2d1CudaMvpLaunchResidentIteration does not support dual-GPU mode");
+  }
+  const int device_id = impl.device_id;
+  checkCuda(cudaSetDevice(device_id), "cudaSetDevice");
+  CudaBuffers* buffers = findCudaBuffers(impl, device_id);
+  if (buffers == nullptr || !buffers->ref_prepared || !buffers->tar_prepared || !buffers->poi_prepared)
+  {
+    throw std::runtime_error("icgn2d1CudaMvpLaunchResidentIteration requires prepared ref, POI layout, and tar");
+  }
+  ensureIterationKernelConfigured(impl, *buffers, device_id, /*log_config=*/false);
+
+  const GpuPoiInput* d_poi_in = static_cast<const GpuPoiInput*>(d_poi_in_raw);
+  GpuPoiOutput* d_poi_out = static_cast<GpuPoiOutput*>(d_poi_out_raw);
+  PoiUncertainty2D1* d_uncert_out = static_cast<PoiUncertainty2D1*>(d_uncert_out_raw);
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+
+  launchIterationKernelDispatch(
+      impl, *buffers, d_poi_in, d_poi_out, d_uncert_out,
+      buffers->d_ref_mean, buffers->d_ref_norm, buffers->d_inv_hessian,
+      buffers->d_poi_precompute, d_donor_indices, count, stream);
+  checkCuda(cudaGetLastError(), "launch resident iteration kernel");
 }
 
 } // namespace opencorr

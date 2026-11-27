@@ -426,6 +426,35 @@ def positive_int(text: str) -> int:
     return value
 
 
+def parse_subset_arg(text: str) -> int | str:
+    """argparse 类型：支持标量奇数 size（如 15 -> int）或矩形 WxH（如 31x11 -> str）。"""
+    raw = str(text).strip()
+    lower = raw.lower()
+    if "x" in lower:
+        parts = lower.split("x")
+        if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
+            raise argparse.ArgumentTypeError(
+                f"--subset must be an odd integer or WxH (e.g. 15 or 31x11), got {text!r}"
+            )
+        return f"{int(parts[0].strip())}x{int(parts[1].strip())}"
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--subset must be an odd integer or WxH (e.g. 15 or 31x11), got {text!r}"
+        ) from exc
+
+
+def subset_dimensions(value: int | str) -> tuple[int, int, int, int]:
+    """返回 (size_x, size_y, radius_x, radius_y)。"""
+    if isinstance(value, str) and "x" in value.lower():
+        sx_s, sy_s = value.lower().split("x", 1)
+        sx, sy = int(sx_s.strip()), int(sy_s.strip())
+    else:
+        sx = sy = int(value)
+    return sx, sy, (sx - 1) // 2, (sy - 1) // 2
+
+
 def unit_fraction(text: str) -> float:
     """argparse type: a finite fraction in [0, 1]."""
     value = finite_float(text)
@@ -908,7 +937,7 @@ def roi_poi_columns(columns: list[int], roi_cols: tuple[int, int] | None) -> lis
 
 
 def build_dic_command(gpu_bin: str, ref_path: str, tar_list_path: Path,
-                      frame_dir: Path, subset_radius: int, step: int,
+                      frame_dir: Path, subset_radius: int | tuple[int, int], step: int,
                       l0_y: int | None, l1_y: int | None, gpu_device: int,
                       extra_cli: list[str] | None = None) -> list[str]:
     """构造真实执行与 dry-run 共用的完整 binary argv。
@@ -916,14 +945,22 @@ def build_dic_command(gpu_bin: str, ref_path: str, tar_list_path: Path,
     `--line` 只在 COD 模式传（l0_y/l1_y 都给出时）。全场模式不传，binary 就
     输出整幅 ROI 的位移场 —— review-2026-09-16 §4 要求的通用入口。
     """
+    if isinstance(subset_radius, tuple):
+        rx, ry = int(subset_radius[0]), int(subset_radius[1])
+        size_args = (
+            [str(rx), str(step)]
+            if rx == ry
+            else ["--subset-size", f"{2 * rx + 1}x{2 * ry + 1}", str(step)]
+        )
+    else:
+        size_args = [str(subset_radius), str(step)]
     cmd = [
         gpu_bin,
         "--multi-frame",
         "--ref", ref_path,
         "--tar-list", str(tar_list_path),
         "--output-dir", str(frame_dir),
-        str(subset_radius),
-        str(step),
+        *size_args,
         "--gpu-device", str(gpu_device),
     ]
     if l0_y is not None and l1_y is not None:
@@ -1145,6 +1182,13 @@ def parse_binary_totals(stderr: str) -> dict | None:
     return totals or None
 
 
+def effective_frame_format(args) -> str:
+    raw_fmt = getattr(args, "raw_format", None)
+    if raw_fmt in ("raw", "raw-pack"):
+        return raw_fmt
+    return getattr(args, "output_format", "csv")
+
+
 def build_extra_cli(args) -> list[str]:
     """由 argparse 结果构造透传给 GPU CLI 的附加参数。
 
@@ -1153,14 +1197,29 @@ def build_extra_cli(args) -> list[str]:
     输入位深三参数仅在用户显式指定时透传（缺省 = binary 默认 8-bit legacy 行为）。
     """
     extra = ["--conv-threshold", str(args.conv_threshold)]
-    if getattr(args, "output_format", "csv") == "raw":
-        extra += ["--output-format", "raw"]
+    frame_fmt = effective_frame_format(args)
+    if frame_fmt in ("raw", "raw-pack"):
+        extra += ["--output-format", frame_fmt]
     if args.input_depth:
         extra += ["--input-depth", args.input_depth]
     if args.input_align:
         extra += ["--input-align", args.input_align]
     if args.input_normalize:
         extra += ["--input-normalize", args.input_normalize]
+    if getattr(args, "interp", None):
+        extra += ["--interp", str(args.interp)]
+    if getattr(args, "uncertainty", False):
+        extra += ["--uncertainty"]
+    if getattr(args, "shape_order", 1) == 2:
+        extra += ["--shape-order", "2"]
+    if getattr(args, "compute_roi", None):
+        extra += ["--compute-roi", str(args.compute_roi)]
+    if getattr(args, "mask", None):
+        extra += ["--mask", str(args.mask)]
+    if getattr(args, "mask_policy", None):
+        extra += ["--mask-policy", str(args.mask_policy)]
+    if getattr(args, "poi_fallback_backoff", False):
+        extra += ["--poi-fallback-backoff"]
     return extra
 
 
@@ -1553,7 +1612,7 @@ def collect_frame_stats(frame_dir: Path, output_format: str = "csv") -> dict:
     """纯聚合 frame 产物的质量统计，不重算任何 DIC 量。"""
     import numpy as np
 
-    if output_format == "raw":
+    if output_format in ("raw", "raw-pack"):
         return collect_raw_frame_stats(frame_dir)
 
     frame_files = sorted(
@@ -1602,10 +1661,44 @@ def collect_frame_stats(frame_dir: Path, output_format: str = "csv") -> dict:
 
 
 def collect_raw_frame_stats(frame_dir: Path) -> dict:
-    """raw (.bin) 全场产物的同口径统计，走 fasticgn_io 的公开 reader。"""
+    """raw (.bin) 或 raw-pack (frames.ocraw) 全场产物的同口径统计，走 fasticgn_io 的公开 reader。"""
     import numpy as np
 
     import fasticgn_io
+
+    pack_file = frame_dir / fasticgn_io.RAW_PACK_FILE_NAME
+    if pack_file.is_file():
+        row_counts: list[int] = []
+        valid_count = 0
+        total_count = 0
+        valid_zncc: list = []
+        read_errors = 0
+        try:
+            with fasticgn_io.RawPackReader(pack_file) as reader:
+                n_frames = reader.frame_count
+                for idx in range(n_frames):
+                    payload = reader.frame_payload(idx)
+                    rows = int(payload.shape[0])
+                    row_counts.append(rows)
+                    total_count += rows
+                    zncc = payload["zncc"]
+                    valid = np.isfinite(zncc) & (zncc >= 0)
+                    valid_count += int(np.count_nonzero(valid))
+                    if np.any(valid):
+                        valid_zncc.append(zncc[valid].astype(np.float64))
+        except Exception:
+            read_errors += 1
+            n_frames = len(row_counts)
+        zncc_median = float(np.median(np.concatenate(valid_zncc))) if valid_zncc else None
+        return {
+            "frames": n_frames,
+            "poi_per_frame": unique_mode(row_counts),
+            "poi_per_frame_min": min(row_counts) if row_counts else None,
+            "poi_per_frame_max": max(row_counts) if row_counts else None,
+            "valid_ratio": (valid_count / total_count) if total_count else None,
+            "zncc_median": zncc_median,
+            "frame_read_errors": read_errors,
+        }
 
     frame_files = sorted(
         f for f in frame_dir.iterdir()
@@ -2154,11 +2247,13 @@ def validate_args(args: argparse.Namespace, strict: bool = False) -> dict:
             f"--gpu-bin or set {ENV_GPU_BIN}",
         ))
 
-    if args.subset < 5 or args.subset > 51 or args.subset % 2 == 0:
+    sx, sy, sub_rx, sub_ry = subset_dimensions(args.subset)
+    is_rect_subset = sx != sy
+    min_sub = 3 if is_rect_subset else 5
+    if sx < min_sub or sx > 51 or sx % 2 == 0 or sy < min_sub or sy > 51 or sy % 2 == 0:
         errors.append(_issue(
             "invalid_subset_size",
-            f"--subset must be an odd SIZE in [5, 51]; got {args.subset}, which runs as "
-            f"radius {(args.subset - 1) // 2}",
+            f"--subset must be an odd SIZE in [{min_sub}, 51] (or WxH with odd sizes in [3, 51]); got {args.subset}",
         ))
     if args.step <= 0:
         errors.append(_issue("invalid_step", f"--step must be > 0; got {args.step}"))
@@ -2175,10 +2270,10 @@ def validate_args(args: argparse.Namespace, strict: bool = False) -> dict:
                 f"--cal must be finite and > 0; got {args.cal} (a negative value flips the "
                 "sign of cod_um and x_mm, zero makes every COD 0)",
             ))
-        if args.output_format != "csv":
+        if args.output_format != "csv" and getattr(args, "raw_format", None) is None:
             errors.append(_issue(
                 "cod_requires_csv_frames",
-                "COD aggregation reads frame CSV; --output-format raw is full-field only",
+                "COD aggregation reads frame CSV; --output-format raw is full-field only (pass --raw-format raw|raw-pack for binary COD)",
             ))
     # Full-field mode never uses --cal, so its value is not checked there
     # (review 2026-10-04 R3; 638ad18 ran such a command).
@@ -2408,7 +2503,9 @@ def build_dry_run(args: argparse.Namespace) -> dict:
     errors: list[dict] = []
     warnings: list[dict] = []
     output_dir = Path(args.output_dir)
-    subset_radius = (args.subset - 1) // 2
+    _sub_sx, _sub_sy, _sub_rx, _sub_ry = subset_dimensions(args.subset)
+    subset_radius = max(_sub_rx, _sub_ry)
+    subset_radii_pair = (_sub_rx, _sub_ry)
     cod_mode = is_cod_mode(args)
     strict = bool(getattr(args, "strict", False))
     max_frames = getattr(args, "max_frames", None)
@@ -2676,7 +2773,7 @@ def build_dry_run(args: argparse.Namespace) -> dict:
         tar_list_path = frame_dir / "tar_list.txt"
         command = build_dic_command(
             args.gpu_bin, ref_path, tar_list_path, frame_dir,
-            subset_radius, args.step,
+            subset_radii_pair if _sub_rx != _sub_ry else subset_radius, args.step,
             ev_line_ys[0] if ev_line_ys is not None else None,
             ev_line_ys[1] if ev_line_ys is not None else None,
             args.gpu_device, build_extra_cli(args),
@@ -2823,11 +2920,41 @@ def _load_cod_frame(path: Path, validate_csv: bool):
     return columns
 
 
+def propagate_cod_uncertainty(sigma_u_l0, sigma_u_l1, cal: float,
+                              cod_method: str = "naive",
+                              l0_y: float = 0.0, l1_y: float = 0.0,
+                              sigma_uy_l0=None, sigma_uy_l1=None,
+                              cov_u_uy_l0=None, cov_u_uy_l1=None):
+    """解析滑移误差棒 cod_sigma_um（μm）。"""
+    import numpy as np
+
+    su0 = np.asarray(sigma_u_l0, dtype=np.float64)
+    su1 = np.asarray(sigma_u_l1, dtype=np.float64)
+    scale = float(cal) * 1000.0
+    out = np.full(np.broadcast(su0, su1).shape, np.nan, dtype=np.float64)
+    if cod_method == "fillboundary":
+        suy0 = np.asarray(sigma_uy_l0, dtype=np.float64)
+        suy1 = np.asarray(sigma_uy_l1, dtype=np.float64)
+        c0 = np.asarray(cov_u_uy_l0, dtype=np.float64)
+        c1 = np.asarray(cov_u_uy_l1, dtype=np.float64)
+        y0 = 0.5 * (float(l0_y) + float(l1_y))
+        d0, d1 = y0 - float(l0_y), y0 - float(l1_y)
+        var0 = su0 * su0 + 2.0 * d0 * c0 + (d0 * d0) * (suy0 * suy0)
+        var1 = su1 * su1 + 2.0 * d1 * c1 + (d1 * d1) * (suy1 * suy1)
+        ok = np.isfinite(var0) & np.isfinite(var1)
+        out[ok] = np.sqrt(np.maximum(0.0, var0[ok]) + np.maximum(0.0, var1[ok])) * scale
+        return out
+    ok = np.isfinite(su0) & np.isfinite(su1)
+    out[ok] = np.sqrt(np.maximum(0.0, su0[ok] * su0[ok] + su1[ok] * su1[ok])) * scale
+    return out
+
+
 def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
                   roi_cols: tuple[int, int] | None,
                   cod_method: str = "naive",
                   diagnostics: dict | None = None, *, validate_csv: bool = False,
-                  collect_stats: bool = False) -> tuple:
+                  collect_stats: bool = False,
+                  include_uncertainty: bool = False) -> tuple:
     """从 frame CSV 提取 COD 数据。
 
     ``diagnostics``（可选 dict）只读地收集结果自检要用的量：每条测线在帧数据里
@@ -2852,11 +2979,238 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
     """
     import numpy as np
 
-    frame_files = sorted(
+    import fasticgn_io
+
+    # Detect frame source: raw-pack (frames.ocraw), raw (frame_*.bin), or CSV (frame_*.csv).
+    pack_path = frame_dir / fasticgn_io.RAW_PACK_FILE_NAME
+    manifest_file = frame_dir / fasticgn_io.RAW_PACK_MANIFEST_NAME
+    if not manifest_file.is_file():
+        manifest_file = frame_dir / fasticgn_io.RAW_MANIFEST_NAME
+    csv_files = sorted(
         [(int(f.stem.split("_")[1]), f) for f in frame_dir.iterdir()
          if f.name.startswith("frame_") and f.suffix == ".csv"],
         key=lambda t: t[0],
     )
+    bin_files = sorted(
+        [(int(f.stem.split("_")[1]), f) for f in frame_dir.iterdir()
+         if f.name.startswith("frame_") and f.suffix == ".bin"],
+        key=lambda t: t[0],
+    )
+
+    if pack_path.is_file() and manifest_file.is_file() and not csv_files:
+        manifest = fasticgn_io.read_manifest(manifest_file)
+        mframes = manifest["frames"]
+        if not mframes:
+            return None, None, None, None
+        n_frames = len(mframes)
+        frame_numbers = []
+        line_rows_l0 = 0
+        line_rows_l1 = 0
+        unreadable_frames = 0
+        row_counts: list[int] = []
+        valid_count = 0
+        total_count = 0
+        valid_zncc: list = []
+
+        with fasticgn_io.RawPackReader(pack_path) as reader:
+            x_col = reader.grid["x"].astype(int)
+            y_col = reader.grid["y"].astype(int)
+            all_xs = np.sort(np.unique(x_col))
+            if roi_cols:
+                all_xs = all_xs[(all_xs >= roi_cols[0]) & (all_xs <= roi_cols[1])]
+            n_cols = len(all_xs)
+            x_to_idx = {int(x): i for i, x in enumerate(all_xs)}
+            u_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+            u_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+            uy_l0_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+            uy_l1_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+            has_pack_uncert = bool(include_uncertainty and getattr(reader, "has_uncertainty", False))
+            su_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64) if has_pack_uncert else None
+            su_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64) if has_pack_uncert else None
+            suy_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64) if has_pack_uncert else None
+            suy_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64) if has_pack_uncert else None
+            cov_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64) if has_pack_uncert else None
+            cov_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64) if has_pack_uncert else None
+
+            l0_pos = np.flatnonzero(y_col == l0_y)
+            l1_pos = np.flatnonzero(y_col == l1_y)
+            l0_x_idx = np.array([x_to_idx.get(int(x_col[p]), -1) for p in l0_pos], dtype=int)
+            l1_x_idx = np.array([x_to_idx.get(int(x_col[p]), -1) for p in l1_pos], dtype=int)
+            l0_keep = l0_x_idx >= 0
+            l1_keep = l1_x_idx >= 0
+            l0_pos_k, l0_xi_k = l0_pos[l0_keep], l0_x_idx[l0_keep]
+            l1_pos_k, l1_xi_k = l1_pos[l1_keep], l1_x_idx[l1_keep]
+
+            for fi, entry in enumerate(mframes):
+                out_name = str(entry.get("output_name", ""))
+                fno = fasticgn_io.frame_number(out_name)
+                if fno is None:
+                    fno = fi + 2
+                frame_numbers.append(fno)
+                idx = int(entry.get("index", fi))
+                payload = reader.frame_payload(idx)
+                rows = int(payload.shape[0])
+                if collect_stats:
+                    row_counts.append(rows)
+                    total_count += rows
+                if rows == 0:
+                    continue
+                zncc_col = payload["zncc"].astype(np.float64)
+                valid_zncc_mask = np.isfinite(zncc_col) & (zncc_col >= 0)
+                if collect_stats:
+                    valid_count += int(np.count_nonzero(valid_zncc_mask))
+                    if np.any(valid_zncc_mask):
+                        valid_zncc.append(zncc_col[valid_zncc_mask])
+                line_rows_l0 += int(l0_pos.size)
+                line_rows_l1 += int(l1_pos.size)
+                u_col = payload["u"].astype(np.float64)
+                uy_col = payload["uy"].astype(np.float64)
+                v0 = valid_zncc_mask[l0_pos_k]
+                if np.any(v0):
+                    u_l0_all[fi, l0_xi_k[v0]] = u_col[l0_pos_k[v0]]
+                    uy_l0_all[fi, l0_xi_k[v0]] = uy_col[l0_pos_k[v0]]
+                    if has_pack_uncert:
+                        su_l0_all[fi, l0_xi_k[v0]] = payload["sigma_u"][l0_pos_k[v0]]
+                        suy_l0_all[fi, l0_xi_k[v0]] = payload["sigma_uy"][l0_pos_k[v0]]
+                        cov_l0_all[fi, l0_xi_k[v0]] = payload["cov_u_uy"][l0_pos_k[v0]]
+                v1 = valid_zncc_mask[l1_pos_k]
+                if np.any(v1):
+                    u_l1_all[fi, l1_xi_k[v1]] = u_col[l1_pos_k[v1]]
+                    uy_l1_all[fi, l1_xi_k[v1]] = uy_col[l1_pos_k[v1]]
+                    if has_pack_uncert:
+                        su_l1_all[fi, l1_xi_k[v1]] = payload["sigma_u"][l1_pos_k[v1]]
+                        suy_l1_all[fi, l1_xi_k[v1]] = payload["sigma_uy"][l1_pos_k[v1]]
+                        cov_l1_all[fi, l1_xi_k[v1]] = payload["cov_u_uy"][l1_pos_k[v1]]
+
+        if cod_method == "fillboundary":
+            y0 = 0.5 * (l0_y + l1_y)
+            d_l0 = y0 - l0_y
+            d_l1 = y0 - l1_y
+            cod_um = ((u_l0_all + uy_l0_all * d_l0) - (u_l1_all + uy_l1_all * d_l1)) * cal * 1000.0
+        else:
+            cod_um = (u_l0_all - u_l1_all) * cal * 1000.0
+        x_mm = all_xs.astype(np.float64) * cal
+        gauge_mm = abs(l1_y - l0_y) * cal
+        frame_numbers_arr = np.array(frame_numbers, dtype=int)
+        if diagnostics is not None:
+            diagnostics.update({
+                "line_rows": {"L0": line_rows_l0, "L1": line_rows_l1},
+                "unreadable_frames": unreadable_frames,
+                "x_px": all_xs,
+                "u_l0": u_l0_all,
+                "u_l1": u_l1_all,
+            })
+            if has_pack_uncert:
+                diagnostics["cod_sigma_um"] = propagate_cod_uncertainty(
+                    su_l0_all, su_l1_all, cal,
+                    cod_method=cod_method, l0_y=l0_y, l1_y=l1_y,
+                    sigma_uy_l0=suy_l0_all, sigma_uy_l1=suy_l1_all,
+                    cov_u_uy_l0=cov_l0_all, cov_u_uy_l1=cov_l1_all,
+                )
+            if collect_stats:
+                diagnostics["frame_stats"] = {
+                    "frames": n_frames,
+                    "poi_per_frame": unique_mode(row_counts),
+                    "poi_per_frame_min": min(row_counts) if row_counts else None,
+                    "poi_per_frame_max": max(row_counts) if row_counts else None,
+                    "valid_ratio": (valid_count / total_count) if total_count else None,
+                    "zncc_median": float(np.median(np.concatenate(valid_zncc))) if valid_zncc else None,
+                    "frame_read_errors": unreadable_frames,
+                }
+        return cod_um, x_mm, frame_numbers_arr, gauge_mm
+
+    if bin_files and not csv_files:
+        n_frames = len(bin_files)
+        all_xs = None
+        x_to_idx = {}
+        u_l0_all = u_l1_all = uy_l0_all = uy_l1_all = None
+        frame_numbers = []
+        line_rows_l0 = line_rows_l1 = unreadable_frames = 0
+        row_counts = []
+        valid_count = total_count = 0
+        valid_zncc = []
+        for fi, (frame_no, fpath) in enumerate(bin_files):
+            frame_numbers.append(frame_no)
+            try:
+                rec = fasticgn_io.read_raw_frame(fpath)
+            except (ValueError, OSError):
+                unreadable_frames += 1
+                continue
+            rows = int(rec.shape[0])
+            if collect_stats:
+                row_counts.append(rows)
+                total_count += rows
+            if rows == 0:
+                continue
+            x_col = rec["x"].astype(int)
+            if all_xs is None:
+                all_xs = np.sort(np.unique(x_col))
+                if roi_cols:
+                    all_xs = all_xs[(all_xs >= roi_cols[0]) & (all_xs <= roi_cols[1])]
+                n_cols = len(all_xs)
+                x_to_idx = {int(x): i for i, x in enumerate(all_xs)}
+                u_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                u_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                uy_l0_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+                uy_l1_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+            y_col = rec["y"].astype(int)
+            u_col = rec["u"].astype(np.float64)
+            uy_col = rec["uy"].astype(np.float64)
+            zncc_col = rec["zncc"].astype(np.float64)
+            valid_zncc_mask = np.isfinite(zncc_col) & (zncc_col >= 0)
+            if collect_stats:
+                valid_count += int(np.count_nonzero(valid_zncc_mask))
+                if np.any(valid_zncc_mask):
+                    valid_zncc.append(zncc_col[valid_zncc_mask])
+            line_rows_l0 += int(np.count_nonzero(y_col == l0_y))
+            line_rows_l1 += int(np.count_nonzero(y_col == l1_y))
+            mask_l0 = (y_col == l0_y) & valid_zncc_mask
+            for x, u, uy in zip(x_col[mask_l0], u_col[mask_l0], uy_col[mask_l0]):
+                idx = x_to_idx.get(int(x))
+                if idx is not None:
+                    u_l0_all[fi, idx] = u
+                    uy_l0_all[fi, idx] = uy
+            mask_l1 = (y_col == l1_y) & valid_zncc_mask
+            for x, u, uy in zip(x_col[mask_l1], u_col[mask_l1], uy_col[mask_l1]):
+                idx = x_to_idx.get(int(x))
+                if idx is not None:
+                    u_l1_all[fi, idx] = u
+                    uy_l1_all[fi, idx] = uy
+        if all_xs is None:
+            all_xs = np.array([], dtype=int)
+            u_l0_all = np.full((n_frames, 0), np.nan, dtype=np.float64)
+            u_l1_all = np.full((n_frames, 0), np.nan, dtype=np.float64)
+            uy_l0_all = np.zeros((n_frames, 0), dtype=np.float64)
+            uy_l1_all = np.zeros((n_frames, 0), dtype=np.float64)
+        if cod_method == "fillboundary":
+            y0 = 0.5 * (l0_y + l1_y)
+            cod_um = ((u_l0_all + uy_l0_all * (y0 - l0_y)) - (u_l1_all + uy_l1_all * (y0 - l1_y))) * cal * 1000.0
+        else:
+            cod_um = (u_l0_all - u_l1_all) * cal * 1000.0
+        x_mm = all_xs.astype(np.float64) * cal
+        gauge_mm = abs(l1_y - l0_y) * cal
+        frame_numbers_arr = np.array(frame_numbers, dtype=int)
+        if diagnostics is not None:
+            diagnostics.update({
+                "line_rows": {"L0": line_rows_l0, "L1": line_rows_l1},
+                "unreadable_frames": unreadable_frames,
+                "x_px": all_xs,
+                "u_l0": u_l0_all,
+                "u_l1": u_l1_all,
+            })
+            if collect_stats:
+                diagnostics["frame_stats"] = {
+                    "frames": n_frames,
+                    "poi_per_frame": unique_mode(row_counts),
+                    "poi_per_frame_min": min(row_counts) if row_counts else None,
+                    "poi_per_frame_max": max(row_counts) if row_counts else None,
+                    "valid_ratio": (valid_count / total_count) if total_count else None,
+                    "zncc_median": float(np.median(np.concatenate(valid_zncc))) if valid_zncc else None,
+                    "frame_read_errors": unreadable_frames,
+                }
+        return cod_um, x_mm, frame_numbers_arr, gauge_mm
+
+    frame_files = csv_files
     if not frame_files:
         return None, None, None, None
 
@@ -2868,6 +3222,8 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
     # ∂u/∂y 梯度（fillboundary 外推用）
     uy_l0_all = None
     uy_l1_all = None
+    has_csv_uncert = False
+    su_l0_all = su_l1_all = suy_l0_all = suy_l1_all = cov_l0_all = cov_l1_all = None
     frame_numbers = []
     line_rows_l0 = 0
     line_rows_l1 = 0
@@ -2921,6 +3277,14 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
             u_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
             uy_l0_all = np.zeros((n_frames, n_cols), dtype=np.float64)
             uy_l1_all = np.zeros((n_frames, n_cols), dtype=np.float64)
+            if include_uncertainty and data.shape[1] >= 13:
+                has_csv_uncert = True
+                su_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                su_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                suy_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                suy_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                cov_l0_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
+                cov_l1_all = np.full((n_frames, n_cols), np.nan, dtype=np.float64)
 
         y_col = data[:, 1].astype(int)
         u_col = data[:, 2]
@@ -2936,18 +3300,38 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
         line_rows_l1 += int(np.count_nonzero(y_col == l1_y))
 
         mask_l0 = (y_col == l0_y) & valid_zncc_mask
-        for x, u, uy in zip(x_col[mask_l0], u_col[mask_l0], uy_col[mask_l0]):
-            idx = x_to_idx.get(int(x))
-            if idx is not None:
-                u_l0_all[fi, idx] = u
-                uy_l0_all[fi, idx] = uy
+        if has_csv_uncert and data.shape[1] >= 13:
+            for row_i in np.flatnonzero(mask_l0):
+                idx = x_to_idx.get(int(x_col[row_i]))
+                if idx is not None:
+                    u_l0_all[fi, idx] = u_col[row_i]
+                    uy_l0_all[fi, idx] = uy_col[row_i]
+                    su_l0_all[fi, idx] = data[row_i, 9]
+                    suy_l0_all[fi, idx] = data[row_i, 11]
+                    cov_l0_all[fi, idx] = data[row_i, 12]
+        else:
+            for x, u, uy in zip(x_col[mask_l0], u_col[mask_l0], uy_col[mask_l0]):
+                idx = x_to_idx.get(int(x))
+                if idx is not None:
+                    u_l0_all[fi, idx] = u
+                    uy_l0_all[fi, idx] = uy
 
         mask_l1 = (y_col == l1_y) & valid_zncc_mask
-        for x, u, uy in zip(x_col[mask_l1], u_col[mask_l1], uy_col[mask_l1]):
-            idx = x_to_idx.get(int(x))
-            if idx is not None:
-                u_l1_all[fi, idx] = u
-                uy_l1_all[fi, idx] = uy
+        if has_csv_uncert and data.shape[1] >= 13:
+            for row_i in np.flatnonzero(mask_l1):
+                idx = x_to_idx.get(int(x_col[row_i]))
+                if idx is not None:
+                    u_l1_all[fi, idx] = u_col[row_i]
+                    uy_l1_all[fi, idx] = uy_col[row_i]
+                    su_l1_all[fi, idx] = data[row_i, 9]
+                    suy_l1_all[fi, idx] = data[row_i, 11]
+                    cov_l1_all[fi, idx] = data[row_i, 12]
+        else:
+            for x, u, uy in zip(x_col[mask_l1], u_col[mask_l1], uy_col[mask_l1]):
+                idx = x_to_idx.get(int(x))
+                if idx is not None:
+                    u_l1_all[fi, idx] = u
+                    uy_l1_all[fi, idx] = uy
 
     if all_xs is None:
         all_xs = np.array([], dtype=int)
@@ -2979,6 +3363,13 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
             "u_l0": u_l0_all,
             "u_l1": u_l1_all,
         })
+        if has_csv_uncert:
+            diagnostics["cod_sigma_um"] = propagate_cod_uncertainty(
+                su_l0_all, su_l1_all, cal,
+                cod_method=cod_method, l0_y=l0_y, l1_y=l1_y,
+                sigma_uy_l0=suy_l0_all, sigma_uy_l1=suy_l1_all,
+                cov_u_uy_l0=cov_l0_all, cov_u_uy_l1=cov_l1_all,
+            )
         if collect_stats:
             diagnostics["frame_stats"] = {
                 "frames": n_frames,
@@ -2995,20 +3386,30 @@ def aggregate_cod(frame_dir: Path, l0_y: int, l1_y: int, cal: float,
     return cod_um, x_mm, frame_numbers, gauge_mm
 
 
-def write_cod_csv(output_path: Path, cod_um, x_mm, frame_numbers):
-    """写出最终 COD CSV。"""
+def write_cod_csv(output_path: Path, cod_um, x_mm, frame_numbers, cod_sigma_um=None):
+    """写出最终 COD CSV（带 --uncertainty 时追加第 4 列 cod_sigma_um）。"""
     import numpy as np
 
     with open(output_path, "w") as f:
-        f.write("frame,x_mm,cod_um\n")
-        for fi, frame_no in enumerate(frame_numbers):
-            for xi in range(len(x_mm)):
-                val = cod_um[fi, xi]
-                if np.isfinite(val):
-                    f.write(f"{frame_no},{x_mm[xi]:.4f},{val:.4f}\n")
+        if cod_sigma_um is not None:
+            f.write("frame,x_mm,cod_um,cod_sigma_um\n")
+            for fi, frame_no in enumerate(frame_numbers):
+                for xi in range(len(x_mm)):
+                    val = cod_um[fi, xi]
+                    if np.isfinite(val):
+                        sig = cod_sigma_um[fi, xi]
+                        sig_text = f"{sig:.4f}" if np.isfinite(sig) else "nan"
+                        f.write(f"{frame_no},{x_mm[xi]:.4f},{val:.4f},{sig_text}\n")
+        else:
+            f.write("frame,x_mm,cod_um\n")
+            for fi, frame_no in enumerate(frame_numbers):
+                for xi in range(len(x_mm)):
+                    val = cod_um[fi, xi]
+                    if np.isfinite(val):
+                        f.write(f"{frame_no},{x_mm[xi]:.4f},{val:.4f}\n")
 
 
-def publish_cod_csv(output_path: Path, cod_um, x_mm, frame_numbers) -> None:
+def publish_cod_csv(output_path: Path, cod_um, x_mm, frame_numbers, cod_sigma_um=None) -> None:
     """原子发布 COD CSV：同目录临时文件写完再 rename（字节与 write_cod_csv 相同）。
 
     临时文件用 0666 & ~umask 创建，权限与原先直接 open('w') 一致。失败时目标
@@ -3026,7 +3427,10 @@ def publish_cod_csv(output_path: Path, cod_um, x_mm, frame_numbers) -> None:
     else:  # pragma: no cover - 100 stale temporaries with our pid
         raise FileExistsError(f"cannot create a temporary file next to {output_path}")
     try:
-        write_cod_csv(temporary, cod_um, x_mm, frame_numbers)
+        if cod_sigma_um is not None:
+            write_cod_csv(temporary, cod_um, x_mm, frame_numbers, cod_sigma_um=cod_sigma_um)
+        else:
+            write_cod_csv(temporary, cod_um, x_mm, frame_numbers)
         os.replace(temporary, output_path)
     finally:
         if temporary.exists():
@@ -3175,9 +3579,11 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
     t0 = time.time()
 
     # Step 1: DIC
+    _ps_sx, _ps_sy, _ps_rx, _ps_ry = subset_dimensions(args.subset)
     run = invoke_dic(
         args.gpu_bin, ref_path, tar_entries, frame_dir,
-        subset_radius, args.step, l0_y, l1_y, args.gpu_device,
+        (_ps_rx, _ps_ry) if _ps_rx != _ps_ry else subset_radius,
+        args.step, l0_y, l1_y, args.gpu_device,
         build_extra_cli(args), log_path,
     )
     result["binary_exit_code"] = run["returncode"]
@@ -3236,6 +3642,7 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
                 frame_dir, l0_y, l1_y, args.cal, roi_cols, args.cod_method,
                 diagnostics=cod_diagnostics,
                 collect_stats=bool(args.json_summary),
+                include_uncertainty=bool(getattr(args, "uncertainty", False)),
             )
         except CodAggregationError as exc:
             cod_error = exc
@@ -3243,7 +3650,7 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
     if args.json_summary:
         stats = cod_diagnostics.get("frame_stats")
         if stats is None:
-            stats = collect_frame_stats(frame_dir, getattr(args, "output_format", "csv"))
+            stats = collect_frame_stats(frame_dir, effective_frame_format(args))
         for key in (
             "frames", "poi_per_frame", "poi_per_frame_min", "poi_per_frame_max",
             "valid_ratio", "zncc_median",
@@ -3295,6 +3702,9 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
     if not cod_mode:
         frames = sorted(frame_dir.glob("frame_*.*"))
         payloads = [f for f in frames if f.suffix in {".csv", ".bin"}]
+        pack_file = frame_dir / "frames.ocraw"
+        if not payloads and pack_file.is_file():
+            payloads = [pack_file]
         result["_legacy_ok"] = True
         result["ok"] = True
         result["status"] = "ok"
@@ -3309,7 +3719,7 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
         return finish()
 
     # Step 3: 写 CSV（临时文件 + 原子 rename）
-    publish_cod_csv(output_csv, cod_um, x_mm, frame_numbers)
+    publish_cod_csv(output_csv, cod_um, x_mm, frame_numbers, cod_sigma_um=cod_diagnostics.get("cod_sigma_um"))
     # The retained frames and ledger are the recovery path if publication fails.
     if not args.keep_frames and not (strict and cod_empty):
         shutil.rmtree(frame_dir, ignore_errors=True)
@@ -3449,13 +3859,16 @@ def create_parser() -> argparse.ArgumentParser:
                              "直接报错；全场模式不用、也不检查")
 
     # DIC 参数
-    parser.add_argument("--subset", type=int, default=15,
+    parser.add_argument("--subset", type=parse_subset_arg, default=15,
                         help="子集 SIZE（默认 15，奇数，5–51）。注意是 size 不是 radius，"
                              "内部换算 radius=(size-1)//2")
     parser.add_argument("--step", type=int, default=1,
                         help="网格步长（默认 1）")
-    parser.add_argument("--output-format", choices=["csv", "raw"], default="csv",
-                        help="全场模式的 frame 产物格式（默认 csv）；raw 只在全场模式可用")
+    parser.add_argument("--output-format", choices=["csv", "raw", "raw-pack"], default="csv",
+                        help="全场模式的 frame 产物格式（默认 csv）；raw/raw-pack 可用于全场模式")
+    parser.add_argument("--raw-format", choices=["raw", "raw-pack"], default=None,
+                        help="选择二进制帧容器格式（raw=逐帧 .bin，raw-pack=单文件 frames.ocraw）；"
+                             "COD 与全场模式均可用，COD 产出与 raw 逐字节一致")
     parser.add_argument("--image-pattern", type=str, default=None,
                         help="图像发现正则（默认 "
                              r"'(\d{6})\.(jpg|jpeg|tif|tiff|png|bmp)$'"
@@ -3491,6 +3904,22 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input-normalize", choices=["none", "to-8", "to-16", "unit"],
                         default=None,
                         help="灰度归一化（透传；ZNCC 线性不变，不影响 DIC 结果，仅改浮点范围）")
+
+    # 2.0 算法与有效域选项（缺省保持 1.x 默认行为与 6/6 生产锚逐字节一致）
+    parser.add_argument("--interp", choices=["auto", "lut", "onthefly"], default=None,
+                        help="目标图三次 B 样条插值模式（auto: <=4 Mpx 用 Lut、>4 Mpx 用 OnTheFly 省 64 B/px）")
+    parser.add_argument("--uncertainty", action="store_true",
+                        help="一阶模式导出逐点不确定度（raw-pack 44B / CSV 13 列；COD 模式追加 cod_sigma_um 列）")
+    parser.add_argument("--shape-order", type=int, choices=[1, 2], default=1,
+                        help="形函数阶次：1=一阶 6 参数 ICGN2D1（默认），2=二阶 12 参数 ICGN2D2")
+    parser.add_argument("--compute-roi", type=str, default=None,
+                        help="计算有效域裁剪 x0,x1,y0,y1（闭区间像素坐标，透传给 CLI）")
+    parser.add_argument("--mask", type=str, default=None,
+                        help="有效域二值掩码图像路径（非零有效，透传给 CLI）")
+    parser.add_argument("--mask-policy", choices=["subset", "center"], default=None,
+                        help="掩码判定策略：subset（全子区非零，默认）或 center（仅中心点）")
+    parser.add_argument("--poi-fallback-backoff", action="store_true",
+                        help="开启 POI 级 fallback 指数退避冷却（3 帧宽限 + 4->8->16 帧）")
 
     # GPU 参数
     parser.add_argument("--gpu-device", type=int, default=0,
@@ -3672,13 +4101,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # 参数处理（默认模式保持历史检查顺序与退出码 1）
     cod_mode = is_cod_mode(args)
-    subset_radius = (args.subset - 1) // 2
+    _sub_sx, _sub_sy, _sub_rx, _sub_ry = subset_dimensions(args.subset)
+    subset_radius = max(_sub_rx, _sub_ry)
+    subset_radii_pair = (_sub_rx, _sub_ry)
     if args.gpu_bin_source == "unresolved":
         return fail(binary_search_description(GPU_BINARY_NAME))
     if cod_mode and args.cal is None:
         return fail("COD 模式（--interface-y/--line-y）必须给 --cal")
-    if cod_mode and args.output_format != "csv":
-        return fail("COD 聚合读 frame CSV；--output-format raw 只用于全场模式")
+    if cod_mode and args.output_format != "csv" and getattr(args, "raw_format", None) is None:
+        return fail("COD 聚合读 frame CSV；--output-format raw 只用于全场模式（二进制 COD 请用 --raw-format raw|raw-pack）")
     try:
         compile_image_pattern(args.image_pattern)
     except re.error as exc:

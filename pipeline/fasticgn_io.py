@@ -75,13 +75,19 @@ from __future__ import annotations
 import io
 import json
 import re
+import struct
 from pathlib import Path
 from typing import Iterator
 
 import numpy as np
 
 RAW_FORMAT = "opencorr-gpu-raw-v1"
+RAW_PACK_FORMAT = "opencorr-gpu-raw-pack-v1"
+RAW_PACK_FILE_NAME = "frames.ocraw"
+RAW_PACK_MAGIC = b"OCRP"
+RAW_PACK_HEADER_BYTES = 4096
 RAW_MANIFEST_NAME = "manifest.opencorr-raw.json"
+RAW_PACK_MANIFEST_NAME = "manifest.opencorr-raw-pack.json"
 DIAGNOSTICS_MANIFEST_NAME = "manifest.opencorr-diagnostics.json"
 STATE_DIR_NAME = ".opencorr-state"
 RESIDUE_PREFIX = ".opencorr-tmp-"
@@ -101,6 +107,64 @@ RAW_DTYPE = np.dtype([
     ("zncc", "<f4"),
 ])
 RECORD_BYTES = RAW_DTYPE.itemsize
+
+#: Grid coordinate table dtype in ``frames.ocraw`` (8 B/POI, written once).
+RAW_PACK_GRID_DTYPE = np.dtype([
+    ("x", "<i4"),
+    ("y", "<i4"),
+])
+
+#: Per-frame payload dtypes in ``frames.ocraw`` (schemas 0, 1, 2).
+RAW_PACK_SCHEMA_FIRST28 = 0
+RAW_PACK_SCHEMA_FIRST_UNCERT44 = 1
+RAW_PACK_SCHEMA_SECOND52 = 2
+
+RAW_PACK_FRAME_DTYPE = np.dtype([
+    ("u", "<f4"),
+    ("v", "<f4"),
+    ("ux", "<f4"),
+    ("uy", "<f4"),
+    ("vx", "<f4"),
+    ("vy", "<f4"),
+    ("zncc", "<f4"),
+])
+RAW_PACK_RECORD_BYTES = RAW_PACK_FRAME_DTYPE.itemsize
+
+RAW_PACK_FRAME_UNCERT44_DTYPE = np.dtype([
+    ("u", "<f4"),
+    ("v", "<f4"),
+    ("ux", "<f4"),
+    ("uy", "<f4"),
+    ("vx", "<f4"),
+    ("vy", "<f4"),
+    ("zncc", "<f4"),
+    ("sigma_u", "<f4"),
+    ("sigma_v", "<f4"),
+    ("sigma_uy", "<f4"),
+    ("cov_u_uy", "<f4"),
+])
+
+RAW_PACK_FRAME_SECOND52_DTYPE = np.dtype([
+    ("u", "<f4"),
+    ("ux", "<f4"),
+    ("uy", "<f4"),
+    ("uxx", "<f4"),
+    ("uxy", "<f4"),
+    ("uyy", "<f4"),
+    ("v", "<f4"),
+    ("vx", "<f4"),
+    ("vy", "<f4"),
+    ("vxx", "<f4"),
+    ("vxy", "<f4"),
+    ("vyy", "<f4"),
+    ("zncc", "<f4"),
+])
+
+RAW_PACK_SCHEMAS: dict[int, tuple[str, np.dtype]] = {
+    RAW_PACK_SCHEMA_FIRST28: ("first-order-28", RAW_PACK_FRAME_DTYPE),
+    RAW_PACK_SCHEMA_FIRST_UNCERT44: ("first-order-uncert-44", RAW_PACK_FRAME_UNCERT44_DTYPE),
+    RAW_PACK_SCHEMA_SECOND52: ("second-order-52", RAW_PACK_FRAME_SECOND52_DTYPE),
+}
 
 #: Legacy per-frame CSV column order, for conversion helpers.
 CSV_FIELD_ORDER = ("x", "y", "u", "v", "zncc", "uy", "vy", "ux", "vx")
@@ -127,6 +191,112 @@ class RawFormatError(ValueError):
 
 class CsvFormatError(ValueError):
     """A frame CSV does not have the documented header or row shape."""
+
+
+def read_raw_pack_header(path: str | Path) -> dict:
+    """Parse and validate the 4096-byte page-aligned header of ``frames.ocraw``."""
+    path = Path(path)
+    with path.open("rb") as handle:
+        raw = handle.read(RAW_PACK_HEADER_BYTES)
+    if len(raw) < RAW_PACK_HEADER_BYTES:
+        raise RawFormatError(f"{path} is truncated ({len(raw)} < {RAW_PACK_HEADER_BYTES} bytes)")
+    magic = raw[0:4]
+    if magic != RAW_PACK_MAGIC:
+        raise RawFormatError(f"{path} has invalid magic {magic!r} (expected {RAW_PACK_MAGIC!r})")
+    (
+        version, flags, record_bytes, frame_count, poi_count, header_bytes, schema_id,
+        grid_offset, data_offset, frame_stride, frame_bytes,
+    ) = struct.unpack_from("<7I4Q", raw, 4)
+    if version != 1 or flags != 0:
+        raise RawFormatError(f"{path} unsupported raw-pack version={version}, flags={flags}")
+    if header_bytes != RAW_PACK_HEADER_BYTES:
+        raise RawFormatError(f"{path} unexpected header_bytes={header_bytes}")
+    schema_info = RAW_PACK_SCHEMAS.get(schema_id)
+    if schema_info is None:
+        raise RawFormatError(f"{path} unsupported raw-pack schema={schema_id}")
+    schema_name, schema_dtype = schema_info
+    if record_bytes != schema_dtype.itemsize:
+        raise RawFormatError(
+            f"{path} schema={schema_id} ({schema_name}) expects record_bytes={schema_dtype.itemsize}, got {record_bytes}"
+        )
+    return {
+        "version": version,
+        "flags": flags,
+        "schema": schema_id,
+        "schema_name": schema_name,
+        "record_bytes": record_bytes,
+        "frame_count": frame_count,
+        "poi_count": poi_count,
+        "header_bytes": header_bytes,
+        "grid_offset": grid_offset,
+        "data_offset": data_offset,
+        "frame_stride": frame_stride,
+        "frame_bytes": frame_bytes,
+        "contract_digest": raw[64:80].hex(),
+        "grid_digest": raw[80:96].hex(),
+    }
+
+
+class RawPackReader:
+    """Zero-copy ``numpy.memmap`` reader for a single-file ``frames.ocraw`` container."""
+
+    def __init__(self, path: str | Path) -> None:
+        p = Path(path)
+        self.path = (p / RAW_PACK_FILE_NAME) if p.is_dir() else p
+        self.header = read_raw_pack_header(self.path)
+        self.schema: int = int(self.header["schema"])
+        self.schema_name: str = str(self.header["schema_name"])
+        self.record_bytes: int = int(self.header["record_bytes"])
+        self.frame_dtype: np.dtype = RAW_PACK_SCHEMAS[self.schema][1]
+        self.has_uncertainty: bool = self.schema == RAW_PACK_SCHEMA_FIRST_UNCERT44
+        self.shape_order: int = 2 if self.schema == RAW_PACK_SCHEMA_SECOND52 else 1
+        self.poi_count: int = int(self.header["poi_count"])
+        self.frame_count: int = int(self.header["frame_count"])
+        self.grid_offset: int = int(self.header["grid_offset"])
+        self.data_offset: int = int(self.header["data_offset"])
+        self.frame_stride: int = int(self.header["frame_stride"])
+        self.frame_bytes: int = int(self.header["frame_bytes"])
+        expected_min = self.data_offset + self.frame_count * self.frame_stride
+        actual_size = self.path.stat().st_size
+        if actual_size < expected_min:
+            raise RawFormatError(
+                f"{self.path} size {actual_size} < declared {expected_min}"
+            )
+        self._mmap = np.memmap(self.path, dtype=np.uint8, mode="r")
+        grid_end = self.grid_offset + self.poi_count * RAW_PACK_GRID_DTYPE.itemsize
+        self.grid = np.frombuffer(
+            self._mmap[self.grid_offset:grid_end], dtype=RAW_PACK_GRID_DTYPE
+        )
+
+    def frame_payload(self, index: int) -> np.ndarray:
+        """Zero-copy structured view of frame ``index`` in this container's schema."""
+        if index < 0 or index >= self.frame_count:
+            raise IndexError(f"frame index {index} out of range [0, {self.frame_count})")
+        start = self.data_offset + index * self.frame_stride
+        end = start + self.frame_bytes
+        return np.frombuffer(self._mmap[start:end], dtype=self.frame_dtype)
+
+    def frame_records(self, index: int) -> np.ndarray:
+        """Materialize frame ``index`` as a standard 36-byte :data:`RAW_DTYPE` array."""
+        payload = self.frame_payload(index)
+        out = np.empty(self.poi_count, dtype=RAW_DTYPE)
+        out["x"] = self.grid["x"]
+        out["y"] = self.grid["y"]
+        for field in RAW_PACK_FRAME_DTYPE.names:
+            out[field] = payload[field]
+        return out
+
+    def close(self) -> None:
+        mm = getattr(self, "_mmap", None)
+        if mm is not None:
+            del self._mmap
+            self._mmap = None
+
+    def __enter__(self) -> "RawPackReader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 def read_raw_frame(path: str | Path) -> np.ndarray:
@@ -258,24 +428,54 @@ def finite_displacement_mask(records: np.ndarray) -> np.ndarray:
 
 
 def read_manifest(path: str | Path) -> dict:
-    """Read and sanity-check a raw manifest JSON file."""
+    """Read and sanity-check a raw or raw-pack manifest JSON file."""
     path = Path(path)
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise RawFormatError(f"{path} root must be a JSON object")
-    if manifest.get("format") != RAW_FORMAT:
-        raise RawFormatError(f"{path} format must be {RAW_FORMAT!r}")
+    fmt = manifest.get("format")
+    if fmt == RAW_FORMAT:
+        allowed_rec = {RECORD_BYTES}
+    elif fmt == RAW_PACK_FORMAT:
+        schema_id = manifest.get("schema_id")
+        schema_val = manifest.get("schema")
+        name_to_id = {name: sid for sid, (name, _) in RAW_PACK_SCHEMAS.items()}
+        resolved_sid: int | None = None
+        if schema_id is not None:
+            if not isinstance(schema_id, int) or isinstance(schema_id, bool) or schema_id not in RAW_PACK_SCHEMAS:
+                raise RawFormatError(f"{path} unsupported raw-pack schema_id {schema_id!r}")
+            resolved_sid = schema_id
+        if schema_val is not None:
+            if isinstance(schema_val, str) and schema_val in name_to_id:
+                sid_from_val = name_to_id[schema_val]
+            elif isinstance(schema_val, int) and not isinstance(schema_val, bool) and schema_val in RAW_PACK_SCHEMAS:
+                sid_from_val = schema_val
+            else:
+                raise RawFormatError(f"{path} unsupported raw-pack schema {schema_val!r}")
+            if resolved_sid is not None and resolved_sid != sid_from_val:
+                raise RawFormatError(f"{path} conflicting schema_id={resolved_sid} and schema={schema_val!r}")
+            resolved_sid = sid_from_val
+        if resolved_sid is not None:
+            allowed_rec = {RAW_PACK_SCHEMAS[resolved_sid][1].itemsize}
+        else:
+            allowed_rec = {dtype.itemsize for _, dtype in RAW_PACK_SCHEMAS.values()}
+    else:
+        raise RawFormatError(f"{path} format must be {RAW_FORMAT!r} or {RAW_PACK_FORMAT!r}")
     if manifest.get("endianness") != "little":
         raise RawFormatError(f"{path} endianness must be 'little'")
-    if manifest.get("record_bytes") != RECORD_BYTES:
-        raise RawFormatError(f"{path} record_bytes must be {RECORD_BYTES}")
+    if manifest.get("record_bytes") not in allowed_rec:
+        raise RawFormatError(f"{path} record_bytes must be one of {sorted(allowed_rec)}")
     if not isinstance(manifest.get("frames"), list):
         raise RawFormatError(f"{path} frames must be an array")
     return manifest
 
 
 def manifest_path(output_dir: str | Path) -> Path:
-    return Path(output_dir) / RAW_MANIFEST_NAME
+    root = Path(output_dir)
+    pack_m = root / RAW_PACK_MANIFEST_NAME
+    if pack_m.is_file():
+        return pack_m
+    return root / RAW_MANIFEST_NAME
 
 
 def read_frame_from_manifest(frame: dict, base_dir: str | Path) -> np.ndarray:
@@ -313,6 +513,19 @@ def iter_frames(manifest: str | Path | dict,
         path = Path(manifest)
         data = read_manifest(path)
         base_dir = path.parent if base_dir is None else base_dir
+    if data.get("format") == RAW_PACK_FORMAT:
+        container = Path(base_dir) / str(data.get("container", RAW_PACK_FILE_NAME))
+        with RawPackReader(container) as reader:
+            for fallback_idx, frame in enumerate(data["frames"]):
+                idx = int(frame.get("index", fallback_idx))
+                records = reader.frame_records(idx)
+                expected_rows = frame.get("rows")
+                if isinstance(expected_rows, int) and records.shape[0] != expected_rows:
+                    raise RawFormatError(
+                        f"{container.name}#{idx} holds {records.shape[0]} rows, manifest says {expected_rows}"
+                    )
+                yield frame, records
+        return
     for frame in data["frames"]:
         yield frame, read_frame_from_manifest(frame, base_dir)
 
@@ -540,10 +753,32 @@ def run_status(output_dir: str | Path) -> dict:
         if diagnostics_dir.parent == root:
             expected_entries.add(diagnostics_dir.name)
 
-    raw = any(name.endswith(".bin") for name in expected_names) or options.get("format") == "raw"
-    metadata_names = {RAW_MANIFEST_NAME, DIAGNOSTICS_MANIFEST_NAME}
+    is_raw_pack = options.get("format") == "raw-pack"
+    if is_raw_pack:
+        # In raw-pack mode frames live inside frames.ocraw instead of per-frame .bin files.
+        pack_path = root / RAW_PACK_FILE_NAME
+        frames["missing"].clear()
+        frames["without_intent"].clear()
+        frames["size_mismatch"].clear()
+        frames["rows_mismatch"].clear()
+        problems[:] = [p for p in problems if not p.endswith("frame file(s) missing") and "frame file(s)" not in p]
+        expected_entries.add(RAW_PACK_FILE_NAME)
+        if not pack_path.is_file():
+            problems.append(f"raw-pack container {RAW_PACK_FILE_NAME} is missing")
+        else:
+            try:
+                hdr = read_raw_pack_header(pack_path)
+                frames["present"] = int(hdr["frame_count"])
+                if hdr["frame_count"] != len(targets):
+                    problems.append(
+                        f"raw-pack header reports {hdr['frame_count']} frames, contract expects {len(targets)}"
+                    )
+            except (OSError, ValueError) as exc:
+                problems.append(f"raw-pack container unreadable: {exc}")
+    raw = any(name.endswith(".bin") for name in expected_names) or options.get("format") in ("raw", "raw-pack")
+    metadata_names = {RAW_MANIFEST_NAME, RAW_PACK_MANIFEST_NAME, DIAGNOSTICS_MANIFEST_NAME}
     if raw:
-        manifest_file = root / RAW_MANIFEST_NAME
+        manifest_file = root / (RAW_PACK_MANIFEST_NAME if is_raw_pack else RAW_MANIFEST_NAME)
         manifest_status = {"present": manifest_file.is_file(), "frames": None, "matches_targets": False}
         if manifest_file.is_file():
             try:
@@ -551,9 +786,15 @@ def run_status(output_dir: str | Path) -> dict:
                 listed = [(frame.get("file") or frame.get("output_name")) if isinstance(frame, dict) else None
                           for frame in manifest["frames"]]
                 manifest_status["frames"] = len(listed)
-                manifest_status["matches_targets"] = (
-                    listed == ordered_names and len(ordered_names) == len(expected_names)
-                )
+                if is_raw_pack:
+                    out_names = [frame.get("output_name") if isinstance(frame, dict) else None
+                                 for frame in manifest["frames"]]
+                    expected_out_names = [t.get("output_name") if isinstance(t, dict) else None for t in targets]
+                    manifest_status["matches_targets"] = (out_names == expected_out_names)
+                else:
+                    manifest_status["matches_targets"] = (
+                        listed == ordered_names and len(ordered_names) == len(expected_names)
+                    )
             except (OSError, ValueError) as exc:
                 problems.append(f"raw manifest unreadable: {exc}")
         if not manifest_status["present"]:
@@ -596,4 +837,7 @@ __all__ = [
     "valid_mask", "finite_displacement_mask", "read_manifest", "manifest_path",
     "read_frame_from_manifest", "iter_frames", "to_csv_columns", "read_ledger",
     "engine_metadata", "run_status",
+    "RAW_PACK_FORMAT", "RAW_PACK_FILE_NAME", "RAW_PACK_MANIFEST_NAME",
+    "RAW_PACK_RECORD_BYTES", "RAW_PACK_GRID_DTYPE", "RAW_PACK_FRAME_DTYPE",
+    "read_raw_pack_header", "RawPackReader",
 ]

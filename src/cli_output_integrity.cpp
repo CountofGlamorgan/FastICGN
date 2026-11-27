@@ -7,6 +7,7 @@
  */
 
 #include "cli_output_integrity.h"
+#include "ocraw_pack.h"
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
 
@@ -443,6 +444,11 @@ struct OutputSession::Impl {
   std::set<std::string> committed;
   std::set<std::string> prior_output_keys;
   std::vector<fs::path> metadata;
+  std::optional<PackContainerSpec> pack_container;
+  std::set<uint32_t> pack_committed;
+  std::map<uint32_t, opencorr_pack::PackCommitRecord> pack_prior_commits;
+  size_t pack_prior_frame_count = 0;
+  Fd pack_commits_fd;
   std::mutex mutex;
   size_t existing = 0;
   size_t verified_files = 0;
@@ -460,6 +466,7 @@ struct OutputSession::Impl {
     return state / (digest(key.data(), key.size()) + ".json");
   }
   fs::path contractPath() const { return state / "contract.json"; }
+  fs::path packCommitsPath() const { return state / opencorr_pack::kPackCommitsFileName; }
   // An appended contract lives here until the extended run actually publishes a
   // new payload, so an append that dies early can still resume the old list.
   fs::path pendingContractPath() const { return state / "contract.pending.json"; }
@@ -499,7 +506,8 @@ struct OutputSession::Impl {
 
 OutputSession::OutputSession(const fs::path& root, Json contract,
                              std::vector<OutputSpec> outputs, std::vector<fs::path> metadata,
-                             const fs::path& tar_list, Durability durability, bool repair)
+                             const fs::path& tar_list, Durability durability, bool repair,
+                             std::optional<PackContainerSpec> pack_container)
     : impl_(std::make_unique<Impl>()) {
   auto& p = *impl_;
   p.sync_each = durability == Durability::Fsync;
@@ -537,6 +545,11 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
     allowPath(path);
     p.metadata.push_back(path);
   }
+  if (pack_container.has_value()) {
+    pack_container->path = canonicalPath(pack_container->path.parent_path()) / pack_container->path.filename();
+    allowPath(pack_container->path);
+    p.pack_container = std::move(pack_container);
+  }
   const auto config_path = p.contractPath();
   const bool prior = fs::exists(config_path);
   Json prior_contract;
@@ -552,6 +565,7 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
         || !std::equal(old_targets.begin(), old_targets.end(), new_targets.begin()))
       throw std::runtime_error("resume rejected: targets changed/reordered; only an identical prefix plus append is allowed"
                                + describeTargetChange(old_targets, new_targets));
+    p.pack_prior_frame_count = old_targets.size();
     for (const auto& target : old_targets) {
       if (!target.is_object() || !target.contains("file") || !target["file"].is_string()) continue;
       const auto file = target["file"].get<std::string>();
@@ -583,6 +597,8 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
   verify_directory(p.root);
   for (const auto& dir : extra_directories) verify_directory(dir);
   if (!prior) {
+    if (p.pack_container.has_value() && fs::exists(fs::symlink_status(p.pack_container->path)))
+      throw std::runtime_error("existing pack container has no verified run record: " + p.pack_container->path.string());
     for (const auto& pair : p.outputs)
       if (fs::exists(fs::symlink_status(pair.first)))
         throw std::runtime_error("existing output has no verified run record: " + pair.first.string());
@@ -641,6 +657,31 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
       }
     }
   }
+  if (p.pack_container.has_value() && prior) {
+    const auto& spec = *p.pack_container;
+    if (fs::exists(fs::symlink_status(spec.path))) {
+      requireRegular(spec.path);
+      const auto verified = opencorr_pack::verifyPackContainer(
+          spec.path, p.packCommitsPath(), "",
+          spec.expected_frames, spec.rows_per_frame, true);
+      if (!verified.header_valid || !verified.grid_valid || !verified.corrupt_frames.empty()) {
+        if (!repairing) {
+          throw std::runtime_error("corrupt/incompatible raw-pack container; resume refused: "
+                                   + spec.path.string()
+                                   + (verified.error.empty() ? "" : " (" + verified.error + ")")
+                                   + repair_hint);
+        }
+        p.quarantineEntry(spec.path);
+        if (fs::exists(fs::symlink_status(p.packCommitsPath()))) p.quarantineEntry(p.packCommitsPath());
+      } else {
+        p.pack_committed = verified.verified_frames;
+        p.pack_prior_commits = verified.commits;
+        p.verified_bytes += verified.verified_bytes;
+        p.verified_files += verified.verified_frames.size();
+        p.existing += verified.verified_frames.size();
+      }
+    }
+  }
   // Validate all pre-existing JSON even if a fully completed run can return early.
   for (const auto& path : p.metadata) {
     if (!fs::exists(path)) continue;
@@ -690,8 +731,11 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
           }
         }
       }
+      const bool pack_done = !p.pack_container.has_value()
+                             || p.pack_committed.size() == p.pack_container->expected_frames;
       p.done = completion["contract_digest"] == p.contract_digest
                && p.committed.size() == p.outputs.size()
+               && pack_done
                && std::all_of(p.metadata.begin(), p.metadata.end(), [](const auto& f) { return fs::is_regular_file(f); });
     } catch (const std::system_error&) {
       throw; // filesystem_error included: an I/O fault is not a damaged record
@@ -734,6 +778,11 @@ void OutputSession::begin() {
     std::error_code ignored;
     fs::remove(p.pendingContractPath(), ignored); // abandoned append
   }
+  if (p.pack_container.has_value()) {
+    const auto commits_path = p.packCommitsPath();
+    p.pack_commits_fd.value = ::open(commits_path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0666);
+    if (p.pack_commits_fd.value < 0) fail("open pack commits ledger", commits_path);
+  }
   p.begun = true;
 }
 void OutputSession::cleanupResidue() {
@@ -765,6 +814,56 @@ void OutputSession::cleanupResidue() {
   }
 }
 bool OutputSession::complete() const { return impl_->done; }
+const std::string& OutputSession::contractDigest() const { return impl_->contract_digest; }
+bool OutputSession::hasPriorRun() const { return impl_->has_prior; }
+bool OutputSession::packFrameCommitted(uint32_t frame_index) const {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->pack_committed.count(frame_index) > 0;
+}
+void OutputSession::recordPackFrame(uint32_t frame_index, const std::string& key,
+                                    uint64_t offset, uint64_t bytes, uint64_t rows,
+                                    const std::string& payload_digest) {
+  auto& p = *impl_;
+  if (!p.begun) throw std::logic_error("output session has not begun");
+  if (!p.pack_container.has_value()) throw std::logic_error("output session has no pack container");
+  std::lock_guard<std::mutex> guard(p.mutex);
+  auto prior = p.pack_prior_commits.find(frame_index);
+  if (prior != p.pack_prior_commits.end()) {
+    if (prior->second.digest != payload_digest || prior->second.bytes != bytes
+        || prior->second.offset != offset || prior->second.rows != rows) {
+      throw std::runtime_error("replayed raw-pack frame differs from recorded output: frame "
+                               + std::to_string(frame_index));
+    }
+    if (p.pack_committed.count(frame_index)) return;
+  }
+  Json line{{"schema_version", 1}, {"frame_index", frame_index}, {"key", key},
+            {"offset", offset}, {"bytes", bytes}, {"rows", rows},
+            {"algorithm", algorithm}, {"digest", payload_digest}};
+  std::string serialized = line.dump();
+  serialized.push_back('\n');
+  const char* ptr = serialized.data();
+  size_t remaining = serialized.size();
+  while (remaining > 0) {
+    ssize_t written = ::write(p.pack_commits_fd.value, ptr, remaining);
+    if (written < 0) {
+      if (errno == EINTR) continue;
+      fail("write pack commit", p.packCommitsPath());
+    }
+    ptr += written;
+    remaining -= static_cast<size_t>(written);
+  }
+  if (p.sync_each) {
+    while (::fsync(p.pack_commits_fd.value) != 0) {
+      if (errno == EINTR) continue;
+      fail("fsync pack commit", p.packCommitsPath());
+    }
+  }
+  profile.frames.fetch_add(1, std::memory_order_relaxed);
+  if (frame_index >= p.pack_prior_frame_count) {
+    p.promoteContract();
+  }
+  p.pack_committed.insert(frame_index);
+}
 size_t OutputSession::existingFiles() const { return impl_->existing; }
 size_t OutputSession::verifiedFiles() const { return impl_->verified_files; }
 uint64_t OutputSession::verifiedBytes() const { return impl_->verified_bytes; }
@@ -828,6 +927,16 @@ void OutputSession::finish() {
   auto& p = *impl_;
   std::lock_guard<std::mutex> guard(p.mutex);
   if (p.committed.size() != p.outputs.size()) throw std::runtime_error("run has uncommitted output files");
+  if (p.pack_container.has_value() && p.pack_committed.size() != p.pack_container->expected_frames)
+    throw std::runtime_error("run has uncommitted raw-pack frames");
+  if (p.pack_commits_fd.value >= 0) {
+    while (::fsync(p.pack_commits_fd.value) != 0) {
+      if (errno == EINTR) continue;
+      fail("fsync pack commits ledger", p.packCommitsPath());
+    }
+    ::close(p.pack_commits_fd.value);
+    p.pack_commits_fd.value = -1;
+  }
   p.promoteContract();
   Json metadata = Json::object();
   for (const auto& path : p.metadata) {
@@ -1009,6 +1118,36 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
   // Per directory, the extensions of the outputs the run publishes there.
   std::map<fs::path, std::set<std::string>> output_suffixes;
   std::set<fs::path> promised;
+  if (layout.pack_container.has_value()) {
+    const auto& pspec = *layout.pack_container;
+    track(pspec.path);
+    promised.insert(pspec.path);
+    output_suffixes[pspec.path.parent_path()].insert(pspec.path.extension().string());
+    frames_expected += pspec.expected_frames;
+    const auto verified = opencorr_pack::verifyPackContainer(
+        pspec.path, state / opencorr_pack::kPackCommitsFileName,
+        contract_digest, pspec.expected_frames, UINT64_MAX, false, pspec.schema);
+    if (!fs::exists(fs::symlink_status(pspec.path))) {
+      missing.add(auditName(pspec.path, root));
+      incomplete = true;
+    } else if (!verified.header_valid || !verified.grid_valid || !verified.corrupt_frames.empty()) {
+      mismatched.add(auditName(pspec.path, root));
+      problems.push_back("raw-pack container failed integrity check: "
+                         + (verified.error.empty() ? "frame digest mismatch" : verified.error));
+      damaged = true;
+    } else {
+      if (verified.missing_frames.empty()) ++files_verified;
+      bytes_verified += verified.verified_bytes;
+      frames_verified += verified.verified_frames.size();
+      if (verified.header_valid) frame_rows.insert(verified.header.poi_count);
+      if (!verified.missing_frames.empty()) {
+        for (uint32_t idx : verified.missing_frames) {
+          missing.add(auditName(pspec.path, root) + "#" + std::to_string(idx));
+        }
+        incomplete = true;
+      }
+    }
+  }
   for (const auto& output : layout.outputs) {
     track(output.path);
     promised.insert(output.path);
@@ -1267,7 +1406,7 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
 
   report["frames_expected"] = frames_expected;
   report["frames_verified"] = frames_verified;
-  report["files_expected"] = layout.outputs.size() + layout.metadata.size();
+  report["files_expected"] = layout.outputs.size() + layout.metadata.size() + (layout.pack_container.has_value() ? 1 : 0);
   report["files_verified"] = files_verified;
   report["bytes_verified"] = bytes_verified;
   if (frame_rows.size() == 1) report["rows_per_frame"] = *frame_rows.begin();

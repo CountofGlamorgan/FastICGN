@@ -18,6 +18,11 @@ namespace opencorr
 void fftcc2dCudaRelease(FFTCC2DCuda::Impl& impl);
 void fftcc2dCudaEnsureRefImage(FFTCC2DCuda::Impl& impl);
 void fftcc2dCudaPrepareTar(FFTCC2DCuda::Impl& impl);
+void fftcc2dCudaSetTarDeviceView(FFTCC2DCuda::Impl& impl, const float* d_tar, int width, int height);
+void fftcc2dCudaDetachTarDeviceView(FFTCC2DCuda::Impl& impl);
+void fftcc2dCudaComputeDeviceSeeds(FFTCC2DCuda::Impl& impl, const float* d_poi_xy, int total_pois,
+                                   const int* d_indices, int count, float* d_out_uv,
+                                   void* cuda_stream);
 void fftcc2dCudaPrepareRef(FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& poi_queue);
 void fftcc2dCudaCompute(FFTCC2DCuda::Impl& impl, std::vector<POI2D>& poi_queue,
                         bool use_cache, const size_t* cache_slots);
@@ -25,8 +30,10 @@ void fftcc2dCudaCompute(FFTCC2DCuda::Impl& impl, std::vector<POI2D>& poi_queue,
 FFTCC2DCuda::FFTCC2DCuda(int subset_radius_x, int subset_radius_y, int device_id)
     : impl_(std::make_unique<Impl>(subset_radius_x, subset_radius_y, device_id))
 {
-  if (subset_radius_x <= 0 || subset_radius_x != subset_radius_y || subset_radius_x > 23170)
-    throw std::invalid_argument("FFTCC2DCuda supports positive square radii only (1..23170); rectangular FFTs are unsupported");
+  if (subset_radius_x <= 0 || subset_radius_y <= 0
+      || subset_radius_x > 23170 || subset_radius_y > 23170
+      || static_cast<long long>(subset_radius_x) * static_cast<long long>(subset_radius_y) > 536870911LL)
+    throw std::invalid_argument("FFTCC2DCuda requires positive subset radii in 1..23170 without area overflow");
 }
 
 FFTCC2DCuda::~FFTCC2DCuda()
@@ -55,20 +62,34 @@ void FFTCC2DCuda::setRefImage(const Image2D& ref_img)
 void FFTCC2DCuda::setTarImage(const Image2D& tar_img)
 {
   // Sequence callers commonly reload the same Image2D for every frame.
+  fftcc2dCudaDetachTarDeviceView(*impl_);
   impl_->tar_ready = false;
   impl_->tar_img = &tar_img;
 }
 
+void FFTCC2DCuda::setTarDeviceView(const float* d_tar, int width, int height)
+{
+  fftcc2dCudaSetTarDeviceView(*impl_, d_tar, width, height);
+}
+
+void FFTCC2DCuda::computeDeviceSeeds(const float* d_poi_xy, int total_pois,
+                                     const int* d_indices, int count,
+                                     float* d_out_uv, void* cuda_stream)
+{
+  fftcc2dCudaComputeDeviceSeeds(*impl_, d_poi_xy, total_pois, d_indices, count, d_out_uv, cuda_stream);
+}
+
 void FFTCC2DCuda::prepareTar()
 {
+  if (impl_->tar_ready)
+  {
+    return;
+  }
   if (impl_->tar_img == nullptr)
   {
     throw std::runtime_error("FFTCC2DCuda::setTarImage must be called before prepareTar()");
   }
-  if (!impl_->tar_ready)
-  {
-    fftcc2dCudaPrepareTar(*impl_);
-  }
+  fftcc2dCudaPrepareTar(*impl_);
 }
 
 void FFTCC2DCuda::prepareRef(const std::vector<POI2D>& poi_queue)

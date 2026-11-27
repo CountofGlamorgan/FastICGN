@@ -17,6 +17,8 @@ is installed without appearing in this table.
 | --- | --- | --- |
 | `icgn2d1_cuda_mvp.h` | `ICGN2D1CudaMvp` | always |
 | `fftcc2d_cuda.h` | `FFTCC2DCuda` | CUDA builds |
+| `icgn2d2_cuda.h` | `ICGN2D2Cuda` (2nd-order 12-parameter ICGN; CPU fallback without CUDA) | always |
+| `fasticgn_c_api.h` | Pure C99 streaming & DLPack ABI (`libfasticgn_capi.so`) | always |
 | `oc_fftcc.h` | vendored `FFTCC2D` (includes `<fftw3.h>`) | `OPENCORR_GPU_MVP_WITH_FFTW=ON` |
 | `oc_icgn.h`, `oc_dic.h`, `oc_poi.h`, `oc_subset.h`, `oc_deformation.h`, `oc_point.h` | base classes and POI/subset types of those engines | always |
 | `oc_image.h`, `oc_array.h`, `oc_gradient.h`, `oc_interpolation.h`, `oc_cubic_bspline.h` | image, gradient and interpolation types the engines take | always |

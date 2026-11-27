@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -84,6 +85,14 @@ struct OutputSpec {
   size_t record_bytes; // zero means newline-delimited CSV with one header
 };
 
+struct PackContainerSpec {
+  fs::path path;           // single-file container, e.g. <root>/frames.ocraw
+  uint32_t expected_frames = 0;
+  size_t rows_per_frame = 0;
+  size_t record_bytes = 28;
+  uint32_t schema = 0;
+};
+
 // One multi-frame job. All inputs must remain immutable during a run.
 // A durable intent is published BEFORE its data file. A matching intent+file
 // proves completion; an intent without a file is safely replayable.
@@ -91,7 +100,8 @@ class OutputSession {
 public:
   OutputSession(const fs::path& root, Json contract, std::vector<OutputSpec> outputs,
                 std::vector<fs::path> metadata, const fs::path& tar_list,
-                Durability durability = Durability::Fsync, bool repair = false);
+                Durability durability = Durability::Fsync, bool repair = false,
+                std::optional<PackContainerSpec> pack_container = std::nullopt);
   ~OutputSession();
   OutputSession(const OutputSession&) = delete;
   OutputSession& operator=(const OutputSession&) = delete;
@@ -105,6 +115,12 @@ public:
   fs::path quarantineDirectory() const; // empty unless something was quarantined
   void publish(const fs::path& path, const char* data, size_t size,
                const std::string* precomputed_digest = nullptr);
+  const std::string& contractDigest() const;
+  bool hasPriorRun() const;
+  bool packFrameCommitted(uint32_t frame_index) const;
+  void recordPackFrame(uint32_t frame_index, const std::string& key,
+                       uint64_t offset, uint64_t bytes, uint64_t rows,
+                       const std::string& payload_digest);
   void finish();
 private:
   struct Impl;
@@ -126,6 +142,7 @@ struct AuditLayout
 {
   std::vector<AuditOutput> outputs;
   std::vector<fs::path> metadata; // manifests the completion record digests
+  std::optional<PackContainerSpec> pack_container;
 };
 // Derives the files a contract promises. The CLI owns the naming rules, so it
 // supplies this; an exception marks the contract as unusable. It is called

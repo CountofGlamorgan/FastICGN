@@ -55,6 +55,9 @@ from pathlib import Path
 from typing import Annotated, Any, Callable
 
 import dic_pipeline as pipeline
+_PYTHON_PKG_ROOT = str(Path(__file__).resolve().parents[1] / "python")
+if _PYTHON_PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PYTHON_PKG_ROOT)
 
 try:
     from fastmcp import FastMCP
@@ -109,7 +112,7 @@ MAX_MANIFEST_BYTES = 10 * 1024 * 1024
 
 # Revision of the agent-facing MCP surface (schemas, envelopes, job records).
 # Revision 1 was the 2026-07-10 server with untyped params.
-MCP_INTERFACE_REVISION = 3
+MCP_INTERFACE_REVISION = 4
 JOB_RECORD_NAME = ".mcp-job.json"
 JOB_STDOUT_NAME = ".mcp-pipeline.stdout.log"
 JOB_STDERR_NAME = ".mcp-pipeline.stderr.log"
@@ -207,7 +210,7 @@ PARAM_SYNONYMS = {
     "device": "gpu_device", "gpu": "gpu_device", "depth": "input_depth",
     "method": "cod_method",
 }
-PARAMS_TOOLS = ("dic_plan", "dic_run_event", "dic_run_campaign")
+PARAMS_TOOLS = ("dic_plan", "dic_run_event", "dic_run_campaign", "dic_run_fullfield")
 _INPROCESS_LOCKS: dict[str, threading.Lock] = {}
 _INPROCESS_LOCKS_GUARD = threading.Lock()
 # Tool calls currently inside _dispatch, and the subset that owns a running
@@ -1302,6 +1305,178 @@ def _normalize_pipeline_params(raw: Any, expected_mode: str | None = None) -> di
     return normalized
 
 
+FULLFIELD_ALLOWED_KEYS = frozenset({
+    "image_dir", "output_dir", "subset", "step", "output_format", "compute_roi",
+    "mask", "mask_policy", "poi_fallback_backoff", "uncertainty", "interp",
+    "shape_order", "conv_threshold", "input_depth", "input_align",
+    "input_normalize", "max_frames", "gpu_device", "cal", "timeout",
+    "overwrite", "wait",
+})
+_COMPUTE_ROI_RE = re.compile(r"^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$")
+
+
+def _require_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise InterfaceError('invalid_parameter', f'{field} must be a boolean', field=field, got=value, expected='true or false')
+    return value
+
+
+def _normalize_fullfield_params(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise InterfaceError(
+            "invalid_params", "params must be a JSON object",
+            field="params", got=type(raw).__name__, expected="object",
+        )
+    unknown = sorted(set(raw) - FULLFIELD_ALLOWED_KEYS)
+    if unknown:
+        raise InterfaceError(
+            "unknown_params",
+            f"unknown parameter(s) for dic_run_fullfield: {unknown}",
+            field=unknown[0], got=unknown, expected=sorted(FULLFIELD_ALLOWED_KEYS),
+        )
+    if not raw.get("image_dir"):
+        raise InterfaceError("missing_parameter", "dic_run_fullfield requires image_dir", field="image_dir")
+    if not raw.get("output_dir"):
+        raise InterfaceError("missing_parameter", "dic_run_fullfield requires output_dir", field="output_dir")
+
+    image_dir = _resolve_read_path(raw["image_dir"], "image_dir", kind="dir")
+    _validate_event_images(image_dir, "image_dir")
+    output_dir = _resolve_write_path(raw["output_dir"], "output_dir")
+    _reject_nested_output_dir(output_dir)
+
+    sub_raw = raw.get("subset", 15)
+    if isinstance(sub_raw, bool) or not isinstance(sub_raw, (int, str)):
+        raise InterfaceError(
+            "invalid_value", f"subset must be an odd integer or WxH string, got {sub_raw!r}",
+            field="subset", got=sub_raw, expected="odd integer in [5,51] or 'WxH' (e.g. '31x11')",
+        )
+    try:
+        sub_parsed = pipeline.parse_subset_arg(str(sub_raw))
+        sx, sy, _, _ = pipeline.subset_dimensions(sub_parsed)
+    except Exception as exc:
+        raise InterfaceError("invalid_value", f"invalid subset {sub_raw!r}: {exc}", field="subset", got=sub_raw) from exc
+    min_sub = 3 if sx != sy else 5
+    if sx < min_sub or sx > 51 or sx % 2 == 0 or sy < min_sub or sy > 51 or sy % 2 == 0:
+        raise InterfaceError(
+            "invalid_value",
+            f"subset dimensions must be odd integers in [{min_sub}, 51], got {sub_raw!r}",
+            field="subset", got=sub_raw,
+        )
+
+    step = _integer(raw.get("step", 1), "step", minimum=1, maximum=64)
+    output_format = raw.get("output_format", "raw-pack")
+    if output_format not in ("raw-pack", "raw", "csv"):
+        raise InterfaceError(
+            "invalid_value", f"output_format must be raw-pack, raw or csv, got {output_format!r}",
+            field="output_format", got=output_format, expected=["raw-pack", "raw", "csv"],
+        )
+
+    conv_threshold = _number(raw.get("conv_threshold", 0.001), "conv_threshold", minimum=1e-9, maximum=1.0)
+    gpu_device = _integer(raw.get("gpu_device", 0), "gpu_device", minimum=0, maximum=15)
+    mcp_warnings: list[dict[str, str]] = []
+    if GPU_DEVICE_COUNT is not None and gpu_device >= GPU_DEVICE_COUNT:
+        raise InterfaceError(
+            "invalid_gpu_device",
+            f"gpu_device={gpu_device} is out of range (host has {GPU_DEVICE_COUNT} GPU(s))",
+            field="gpu_device", got=gpu_device, expected=f"0..{GPU_DEVICE_COUNT - 1}",
+        )
+    if GPU_DEVICE_COUNT is None:
+        mcp_warnings.append({"code": "gpu_device_unverified", "severity": "info", "detail": "GPU count unverified"})
+
+    timeout = _number(raw.get("timeout", DEFAULT_TIMEOUT_SECONDS), "timeout", minimum=1.0, maximum=MAX_TIMEOUT_SECONDS)
+    overwrite = _require_bool(raw.get("overwrite", False), "overwrite")
+    wait = _require_bool(raw.get("wait", True), "wait")
+    uncertainty = _require_bool(raw.get("uncertainty", False), "uncertainty")
+    poi_fallback_backoff = _require_bool(raw.get("poi_fallback_backoff", False), "poi_fallback_backoff")
+
+    shape_order = _integer(raw.get("shape_order", 1), "shape_order", minimum=1, maximum=2)
+    if shape_order == 2 and uncertainty:
+        raise InterfaceError(
+            "invalid_value", "uncertainty is currently supported for shape_order=1 only",
+            field="uncertainty", got=True,
+        )
+
+    normalized: dict[str, Any] = {
+        "mode": "fullfield",
+        "image_dir": str(image_dir),
+        "output_dir": str(output_dir),
+        "subset": sub_parsed,
+        "step": step,
+        "output_format": output_format,
+        "conv_threshold": conv_threshold,
+        "gpu_device": gpu_device,
+        "timeout": timeout,
+        "overwrite": overwrite,
+        "wait": wait,
+        "keep_frames": True,
+        "uncertainty": uncertainty,
+        "shape_order": shape_order,
+        "poi_fallback_backoff": poi_fallback_backoff,
+        "_mcp_warnings": mcp_warnings,
+    }
+
+    if raw.get("interp") is not None:
+        interp = raw["interp"]
+        if interp not in ("auto", "lut", "onthefly"):
+            raise InterfaceError(
+                "invalid_value", f"interp must be auto, lut or onthefly, got {interp!r}",
+                field="interp", got=interp, expected=["auto", "lut", "onthefly"],
+            )
+        normalized["interp"] = interp
+
+    if raw.get("compute_roi") is not None:
+        croi = raw["compute_roi"]
+        if isinstance(croi, (list, tuple)) and len(croi) == 4:
+            vals = [_integer(v, "compute_roi", minimum=0, maximum=1000000) for v in croi]
+        elif isinstance(croi, str) and _COMPUTE_ROI_RE.match(croi):
+            vals = [int(v) for v in _COMPUTE_ROI_RE.match(croi).groups()]
+        else:
+            raise InterfaceError(
+                "invalid_value", f"compute_roi must be 'x0,x1,y0,y1' or [x0,x1,y0,y1], got {croi!r}",
+                field="compute_roi", got=croi,
+            )
+        if vals[0] > vals[1] or vals[2] > vals[3]:
+            raise InterfaceError(
+                "invalid_value", f"compute_roi requires x0 <= x1 and y0 <= y1, got {vals}",
+                field="compute_roi", got=croi,
+            )
+        normalized["compute_roi"] = f"{vals[0]},{vals[1]},{vals[2]},{vals[3]}"
+
+    if raw.get("mask") is not None:
+        mask_path = _resolve_read_path(raw["mask"], "mask", kind="file")
+        normalized["mask"] = str(mask_path)
+
+    if raw.get("mask_policy") is not None:
+        mp = raw["mask_policy"]
+        if mp not in ("subset", "center"):
+            raise InterfaceError(
+                "invalid_value", f"mask_policy must be subset or center, got {mp!r}",
+                field="mask_policy", got=mp, expected=["subset", "center"],
+            )
+        normalized["mask_policy"] = mp
+
+    for key, allowed in (
+        ("input_depth", ("8", "12", "16", "auto")),
+        ("input_align", ("right", "left", "auto")),
+        ("input_normalize", ("none", "to-8", "to-16", "unit")),
+    ):
+        if raw.get(key) is not None:
+            val = str(raw[key])
+            if val not in allowed:
+                raise InterfaceError("invalid_value", f"{key} must be one of {allowed}", field=key, got=val)
+            normalized[key] = val
+    if "input_align" in normalized and normalized.get("input_depth") != "12":
+        raise InterfaceError("invalid_input_alignment", "input_align requires input_depth='12'", field="input_align")
+
+    if raw.get("max_frames") is not None:
+        normalized["max_frames"] = _integer(raw["max_frames"], "max_frames", minimum=1, maximum=1000000)
+
+    if raw.get("cal") is not None:
+        normalized["cal"] = _number(raw["cal"], "cal", minimum=1e-9, maximum=10.0)
+
+    return normalized
+
+
 def _pipeline_argv(params: dict[str, Any]) -> list[str]:
     """Pipeline argv in --option=value form, always with --strict.
 
@@ -1310,6 +1485,31 @@ def _pipeline_argv(params: dict[str, Any]) -> list[str]:
     to the old '--option value' form for every value MCP accepts. dic_plan
     parses the same argv, so the plan and the run apply the same checks.
     """
+
+    if params["mode"] == "fullfield":
+        argv = [
+            f"--image-dir={params['image_dir']}",
+            f"--output-dir={params['output_dir']}",
+            f"--output-format={params['output_format']}",
+            f"--subset={params['subset']}",
+            f"--step={params['step']}",
+            f"--conv-threshold={params['conv_threshold']}",
+            f"--gpu-device={params['gpu_device']}",
+            f"--gpu-bin={GPU_BIN}",
+        ]
+        for key in ("interp", "compute_roi", "mask", "mask_policy", "input_depth", "input_align", "input_normalize"):
+            if key in params:
+                argv.append(f"--{key.replace('_', '-')}={params[key]}")
+        if params.get("shape_order", 1) == 2:
+            argv.append("--shape-order=2")
+        if params.get("uncertainty"):
+            argv.append("--uncertainty")
+        if params.get("poi_fallback_backoff"):
+            argv.append("--poi-fallback-backoff")
+        if "max_frames" in params:
+            argv.append(f"--max-frames={params['max_frames']}")
+        argv.append(PIPELINE_STRICT_FLAG)
+        return argv
 
     source_key = "image_dir" if params["mode"] == "event" else "photo_dir"
     argv = [f"--{source_key.replace('_', '-')}={params[source_key]}", f"--output-dir={params['output_dir']}"]
@@ -3111,7 +3311,7 @@ def _finalize_run_result(summary: dict[str, Any], output: Path, record_path: Pat
                     reason += ": the event produced no COD CSV"
                 nulled.append({"event": event.get("name"), "field": key, "path": value, "reason": reason})
         cod_csv = event.get("cod_csv")
-        if event.get("status") == "ok":
+        if event.get("status") == "ok" and params.get("mode") != "fullfield":
             if cod_csv is None:
                 cod_ok = False
             else:
@@ -3158,6 +3358,18 @@ def _finalize_run_result(summary: dict[str, Any], output: Path, record_path: Pat
         mcp["hint"] = ("read events[].warning_details (severity fail first), events[].remediation and "
                        "mcp.error_lines; the binary's complete stderr is the file events[].binary_stderr_log; "
                        "this output_dir cannot be reused")
+    if params.get("mode") == "fullfield":
+        from fasticgn.fullfield import summarize_fullfield_run
+
+        ff_summaries = []
+        for ev in summary.get("events") or []:
+            fdir = ev.get("field_dir")
+            if isinstance(fdir, str) and Path(fdir).is_dir():
+                try:
+                    ff_summaries.append(summarize_fullfield_run(fdir, cal=params.get("cal")))
+                except Exception as exc:
+                    mcp_warnings.append({"code": "fullfield_summary_failed", "severity": "warn", "detail": str(exc)})
+        mcp["fullfield_summary"] = ff_summaries[0] if len(ff_summaries) == 1 else ff_summaries
     summary["ok"] = bool(verdict in {"ok", "warn"} and not failed and cod_ok)
     summary["mcp"] = mcp
     return _shape_run_reply(summary, output, selection=_uses_event_selection(params))
@@ -3235,7 +3447,7 @@ def _run_pipeline_locked(params: dict[str, Any], output_handle=None,
         )
 
     call_id = _current_call_id()
-    tool = "dic_run_event" if params["mode"] == "event" else "dic_run_campaign"
+    tool = "dic_run_fullfield" if params["mode"] == "fullfield" else ("dic_run_event" if params["mode"] == "event" else "dic_run_campaign")
     output = Path(params["output_dir"])
     summary_path = output / "summary.json"
     record_path = output / JOB_RECORD_NAME
@@ -3440,7 +3652,7 @@ def _run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         return _start_background_job(params)
     output = Path(params["output_dir"])
     holder = {"call_id": _current_call_id(),
-              "tool": "dic_run_event" if params["mode"] == "event" else "dic_run_campaign"}
+              "tool": "dic_run_fullfield" if params["mode"] == "fullfield" else ("dic_run_event" if params["mode"] == "event" else "dic_run_campaign")}
     with _output_lock(output, holder) as output_handle:
         # Re-check only after serializing all MCP runs for this canonical output.
         return _run_pipeline_locked(params, output_handle)
@@ -3459,7 +3671,7 @@ def _start_background_job(params: dict[str, Any]) -> dict[str, Any]:
     """
 
     call_id = _current_call_id()
-    tool = "dic_run_event" if params["mode"] == "event" else "dic_run_campaign"
+    tool = "dic_run_fullfield" if params["mode"] == "fullfield" else ("dic_run_event" if params["mode"] == "event" else "dic_run_campaign")
     output = Path(params["output_dir"])
     with _REGISTRY_GUARD:
         audit_params = (_INFLIGHT.get(call_id) or {}).get("params", {})
@@ -3849,6 +4061,104 @@ CampaignRunParams = _params_model(
     "CampaignRunParams", ("photo_dir",) + _COMMON_KEYS + _CAMPAIGN_KEYS, ["photo_dir", "output_dir", "cal"],
     "photo_dir",
 )
+
+_FULLFIELD_PARAM_SPECS: dict[str, dict[str, Any]] = {
+    "image_dir": PARAM_SPECS["image_dir"],
+    "output_dir": PARAM_SPECS["output_dir"],
+    "subset": {
+        "schema": {"anyOf": [
+            {"type": "integer", "minimum": 5, "maximum": 51},
+            {"type": "string", "pattern": r"^\d+[xX]\d+$"},
+        ]},
+        "default": 15,
+        "description": "Odd full subset SIZE in pixels (e.g. 15) or rectangular WxH (e.g. '31x11').",
+    },
+    "step": PARAM_SPECS["step"],
+    "output_format": {
+        "schema": {"type": "string", "enum": ["raw-pack", "raw", "csv"]},
+        "default": "raw-pack",
+        "description": "Full-field output container: 'raw-pack' (default single-file frames.ocraw), 'raw', or 'csv'.",
+    },
+    "compute_roi": {
+        "schema": {"anyOf": [
+            {"type": "string", "pattern": r"^\d+,\d+,\d+,\d+$"},
+            {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4},
+        ]},
+        "description": "Active computation ROI x0,x1,y0,y1 (inclusive pixel bounds) to exclude dead regions.",
+    },
+    "mask": {
+        "schema": {"type": "string"},
+        "description": "Optional allowlisted 8-bit mask image path (non-zero pixels active).",
+    },
+    "mask_policy": {
+        "schema": {"type": "string", "enum": ["subset", "center"]},
+        "description": "Mask evaluation policy: 'subset' (default) or 'center'.",
+    },
+    "poi_fallback_backoff": {
+        "schema": {"type": "boolean"},
+        "default": False,
+        "description": "Enable exponential backoff cooldown (3-frame grace, 4->8->16 frames) for failing POI fallbacks.",
+    },
+    "uncertainty": {
+        "schema": {"type": "boolean"},
+        "default": False,
+        "description": "Export per-POI uncertainty (raw-pack schema 1 44 B/POI or 13-col CSV; shape_order=1 only).",
+    },
+    "interp": {
+        "schema": {"type": "string", "enum": ["auto", "lut", "onthefly"]},
+        "description": "Target cubic B-spline interpolation mode (auto selects on-the-fly above 4 Mpx).",
+    },
+    "shape_order": {
+        "schema": {"type": "integer", "enum": [1, 2]},
+        "default": 1,
+        "description": "Shape function order: 1 (first-order ICGN2D1, default) or 2 (second-order ICGN2D2).",
+    },
+    "conv_threshold": PARAM_SPECS["conv_threshold"],
+    "input_depth": PARAM_SPECS["input_depth"],
+    "input_align": PARAM_SPECS["input_align"],
+    "input_normalize": PARAM_SPECS["input_normalize"],
+    "max_frames": PARAM_SPECS["max_frames"],
+    "gpu_device": PARAM_SPECS["gpu_device"],
+    "cal": {
+        "schema": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+        "description": "Optional calibration (mm/px) to report displacement summary in micrometres as well as pixels.",
+    },
+    "timeout": PARAM_SPECS["timeout"],
+    "overwrite": PARAM_SPECS["overwrite"],
+    "wait": PARAM_SPECS["wait"],
+}
+
+
+def _fullfield_params_model():
+    if create_model is None:
+        return dict
+    fields = {
+        key: (
+            Annotated[Any, WithJsonSchema(dict(spec["schema"])), Field(description=spec["description"])],
+            None,
+        )
+        for key, spec in _FULLFIELD_PARAM_SPECS.items()
+    }
+
+    def finalize(schema: dict[str, Any]) -> None:
+        for name, prop in schema.get("properties", {}).items():
+            if prop.get("default", "<absent>") is None:
+                del prop["default"]
+            spec = _FULLFIELD_PARAM_SPECS.get(name)
+            if spec and "default" in spec:
+                prop["default"] = spec["default"]
+        schema["additionalProperties"] = False
+        schema["required"] = ["image_dir", "output_dir"]
+        schema["description"] = (
+            "All parameters in ONE object: {\"params\": {...}}. Required: image_dir, output_dir. "
+            "Runs full-field GPU DIC (default raw-pack) and returns displacement, strain and optional uncertainty summaries."
+        )
+        schema.pop("title", None)
+
+    return create_model("FullFieldRunParams", __config__=ConfigDict(extra="allow", json_schema_extra=finalize), **fields)
+
+
+FullFieldRunParams = _fullfield_params_model()
 
 
 def _arg(schema: dict[str, Any], description: str, optional: bool = False):
@@ -5038,6 +5348,222 @@ def dic_query_manifest(
     return _dispatch("dic_query_manifest", params, operation)
 
 
+ProfileFramesDirArg = _arg(
+    {"type": "string"},
+    "Absolute path to a frames.ocraw file, a frame directory containing frames.ocraw, or a run output directory.",
+)
+ProfileCalArg = _arg(
+    {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+    "Calibration in millimetres per pixel (0 < cal <= 10; default 1.0).",
+)
+ProfileLineArg = _arg(
+    _PAIR_SCHEMA,
+    "Optional horizontal [L0, L1] row indices (mutually exclusive with start/end).",
+    optional=True,
+)
+ProfileInterfaceArg = _arg(
+    {"type": "integer", "minimum": 0},
+    "Optional horizontal interface row y (paired with gauge; mutually exclusive with line_y or start/end).",
+    optional=True,
+)
+ProfileGaugeArg = _arg(
+    {"type": "integer", "minimum": 2},
+    "Optional gauge spacing in pixels when interface_y is given (default 16).",
+    optional=True,
+)
+ProfilePointArg = _arg(
+    {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "Optional [x, y] pixel endpoint for an inclined or arbitrary fault transect.",
+    optional=True,
+)
+ProfileOffsetArg = _arg(
+    {"type": "number", "exclusiveMinimum": 0},
+    "Half-distance normal to an inclined fault transect in pixels (default 8.0).",
+)
+ProfileSamplesArg = _arg(
+    {"type": "integer", "minimum": 2, "maximum": 100000},
+    "Optional number of samples along an inclined transect.",
+    optional=True,
+)
+ProfileSpacingArg = _arg(
+    {"type": "number", "exclusiveMinimum": 0},
+    "Sample spacing along an inclined transect in pixels when n_samples is omitted (default 1.0).",
+)
+ProfileFrameIndicesArg = _arg(
+    {"type": "array", "items": {"type": "integer", "minimum": 0}, "maxItems": 10000},
+    "Optional 0-based frame indices to extract from frames.ocraw.",
+    optional=True,
+)
+ProfileMaxFramesArg = _arg(
+    {"type": "integer", "minimum": 1, "maximum": 100000},
+    "Optional cap on the number of frames to extract.",
+    optional=True,
+)
+ProfileBoolArg = _arg(
+    {"type": "boolean"},
+    "Propagate analytic slip uncertainty when frames.ocraw uses schema 1 (default true).",
+)
+ProfileOutputPathArg = _arg(
+    {"type": "string", "pattern": r"(?i)\.csv$"},
+    "Optional absolute .csv output path under the job root to write extracted profile rows.",
+    optional=True,
+)
+
+
+def dic_run_fullfield(params: FullFieldRunParams) -> dict[str, Any]:
+    """Run guarded full-field GPU DIC (raw-pack/raw/csv) with displacement & strain summary."""
+
+    raw = _params_dict(params)
+    return _dispatch(
+        "dic_run_fullfield", raw,
+        lambda: _run_pipeline(_normalize_fullfield_params(raw)),
+    )
+
+
+def _resolve_ocraw_path(frames_dir: Any) -> Path:
+    if not isinstance(frames_dir, str) or not frames_dir.strip():
+        raise InterfaceError("invalid_path", "frames_dir must be a non-empty path", field="frames_dir", got=frames_dir)
+    p = Path(frames_dir)
+    if p.suffix == ".ocraw":
+        return _resolve_read_path(frames_dir, "frames_dir", kind="file")
+    validated_dir = _resolve_read_path(frames_dir, "frames_dir", kind="dir")
+    direct = validated_dir / "frames.ocraw"
+    if direct.is_file():
+        if direct.is_symlink():
+            raise InterfaceError("read_symlink_denied", f"frames.ocraw is a symlink: {direct}", field="frames_dir")
+        return direct
+    nested = [cand for cand in sorted(validated_dir.glob("*/frames.ocraw")) if cand.is_file() and not cand.is_symlink()]
+    if len(nested) == 1:
+        return nested[0]
+    raise InterfaceError(
+        "ocraw_not_found",
+        f"no frames.ocraw container found under {validated_dir}",
+        field="frames_dir",
+        hint="pass the event frame directory containing frames.ocraw (e.g. from dic_run_fullfield)",
+    )
+
+
+def dic_extract_profile(
+    frames_dir: ProfileFramesDirArg,
+    cal: ProfileCalArg = 1.0,
+    line_y: ProfileLineArg = None,
+    interface_y: ProfileInterfaceArg = None,
+    gauge: ProfileGaugeArg = None,
+    start: ProfilePointArg = None,
+    end: ProfilePointArg = None,
+    offset_px: ProfileOffsetArg = 8.0,
+    n_samples: ProfileSamplesArg = None,
+    spacing_px: ProfileSpacingArg = 1.0,
+    method: MethodArg = "naive",
+    roi_cols: AggregateRoiArg = None,
+    frame_indices: ProfileFrameIndicesArg = None,
+    max_frames: ProfileMaxFramesArg = None,
+    include_uncertainty: ProfileBoolArg = True,
+    output_path: ProfileOutputPathArg = None,
+    overwrite: AggregateOverwriteArg = False,
+) -> dict[str, Any]:
+    """Extract a horizontal interface slip profile or inclined fault transect directly from frames.ocraw."""
+
+    params = {
+        "frames_dir": frames_dir, "cal": cal, "line_y": line_y, "interface_y": interface_y,
+        "gauge": gauge, "start": start, "end": end, "offset_px": offset_px,
+        "n_samples": n_samples, "spacing_px": spacing_px, "method": method, "roi_cols": roi_cols,
+        "frame_indices": frame_indices, "max_frames": max_frames,
+        "include_uncertainty": include_uncertainty, "output_path": output_path, "overwrite": overwrite,
+    }
+
+    def operation() -> dict[str, Any]:
+        from fasticgn.transect import extract_profile
+
+        pack_path = _resolve_ocraw_path(frames_dir)
+        cal_val = _number(cal, "cal", minimum=1e-9, maximum=10.0)
+        if method not in ("naive", "fillboundary"):
+            raise InterfaceError("invalid_value", f"method must be naive or fillboundary, got {method!r}", field="method")
+        inc_unc = _require_bool(include_uncertainty, "include_uncertainty")
+        ow = _require_bool(overwrite, "overwrite")
+        off_val = _number(offset_px, "offset_px", minimum=0.5, maximum=10000.0)
+        sp_val = _number(spacing_px, "spacing_px", minimum=0.25, maximum=10000.0)
+
+        parsed_line_y = None
+        if line_y is not None:
+            parsed_line_y = _checked_line_pair(line_y, "line_y")
+            if parsed_line_y[0] == parsed_line_y[1]:
+                raise InterfaceError("invalid_value", "line_y rows must be distinct", field="line_y", got=line_y)
+        parsed_iface = _integer(interface_y, "interface_y", minimum=0, maximum=1000000) if interface_y is not None else None
+        parsed_gauge = _integer(gauge, "gauge", minimum=2, maximum=10000) if gauge is not None else None
+        parsed_roi = _checked_roi(roi_cols, "roi_cols") if roi_cols is not None else None
+        if parsed_roi is not None and parsed_roi[0] > parsed_roi[1]:
+            raise InterfaceError("invalid_value", "roi_cols requires x_min <= x_max", field="roi_cols", got=roi_cols)
+
+        parsed_start = None
+        parsed_end = None
+        if start is not None or end is not None:
+            if start is None or end is None:
+                raise InterfaceError("missing_parameter", "transect mode requires both start and end", field="start")
+            if not (isinstance(start, (list, tuple)) and len(start) == 2 and isinstance(end, (list, tuple)) and len(end) == 2):
+                raise InterfaceError("invalid_value", "start and end must be [x, y] pairs", field="start")
+            parsed_start = (_number(start[0], "start[0]", minimum=0.0, maximum=1e7),
+                            _number(start[1], "start[1]", minimum=0.0, maximum=1e7))
+            parsed_end = (_number(end[0], "end[0]", minimum=0.0, maximum=1e7),
+                          _number(end[1], "end[1]", minimum=0.0, maximum=1e7))
+
+        if (parsed_line_y is not None or parsed_iface is not None) and parsed_start is not None:
+            raise InterfaceError("invalid_value", "choose either line_y/interface_y or start/end, not both", field="start")
+        if parsed_line_y is None and parsed_iface is None and parsed_start is None:
+            raise InterfaceError("missing_parameter", "specify line_y, interface_y, or start+end", field="line_y")
+
+        parsed_ns = _integer(n_samples, "n_samples", minimum=2, maximum=100000) if n_samples is not None else None
+        parsed_mf = _integer(max_frames, "max_frames", minimum=1, maximum=100000) if max_frames is not None else None
+        parsed_fi = None
+        if frame_indices is not None:
+            if not isinstance(frame_indices, list) or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in frame_indices):
+                raise InterfaceError("invalid_value", "frame_indices must be a list of non-negative integers", field="frame_indices")
+            parsed_fi = list(frame_indices)
+
+        dest: Path | None = None
+        if output_path is not None:
+            dest = _resolve_write_path(output_path, "output_path")
+            if dest.exists() and not ow:
+                raise InterfaceError(
+                    "output_exists",
+                    f"output_path already exists: {dest} (pass overwrite=true to replace)",
+                    field="output_path", got=str(dest),
+                )
+
+        try:
+            res = extract_profile(
+                pack_path,
+                line_ys=parsed_line_y,
+                interface_y=parsed_iface,
+                gauge=parsed_gauge,
+                start=parsed_start,
+                end=parsed_end,
+                offset_px=off_val,
+                n_samples=parsed_ns,
+                spacing_px=sp_val,
+                roi_cols=parsed_roi,
+                cal=cal_val,
+                cod_method=method,
+                frame_indices=parsed_fi,
+                max_frames=parsed_mf,
+                include_uncertainty=inc_unc,
+                output_path=dest,
+            )
+        except Exception as exc:
+            raise InterfaceError("profile_extraction_failed", str(exc), field="frames_dir") from exc
+
+        if res.get("rows", 0) == 0:
+            raise InterfaceError(
+                "no_profile_rows",
+                "no valid profile rows were extracted from frames.ocraw",
+                field="frames_dir",
+                extra={"profile": res},
+            )
+        return {"ok": True, **res}
+
+    return _dispatch("dic_extract_profile", params, operation)
+
+
 TOOL_FUNCTIONS = (
     dic_describe,
     dic_get_pitfalls,
@@ -5048,6 +5574,8 @@ TOOL_FUNCTIONS = (
     dic_aggregate_cod,
     dic_query_manifest,
     dic_job_cancel,
+    dic_run_fullfield,
+    dic_extract_profile,
 )
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
@@ -5159,6 +5687,25 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
                         "openWorldHint": False},
     },
+    "dic_run_fullfield": {
+        "title": "Run full-field GPU DIC",
+        "description": "Run guarded full-field GPU DIC on one image_dir (no interface lines required), writing "
+                       "frames.ocraw (raw-pack, default), raw, or csv. Supports compute_roi, mask, mask_policy, "
+                       "poi_fallback_backoff, uncertainty, interp, shape_order (1 or 2), and rectangular subset "
+                       "sizes (e.g. '31x11'). Returns displacement, strain and optional uncertainty summaries in "
+                       "mcp.fullfield_summary; supports wait=false and dic_job_cancel.",
+        "annotations": _RUNS,
+    },
+    "dic_extract_profile": {
+        "title": "Extract profile/transect from frames.ocraw",
+        "description": "Extract a horizontal interface slip profile (line_y or interface_y+gauge) or an arbitrary "
+                       "inclined fault transect (start, end, offset_px) directly from an existing frames.ocraw "
+                       "container in milliseconds without re-running the GPU. Automatically propagates analytic "
+                       "slip uncertainty when schema 1 uncertainty fields are present, and optionally writes a "
+                       "sandboxed CSV.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
 }
 
 # Order matters (review 2026-10-05 F6): some MCP clients show only about the first 2000 characters
@@ -5166,10 +5713,9 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
 # use wait=false, and the warning not to cancel other people's jobs) come first and end before
 # character 1500; a unit test holds that and the total length (at most 3000).
 SERVER_INSTRUCTIONS = (
-    "FastICGN runs GPU 2-D digital image correlation (FFTCC + IC-GN) on image sequences. MCP exposes COD mode "
-    "only: cod_um is the slip across the interface between two measurement lines, u on line L0 minus u on line "
-    "L1, in micrometres (COD is a historical name; it is not an opening displacement). Full-field and raw "
-    "output are CLI-only.\n"
+    "FastICGN runs GPU 2-D digital image correlation (FFTCC + IC-GN) on image sequences. COD tools measure "
+    "cod_um, the slip across the interface between two lines (u on L0 minus u on L1, um; not an opening). "
+    "dic_run_fullfield runs full-field DIC (raw-pack); dic_extract_profile slices lines/transects from .ocraw.\n"
     "Workflow: (1) dic_probe_images on each new image directory. (2) dic_plan with exactly the params you will "
     "run; continue only if valid=true and after reading every warning. (3) dic_run_event (one directory) or "
     "dic_run_campaign (subdirectories) with a NEW output_dir under the job root and timeout >= "

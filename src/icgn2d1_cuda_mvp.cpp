@@ -39,6 +39,15 @@ bool icgn2d1CudaMvpComputeGathered(ICGN2D1CudaMvp::Impl& impl,
 // Read-only query over the CUDA buffer registry; performs no CUDA API call
 // and changes no state.
 bool icgn2d1CudaMvpHasPreparedPoiLayout(const ICGN2D1CudaMvp::Impl& impl) noexcept;
+CudaDeviceImageView icgn2d1CudaMvpPreparedTarDeviceView(const ICGN2D1CudaMvp::Impl& impl) noexcept;
+void icgn2d1CudaMvpSetTarDeviceView(ICGN2D1CudaMvp::Impl& impl,
+                                    const float* d_tar_row_major, int width, int height,
+                                    void* cuda_stream);
+void icgn2d1CudaMvpLaunchResidentIteration(ICGN2D1CudaMvp::Impl& impl,
+                                           const void* d_poi_in, void* d_poi_out,
+                                           const int* d_donor_indices, int count,
+                                           void* cuda_stream,
+                                           void* d_uncert_out);
 #endif
 
 ICGN2D1CudaMvp::ICGN2D1CudaMvp(int subset_radius_x, int subset_radius_y,
@@ -212,9 +221,71 @@ void ICGN2D1CudaMvp::adoptPreparedTar(const ICGN2D1CudaMvp& donor)
 #endif
 }
 
+CudaDeviceImageView ICGN2D1CudaMvp::preparedTarDeviceView() const noexcept
+{
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  return icgn2d1CudaMvpPreparedTarDeviceView(*impl_);
+#else
+  return CudaDeviceImageView{};
+#endif
+}
+
+void ICGN2D1CudaMvp::setTarDeviceView(const float* d_tar_row_major, int width, int height,
+                                      void* cuda_stream)
+{
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  icgn2d1CudaMvpSetTarDeviceView(*impl_, d_tar_row_major, width, height, cuda_stream);
+  impl_->tar_img = nullptr;
+  impl_->tar_ready = true;
+#else
+  (void)d_tar_row_major;
+  (void)width;
+  (void)height;
+  (void)cuda_stream;
+  throw std::runtime_error("ICGN2D1CudaMvp::setTarDeviceView requires CUDA");
+#endif
+}
+
+void ICGN2D1CudaMvp::launchDeviceResidentIteration(const void* d_poi_in, void* d_poi_out,
+                                                   const int* d_donor_indices, int count,
+                                                   void* cuda_stream,
+                                                   void* d_uncert_out)
+{
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  icgn2d1CudaMvpLaunchResidentIteration(*impl_, d_poi_in, d_poi_out, d_donor_indices,
+                                        count, cuda_stream, d_uncert_out);
+#else
+  (void)d_poi_in;
+  (void)d_poi_out;
+  (void)d_donor_indices;
+  (void)count;
+  (void)cuda_stream;
+  (void)d_uncert_out;
+  throw std::runtime_error("ICGN2D1CudaMvp::launchDeviceResidentIteration requires CUDA");
+#endif
+}
+
 void ICGN2D1CudaMvp::setIterationKernelMode(ICGN2D1IterationKernelMode mode)
 {
   impl_->iteration_kernel_mode = mode;
+}
+
+void ICGN2D1CudaMvp::setInterpMode(CudaInterpMode mode)
+{
+  if (impl_->interp_mode != mode)
+  {
+    impl_->interp_mode = mode;
+    impl_->tar_ready = false;
+  }
+}
+
+void ICGN2D1CudaMvp::setUncertaintyEnabled(bool enabled)
+{
+  impl_->uncertainty_enabled = enabled;
+  if (!enabled)
+  {
+    impl_->last_uncertainties.clear();
+  }
 }
 
 void ICGN2D1CudaMvp::compute(std::vector<POI2D>& poi_queue)
@@ -238,6 +309,7 @@ void ICGN2D1CudaMvp::compute(std::vector<POI2D>& poi_queue)
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   icgn2d1CudaMvpCompute(*impl_, poi_queue);
 #else
+  impl_->last_uncertainties.clear();
   impl_->cpu_fallback->compute(poi_queue);
 #endif
 }

@@ -4,23 +4,43 @@
 
 FastICGN measures full-field displacement from image sequences by digital image
 correlation (DIC): FFT cross-correlation seeding plus inverse-compositional
-Gauss-Newton (IC-GN) refinement with a first-order shape function. It keeps the
-reference image, its gradients and the per-POI Hessians resident on the GPU
-across a whole sequence, so a long high-speed recording is processed as one
-streaming job rather than as N independent image pairs.
+Gauss-Newton (IC-GN) refinement with first-order (6-parameter affine) or
+second-order (12-parameter quadratic) shape functions. It keeps the reference
+image, gradients, Hessians, and inter-frame sequence state resident on the GPU
+across an entire recording, so a long high-speed or multi-megapixel sequence is
+processed as one streaming job rather than as N independent image pairs.
 
 The numerical definition is upstream OpenCorr's, which is vendored in `src/`
-(see [`NOTICE.md`](NOTICE.md)); FastICGN adds the CUDA IC-GN kernel, a batched
-cuFFT FFTCC, checked and resumable multi-frame output, and a Python/agent
-pipeline. Both are MPL-2.0.
+(see [`NOTICE.md`](NOTICE.md)); FastICGN adds GPU-resident sequence loops,
+first- and second-order CUDA IC-GN kernels, batched cuFFT FFTCC with square and
+rectangular subsets, on-the-fly cubic B-spline interpolation (`--interp`),
+per-POI analytical Cramér-Rao uncertainty (`--uncertainty`), compute-domain
+ROI/mask pruning (`--compute-roi`, `--mask`), single-file `frames.ocraw`
+containers (`--output-format raw-pack`), a pure-C99 zero-copy streaming library
+(`libfasticgn_capi.so` + `python/fasticgn` with DLPack / `__cuda_array_interface__`),
+checked resumable output, and an 11-tool MCP server. Both are MPL-2.0.
 
 中文说明见 [`docs/README.zh.md`](docs/README.zh.md)。
 
 ## What and why
 
-- **Sequences, not pairs.** `--multi-frame` walks a target list against a fixed
-  reference, reusing the prepared reference state and seeding each frame from
-  the previous result. One process, one upload of the reference, one POI layout.
+- **GPU-resident sequences & multi-scale features.** `--multi-frame` walks a
+  target list against a fixed reference with device-resident inter-frame
+  seeding, optional active compute-domain cropping (`--compute-roi x0,x1,y0,y1`,
+  `--mask PATH --mask-policy subset|center`), rectangular fault-aligned subsets
+  (`--subset-size WxH` / `--subset-radius Rx,Ry`), second-order 12-parameter
+  quadratic warps (`--shape-order 2`), on-the-fly cubic B-spline interpolation
+  (`--interp auto|lut|onthefly`, automatically avoiding large lookup tables
+  above 4 Mpx), and zero-overhead analytical per-POI uncertainty
+  (`--uncertainty`, propagating into `cod_sigma_um` with cross-covariance).
+- **Single-file containers & zero-copy Python/DLPack streaming.** Besides
+  per-frame CSV and 36-byte `.bin`, `--output-format raw-pack` writes a single
+  4096-byte page-aligned `frames.ocraw` container (28 B first-order, 44 B
+  first-order + uncertainty, or 52 B second-order records) readable via
+  `numpy.memmap` (`fasticgn.RawPackReader`). For zero-disk in-memory pipelines,
+  `libfasticgn_capi.so` and `python/fasticgn` (`ReferenceState`,
+  `SequenceRunner`) return zero-copy pinned NumPy views or GPU-resident
+  `__cuda_array_interface__` v3 / `__dlpack__` views directly.
 - **Checked, resumable output.** Every payload and manifest is published
   atomically through a temporary file; a hidden ledger lets an interrupted job
   resume, and refuses to adopt output it cannot verify. See
@@ -373,9 +393,14 @@ For automated use, the interfaces below are machine-readable.
 - Raw manifests carry an `engine` block (build hash, kernel, FFT backend,
   out-of-bounds policy `oob_policy`, whole-frame fallback policy
   `frame_fallback_policy`, device).
-- `pipeline/mcp_server.py` is a FastMCP stdio server over the pipeline, COD mode
-  only, with a configured read allowlist and job root. Its tools publish typed
-  parameter schemas (including `max_frames`, and for campaigns `events` and
+- `pipeline/mcp_server.py` is a FastMCP stdio server (interface revision 4,
+  11 tools) over the pipeline with a configured read allowlist and job root. In
+  addition to the 9 COD/campaign/job tools, it exposes `dic_run_fullfield`
+  (guarded full-field `raw-pack`/`raw`/`csv` runs with displacement, strain and
+  uncertainty summaries) and `dic_extract_profile` (direct `frames.ocraw`
+  horizontal-line or inclined-fault transect extraction with analytical
+  uncertainty, without re-running the GPU). Its tools publish typed parameter
+  schemas (including `max_frames`, and for campaigns `events` and
   `event_interface_y`, the pipeline's `--events` / `--event-interface-y`) and the server sends usage
   instructions; plans and runs always use `--strict`, so a failed event returns
   its summary with `verdict: fail` and `ok: false`. Rejections come back as

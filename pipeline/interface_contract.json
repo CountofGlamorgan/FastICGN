@@ -114,7 +114,7 @@
         "maximum": 51,
         "odd": true,
         "unit": "pixel",
-        "semantics": "SUBSET SIZE, not radius. Pipeline conversion is radius=(size-1)//2; --subset 15 means binary radius 7. An even or out-of-range size is a dry-run error and, without --strict, an argument_warning: --subset 16 runs as radius 7, exactly like 15."
+        "semantics": "Subset full size in pixels (odd integer in [5, 51], or rectangular WxH with odd sizes in [3, 51] such as 31x11). Passed to the binary as radius (size-1)//2 when square, or --subset-size WxH when rectangular."
       },
       {
         "name": "--step",
@@ -130,7 +130,11 @@
         "name": "--output-format",
         "dest": "output_format",
         "type": "string",
-        "choices": ["csv", "raw"],
+        "choices": [
+          "csv",
+          "raw",
+          "raw-pack"
+        ],
         "default": "csv",
         "required": false,
         "unit": null,
@@ -149,7 +153,10 @@
         "name": "--image-order",
         "dest": "image_order",
         "type": "string",
-        "choices": ["frame-number", "name"],
+        "choices": [
+          "frame-number",
+          "name"
+        ],
         "default": "frame-number",
         "required": false,
         "unit": null,
@@ -192,7 +199,10 @@
         "unit": null,
         "default": "naive",
         "required": false,
-        "choices": ["fillboundary", "naive"],
+        "choices": [
+          "fillboundary",
+          "naive"
+        ],
         "semantics": "naive (the default since 2026-10-05, and before 2026-07-09) is u_L0-u_L1 without extrapolation; fillboundary (optional; the default from 2026-07-09 to 2026-10-05) extrapolates each line's u along its uy to the midpoint row (L0+L1)/2 before differencing. Single-point fillboundary values are noisier and more sensitive to a misplaced interface row (pitfall cod-method-generation)."
       },
       {
@@ -213,7 +223,12 @@
         "default": null,
         "effective_default": "8",
         "required": false,
-        "choices": ["8", "12", "16", "auto"],
+        "choices": [
+          "8",
+          "12",
+          "16",
+          "auto"
+        ],
         "semantics": "Null means do not forward and retain binary legacy 8-bit default. Left-shifted 12-bit data (uint16 container, low 4 bits always zero, max > 4095) requires explicit 12; auto reads it as 16."
       },
       {
@@ -223,7 +238,11 @@
         "unit": null,
         "default": null,
         "required": false,
-        "choices": ["right", "left", "auto"],
+        "choices": [
+          "right",
+          "left",
+          "auto"
+        ],
         "semantics": "12-bit storage alignment. Only legal with --input-depth 12; left-shifted 12-bit data requires left."
       },
       {
@@ -234,7 +253,12 @@
         "default": null,
         "effective_default": "none",
         "required": false,
-        "choices": ["none", "to-8", "to-16", "unit"],
+        "choices": [
+          "none",
+          "to-8",
+          "to-16",
+          "unit"
+        ],
         "semantics": "Optional linear grayscale scaling; ZNCC displacement is invariant to this scaling."
       },
       {
@@ -312,6 +336,97 @@
         "required": false,
         "standalone": true,
         "semantics": "Print this contract byte-for-byte to stdout and exit without requiring normal arguments; any unambiguous abbreviation (--desc) works, and any other argument next to it is an error (exit 2)."
+      },
+      {
+        "name": "--raw-format",
+        "dest": "raw_format",
+        "type": "string",
+        "choices": [
+          "raw",
+          "raw-pack"
+        ],
+        "default": null,
+        "required": false,
+        "unit": null,
+        "semantics": "Select binary frame container format (raw = per-frame frame_*.bin, raw-pack = single-file frames.ocraw) for both COD mode and full-field mode; COD aggregation reads frames.ocraw natively via zero-copy memmap and produces byte-identical cod_result.csv."
+      },
+      {
+        "name": "--interp",
+        "dest": "interp",
+        "type": "string",
+        "unit": null,
+        "default": null,
+        "effective_default": "auto",
+        "required": false,
+        "choices": [
+          "auto",
+          "lut",
+          "onthefly"
+        ],
+        "semantics": "Target cubic B-spline interpolation mode passed to the binary (auto uses LUT <=4 Mpx and on-the-fly >4 Mpx)."
+      },
+      {
+        "name": "--uncertainty",
+        "dest": "uncertainty",
+        "type": "boolean",
+        "unit": null,
+        "default": false,
+        "required": false,
+        "semantics": "Export per-POI uncertainty (raw-pack schema 1 44 B/POI or 13-col CSV) and append analytic cod_sigma_um to cod_result.csv in COD mode."
+      },
+      {
+        "name": "--shape-order",
+        "dest": "shape_order",
+        "type": "integer",
+        "unit": null,
+        "default": 1,
+        "required": false,
+        "choices": [
+          1,
+          2
+        ],
+        "semantics": "Shape function order: 1 for 6-parameter first-order ICGN2D1 (default), 2 for 12-parameter second-order ICGN2D2."
+      },
+      {
+        "name": "--compute-roi",
+        "dest": "compute_roi",
+        "type": "string",
+        "unit": "px",
+        "default": null,
+        "required": false,
+        "semantics": "Active computation ROI x0,x1,y0,y1 (inclusive pixel bounds) passed to the binary to exclude dead regions."
+      },
+      {
+        "name": "--mask",
+        "dest": "mask",
+        "type": "path",
+        "unit": null,
+        "default": null,
+        "required": false,
+        "semantics": "Optional 8-bit mask image path (non-zero pixels active) passed to the binary."
+      },
+      {
+        "name": "--mask-policy",
+        "dest": "mask_policy",
+        "type": "string",
+        "unit": null,
+        "default": null,
+        "effective_default": "subset",
+        "required": false,
+        "choices": [
+          "subset",
+          "center"
+        ],
+        "semantics": "Mask evaluation policy: subset (every subset pixel non-zero, default) or center (POI center only)."
+      },
+      {
+        "name": "--poi-fallback-backoff",
+        "dest": "poi_fallback_backoff",
+        "type": "boolean",
+        "unit": null,
+        "default": false,
+        "required": false,
+        "semantics": "Enable exponential backoff cooldown (3-frame grace, 4->8->16 frames) for repeatedly failing POI-level fallback candidates."
       }
     ]
   },
@@ -321,32 +436,133 @@
     "modes": {
       "single_frame": {
         "positionals": [
-          {"name": "ref_image", "type": "path", "unit": null, "semantics": "fixed reference image"},
-          {"name": "tar_image", "type": "path", "unit": null, "semantics": "single target image"},
-          {"name": "subset_radius", "type": "integer", "minimum": 1, "unit": "pixel", "semantics": "subset RADIUS, not full size; replaced by --subset-size N when that option is given"},
-          {"name": "grid_space", "type": "integer", "minimum": 1, "unit": "pixel", "semantics": "POI center spacing"},
-          {"name": "output_path", "type": "path", "unit": null, "semantics": "CSV output path or raw-output base path"}
+          {
+            "name": "ref_image",
+            "type": "path",
+            "unit": null,
+            "semantics": "fixed reference image"
+          },
+          {
+            "name": "tar_image",
+            "type": "path",
+            "unit": null,
+            "semantics": "single target image"
+          },
+          {
+            "name": "subset_radius",
+            "type": "integer",
+            "minimum": 1,
+            "unit": "pixel",
+            "semantics": "subset RADIUS, not full size; replaced by --subset-size N when that option is given"
+          },
+          {
+            "name": "grid_space",
+            "type": "integer",
+            "minimum": 1,
+            "unit": "pixel",
+            "semantics": "POI center spacing"
+          },
+          {
+            "name": "output_path",
+            "type": "path",
+            "unit": null,
+            "semantics": "CSV output path or raw-output base path"
+          }
         ]
       },
       "multi_frame": {
         "selector": "--multi-frame",
         "required_options": [
-          {"name": "--ref", "type": "path", "unit": null, "semantics": "fixed reference image"},
-          {"name": "--tar-list", "type": "path", "unit": null, "semantics": "one '<target_path> <output_name>' entry per target frame"},
-          {"name": "--output-dir", "type": "path", "unit": null, "semantics": "binary frame-field output directory"}
+          {
+            "name": "--ref",
+            "type": "path",
+            "unit": null,
+            "semantics": "fixed reference image"
+          },
+          {
+            "name": "--tar-list",
+            "type": "path",
+            "unit": null,
+            "semantics": "one '<target_path> <output_name>' entry per target frame"
+          },
+          {
+            "name": "--output-dir",
+            "type": "path",
+            "unit": null,
+            "semantics": "binary frame-field output directory"
+          }
         ],
         "positionals": [
-          {"name": "subset_radius", "type": "integer", "minimum": 1, "unit": "pixel", "semantics": "subset RADIUS, not full size; replaced by --subset-size N when that option is given"},
-          {"name": "grid_space", "type": "integer", "minimum": 1, "unit": "pixel", "semantics": "POI center spacing"}
+          {
+            "name": "subset_radius",
+            "type": "integer",
+            "minimum": 1,
+            "unit": "pixel",
+            "semantics": "subset RADIUS, not full size; replaced by --subset-size N when that option is given"
+          },
+          {
+            "name": "grid_space",
+            "type": "integer",
+            "minimum": 1,
+            "unit": "pixel",
+            "semantics": "POI center spacing"
+          }
         ]
       },
-      "version": {"selector": "--version", "stdout_fields": ["name", "git_hash", "build_date", "version", "git_dirty", "backend", "fftw"], "stdout_semantics": "a title line, then one key=value line per field in this order; nothing on stderr, no status line. name, git_hash and build_date are the stable first lines. version is the semantic version (the CMake project version, with -dev between releases; CITATION.cff carries it with a leading v). git_dirty is 1 when tracked files differed from git_hash at build time, 0 when they did not, unknown outside a git checkout (git_hash is then unknown too). backend is cuda or cpu; fftw is 1 when the FFTW CPU FFTCC is built in. git_hash and git_dirty are sampled on every build, build_date when the build tree was configured. Binaries built before 2026-10-05 print only the first three fields"},
-      "help": {"selector": "--help or -h anywhere on the command line, except as the value of an option that takes one (--output-dir -h names a directory) and after --verify-only, whose argument is always a directory", "semantics": "prints the usage text and then every option with its default on stdout and exits 0; nothing on stderr, no status line. Usage errors keep printing 'Error: ...' and the usage text (without the defaults table) on stderr and exit 1", "availability": "binaries whose --version prints a version= line (built from 2026-10-05 on); earlier ones answer 'Error: unknown option: --help' and exit 1"},
+      "version": {
+        "selector": "--version",
+        "stdout_fields": [
+          "name",
+          "git_hash",
+          "build_date",
+          "version",
+          "git_dirty",
+          "backend",
+          "fftw"
+        ],
+        "stdout_semantics": "a title line, then one key=value line per field in this order; nothing on stderr, no status line. name, git_hash and build_date are the stable first lines. version is the semantic version (the CMake project version, with -dev between releases; CITATION.cff carries it with a leading v). git_dirty is 1 when tracked files differed from git_hash at build time, 0 when they did not, unknown outside a git checkout (git_hash is then unknown too). backend is cuda or cpu; fftw is 1 when the FFTW CPU FFTCC is built in. git_hash and git_dirty are sampled on every build, build_date when the build tree was configured. Binaries built before 2026-10-05 print only the first three fields"
+      },
+      "help": {
+        "selector": "--help or -h anywhere on the command line, except as the value of an option that takes one (--output-dir -h names a directory) and after --verify-only, whose argument is always a directory",
+        "semantics": "prints the usage text and then every option with its default on stdout and exits 0; nothing on stderr, no status line. Usage errors keep printing 'Error: ...' and the usage text (without the defaults table) on stderr and exit 1",
+        "availability": "binaries whose --version prints a version= line (built from 2026-10-05 on); earlier ones answer 'Error: unknown option: --help' and exit 1"
+      },
       "verify_only": {
         "selector": "--verify-only <output_dir>",
         "semantics": "read-only audit of one multi-frame output directory. It computes nothing, opens no GPU and creates, moves, repairs or rewrites nothing (no quarantine, no archiving of leftovers). It reads the contract, checks every promised payload against its ledger record (size and XXH3-128 digest), the completion record against the contract, each manifest against the completion record and, for raw output, against the contract's frame list, lists leftovers of interrupted runs and entries the ledger does not name, and compares every input image with the fingerprint in the contract",
         "stdout": "one JSON object on one line (schema fasticgn.verify-only/1); a one-line summary and each problem also go to stderr",
-        "stdout_fields": ["schema", "status", "complete", "exit_code", "output_dir", "frames_expected", "frames_verified", "files_expected", "files_verified", "bytes_verified", "rows_per_frame", "problems", "warnings", "completion", "manifests", "inputs", "contract", "missing", "mismatched", "no_intent", "invalid_intent", "untracked_outputs", "untracked", "residue", "pending_append", "pending_append_state", "appended_published", "tool", "version", "git_hash"],
+        "stdout_fields": [
+          "schema",
+          "status",
+          "complete",
+          "exit_code",
+          "output_dir",
+          "frames_expected",
+          "frames_verified",
+          "files_expected",
+          "files_verified",
+          "bytes_verified",
+          "rows_per_frame",
+          "problems",
+          "warnings",
+          "completion",
+          "manifests",
+          "inputs",
+          "contract",
+          "missing",
+          "mismatched",
+          "no_intent",
+          "invalid_intent",
+          "untracked_outputs",
+          "untracked",
+          "residue",
+          "pending_append",
+          "pending_append_state",
+          "appended_published",
+          "tool",
+          "version",
+          "git_hash"
+        ],
         "status_values": {
           "complete": "every promised file is present and matches its ledger record, complete.json belongs to this contract and the manifests match it. Exit 0. inputs.status may still be missing (the images are no longer at the recorded paths and were not compared)",
           "incomplete": "nothing contradicts the ledger, but the run is not finished: payloads or a manifest are missing, complete.json is absent or belongs to another target list, or an append was cut off right after its first new output (appended_published is then not empty). Rerunning the interrupted command resumes it; for an append that is the command with the longer target list, unchanged and without --repair (the shorter list is no longer accepted)",
@@ -365,42 +581,423 @@
       }
     },
     "parameters": [
-      {"name": "--gpu-device", "type": "integer", "default": 0, "minimum": 0, "unit": "CUDA device index", "semantics": "CUDA device for FFTCC, and for ICGN unless --dual-gpu is given (which runs ICGN on devices 0 and 1 whatever this value is); validated only when CUDA initializes. Scheduling only: the output bytes do not depend on it and it is not part of the resume contract (see binary.resume_contract)"},
-      {"name": "--subset-size", "type": "integer", "default": null, "minimum": 3, "odd": true, "unit": "pixel", "semantics": "subset full SIZE alias for the positional subset_radius; radius = (size - 1) / 2, so --subset-size 15 equals radius 7. Supplying both is rejected; output is byte-identical either way"},
-      {"name": "--max-iter", "type": "integer", "default": 10, "minimum": 1, "unit": "iteration", "semantics": "maximum ICGN iterations per POI"},
-      {"name": "--conv-threshold", "type": "number", "default": 0.001, "exclusive_minimum": 0, "unit": "pixel-equivalent deformation norm", "semantics": "ICGN convergence threshold; 0.001 matches the CPU reference"},
-      {"name": "--threads", "type": "integer", "default": "max(1, omp_get_num_procs()-1)", "minimum": 1, "unit": "host thread", "semantics": "OpenMP host-side thread count. Scheduling only: the output bytes do not depend on it and it is not part of the resume contract (see binary.resume_contract)"},
-      {"name": "--line", "type": "string", "format": "y1,y2,...", "default": [], "unit": "pixel", "repeatable": true, "minimum_items": 1, "semantics": "values append across repeated flags; non-negative y inside binary subset margin are used, margin violations warn and skip"},
-      {"name": "--dual-gpu", "type": "boolean", "default": false, "unit": null, "semantics": "split the ICGN POIs across CUDA devices 0 and 1; FFTCC stays on --gpu-device"},
-      {"name": "--durability", "type": "string", "default": "rename", "choices": ["rename", "fsync"], "unit": null, "semantics": "publication durability policy. rename publishes every file through a private temporary plus atomic rename/link with zero fsync per frame and takes one constant barrier over ledger and manifests when a multi-frame job completes; fsync additionally forces every payload, ledger record and directory to the device (about 4 fsync per frame). Both are crash-consistent; neither changes output bytes and neither enters the resume contract"},
-      {"name": "--repair", "type": "boolean", "default": false, "unit": null, "applies_to": ["multi_frame"], "semantics": "on resume, move damaged tracked frames (truncated, same-size corruption, missing or invalid intent, unparsable manifest, damaged completion/manifest records) into .opencorr-state/quarantine/<timestamp>/ and regenerate them by replay. Crash temporaries are archived on every resume, with or without this flag. I/O faults (a metadata file that is missing, unopenable or unreadable) are reported with their errno and exit 1 instead of being repaired. Changed inputs/parameters/binary, reordered or shortened target lists, unknown files and output symlinks stay rejected"},
-      {"name": "--no-repair", "type": "boolean", "default": false, "unit": null, "sets": {"repair": false}, "applies_to": ["multi_frame"], "semantics": "explicitly keep the default hard rejection of damaged tracked frames"},
-      {"name": "--quiet", "type": "boolean", "default": false, "unit": null, "semantics": "drop the per-frame progress lines from stderr (the [n/N] line and the [BASELINE], [FALLBACK] and [POI-FALLBACK] lines); the run header, warnings, errors, the closing totals and the stdout status line stay. Presentation only: it changes no output byte and is not part of the resume contract. No effect in single-frame mode, which prints no per-frame lines. Without it stderr is unchanged. Available in binaries whose --version prints a version= line (built from 2026-10-05 on)"},
-      {"name": "--skip-fftcc", "type": "boolean", "default": true, "unit": null, "applies_to": ["multi_frame"], "semantics": "reuse previous-frame displacement seeds and skip FFTCC after the first target when quality permits"},
-      {"name": "--no-skip-fftcc", "type": "boolean", "default": false, "unit": null, "sets": {"skip_fftcc": false}, "applies_to": ["multi_frame"], "semantics": "force FFTCC initialization on every target frame"},
-      {"name": "--poi-fallback", "type": "boolean", "default": true, "unit": null, "applies_to": ["multi_frame"], "semantics": "repair bad POIs only on the multi-frame skip-FFTCC path; accepted but has no effect in single-frame mode"},
-      {"name": "--no-poi-fallback", "type": "boolean", "default": false, "unit": null, "sets": {"poi_fallback": false}, "applies_to": ["multi_frame"], "semantics": "disable POI-level repair on the multi-frame skip-FFTCC path"},
-      {"name": "--temporal-extrapolation", "type": "boolean", "default": false, "unit": null, "applies_to": ["multi_frame"], "semantics": "opt in to two-frame temporal displacement extrapolation; single-frame parsing accepts it but no temporal history exists"},
-      {"name": "--no-temporal-extrapolation", "type": "boolean", "default": false, "unit": null, "sets": {"temporal_extrapolation": false}, "applies_to": ["multi_frame"], "semantics": "explicitly retain previous-frame (zero-order) temporal seeds"},
-      {"name": "--output-format", "type": "string", "default": "csv", "choices": ["csv", "raw", "binary"], "unit": null, "semantics": "select CSV or 36-byte raw records; binary is accepted as an alias for raw"},
-      {"name": "--kernel", "type": "string", "default": "warp", "choices": ["legacy", "warp"], "unit": null, "semantics": "select the ICGN iteration kernel: warp-per-POI (default since 2026-09-02) or legacy block-per-POI (pre-2026-09 production baseline, kept as byte-identical A/B reference)"},
-      {"name": "--fftcc", "type": "string", "default": "gpu", "choices": ["cpu", "gpu"], "unit": null, "semantics": "select the FFTCC initial-guess backend: gpu = batched cuFFT (default in CUDA builds, no FFTW linkage), cpu = legacy FFTW path (requires an OPENCORR_GPU_MVP_WITH_FFTW=ON build; non-CUDA builds default to cpu)"},
-      {"name": "--input-depth", "type": "string", "default": "8", "choices": ["8", "12", "16", "auto"], "unit": "bit", "semantics": "select legacy 8-bit loading, explicit high-bit loading, or runtime inference"},
-      {"name": "--input-align", "type": "string", "default": "auto", "choices": ["right", "left", "auto"], "unit": null, "constraint": "right/left are legal only when input-depth=12; default auto is legal for other depths", "semantics": "interpret 12-bit values inside a uint16 container; left divides stored values by 16"},
-      {"name": "--input-normalize", "type": "string", "default": "none", "choices": ["none", "to-8", "to-16", "unit"], "unit": null, "semantics": "apply optional linear grayscale scaling before correlation"},
-      {"name": "--diagnostics", "type": "boolean", "default": false, "unit": null, "semantics": "write per-frame iteration/convergence/status diagnostics through a bounded background writer; publication failures fail the job"},
-      {"name": "--diagnostics-dir", "type": "path", "default": "", "unit": null, "semantics": "empty internal default while diagnostics is disabled; a supplied path also enables diagnostics"},
-      {"name": "--binary-output", "type": "boolean", "default": false, "unit": null, "alias_for": "--output-format raw", "semantics": "legacy flag selecting raw binary output"},
-      {"name": "--preload", "type": "boolean", "default": true, "unit": null, "applies_to": ["multi_frame"], "semantics": "preload target images on a host worker during multi-frame execution. Scheduling only, not part of the resume contract"},
-      {"name": "--no-preload", "type": "boolean", "default": false, "unit": null, "sets": {"preload": false}, "applies_to": ["multi_frame"], "semantics": "load target images synchronously in the multi-frame loop. Scheduling only, not part of the resume contract"},
-      {"name": "--decode-threads", "type": "integer", "default": 1, "minimum": 1, "unit": "decode worker thread", "applies_to": ["multi_frame"], "semantics": "image decode worker count for the multi-frame preloader; up to N frames are in flight, delivered in frame order, and decoded bytes are identical for any count. Scheduling only, not part of the resume contract"},
-      {"name": "--output-roi", "type": "string", "default": null, "format": "x1,y1,x2,y2", "unit": "pixel", "semantics": "write-side output crop: keep only POIs whose integer coordinates fall in the inclusive rectangle; compute and QA still cover the full field; recorded in the raw manifest"},
-      {"name": "--output-step", "type": "integer", "default": 1, "minimum": 1, "unit": "grid point", "semantics": "write-side output subsampling: keep only POIs whose x and y are both multiples of N. This is not every N-th grid point (the usage text of binaries built before 2026-10-05 says it is): the grid starts at margin = radius + 2, so for example radius 7 with grid spacing 2 and --output-step 2 keeps no POI at all, writes empty frames and still exits 0. Compute and QA still cover the full field; recorded in the raw manifest"}
+      {
+        "name": "--gpu-device",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "unit": "CUDA device index",
+        "semantics": "CUDA device for FFTCC, and for ICGN unless --dual-gpu is given (which runs ICGN on devices 0 and 1 whatever this value is); validated only when CUDA initializes. Scheduling only: the output bytes do not depend on it and it is not part of the resume contract (see binary.resume_contract)"
+      },
+      {
+        "name": "--subset-size",
+        "type": "integer",
+        "default": null,
+        "minimum": 3,
+        "odd": true,
+        "unit": "pixel",
+        "semantics": "subset full SIZE alias for the positional subset_radius; radius = (size - 1) / 2, so --subset-size 15 equals radius 7. Supplying both is rejected; output is byte-identical either way Also accepts rectangular WxH (e.g. 31x11) with odd W and H."
+      },
+      {
+        "name": "--max-iter",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "unit": "iteration",
+        "semantics": "maximum ICGN iterations per POI"
+      },
+      {
+        "name": "--conv-threshold",
+        "type": "number",
+        "default": 0.001,
+        "exclusive_minimum": 0,
+        "unit": "pixel-equivalent deformation norm",
+        "semantics": "ICGN convergence threshold; 0.001 matches the CPU reference"
+      },
+      {
+        "name": "--threads",
+        "type": "integer",
+        "default": "max(1, omp_get_num_procs()-1)",
+        "minimum": 1,
+        "unit": "host thread",
+        "semantics": "OpenMP host-side thread count. Scheduling only: the output bytes do not depend on it and it is not part of the resume contract (see binary.resume_contract)"
+      },
+      {
+        "name": "--line",
+        "type": "string",
+        "format": "y1,y2,...",
+        "default": [],
+        "unit": "pixel",
+        "repeatable": true,
+        "minimum_items": 1,
+        "semantics": "values append across repeated flags; non-negative y inside binary subset margin are used, margin violations warn and skip"
+      },
+      {
+        "name": "--dual-gpu",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "semantics": "split the ICGN POIs across CUDA devices 0 and 1; FFTCC stays on --gpu-device"
+      },
+      {
+        "name": "--durability",
+        "type": "string",
+        "default": "rename",
+        "choices": [
+          "rename",
+          "fsync"
+        ],
+        "unit": null,
+        "semantics": "publication durability policy. rename publishes every file through a private temporary plus atomic rename/link with zero fsync per frame and takes one constant barrier over ledger and manifests when a multi-frame job completes; fsync additionally forces every payload, ledger record and directory to the device (about 4 fsync per frame). Both are crash-consistent; neither changes output bytes and neither enters the resume contract"
+      },
+      {
+        "name": "--repair",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "on resume, move damaged tracked frames (truncated, same-size corruption, missing or invalid intent, unparsable manifest, damaged completion/manifest records) into .opencorr-state/quarantine/<timestamp>/ and regenerate them by replay. Crash temporaries are archived on every resume, with or without this flag. I/O faults (a metadata file that is missing, unopenable or unreadable) are reported with their errno and exit 1 instead of being repaired. Changed inputs/parameters/binary, reordered or shortened target lists, unknown files and output symlinks stay rejected"
+      },
+      {
+        "name": "--no-repair",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "sets": {
+          "repair": false
+        },
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "explicitly keep the default hard rejection of damaged tracked frames"
+      },
+      {
+        "name": "--quiet",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "semantics": "drop the per-frame progress lines from stderr (the [n/N] line and the [BASELINE], [FALLBACK] and [POI-FALLBACK] lines); the run header, warnings, errors, the closing totals and the stdout status line stay. Presentation only: it changes no output byte and is not part of the resume contract. No effect in single-frame mode, which prints no per-frame lines. Without it stderr is unchanged. Available in binaries whose --version prints a version= line (built from 2026-10-05 on)"
+      },
+      {
+        "name": "--skip-fftcc",
+        "type": "boolean",
+        "default": true,
+        "unit": null,
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "reuse previous-frame displacement seeds and skip FFTCC after the first target when quality permits"
+      },
+      {
+        "name": "--no-skip-fftcc",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "sets": {
+          "skip_fftcc": false
+        },
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "force FFTCC initialization on every target frame"
+      },
+      {
+        "name": "--poi-fallback",
+        "type": "boolean",
+        "default": true,
+        "unit": null,
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "repair bad POIs only on the multi-frame skip-FFTCC path; accepted but has no effect in single-frame mode"
+      },
+      {
+        "name": "--no-poi-fallback",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "sets": {
+          "poi_fallback": false
+        },
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "disable POI-level repair on the multi-frame skip-FFTCC path"
+      },
+      {
+        "name": "--temporal-extrapolation",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "opt in to two-frame temporal displacement extrapolation; single-frame parsing accepts it but no temporal history exists"
+      },
+      {
+        "name": "--no-temporal-extrapolation",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "sets": {
+          "temporal_extrapolation": false
+        },
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "explicitly retain previous-frame (zero-order) temporal seeds"
+      },
+      {
+        "name": "--output-format",
+        "type": "string",
+        "default": "csv",
+        "choices": [
+          "csv",
+          "raw",
+          "binary",
+          "raw-pack"
+        ],
+        "unit": null,
+        "semantics": "select CSV or 36-byte raw records; binary is accepted as an alias for raw raw-pack writes a single page-aligned frames.ocraw container (28 B/POI per frame + one shared int32 x,y grid table) plus manifest.opencorr-raw-pack.json."
+      },
+      {
+        "name": "--kernel",
+        "type": "string",
+        "default": "warp",
+        "choices": [
+          "legacy",
+          "warp"
+        ],
+        "unit": null,
+        "semantics": "select the ICGN iteration kernel: warp-per-POI (default since 2026-09-02) or legacy block-per-POI (pre-2026-09 production baseline, kept as byte-identical A/B reference)"
+      },
+      {
+        "name": "--fftcc",
+        "type": "string",
+        "default": "gpu",
+        "choices": [
+          "cpu",
+          "gpu"
+        ],
+        "unit": null,
+        "semantics": "select the FFTCC initial-guess backend: gpu = batched cuFFT (default in CUDA builds, no FFTW linkage), cpu = legacy FFTW path (requires an OPENCORR_GPU_MVP_WITH_FFTW=ON build; non-CUDA builds default to cpu)"
+      },
+      {
+        "name": "--input-depth",
+        "type": "string",
+        "default": "8",
+        "choices": [
+          "8",
+          "12",
+          "16",
+          "auto"
+        ],
+        "unit": "bit",
+        "semantics": "select legacy 8-bit loading, explicit high-bit loading, or runtime inference"
+      },
+      {
+        "name": "--input-align",
+        "type": "string",
+        "default": "auto",
+        "choices": [
+          "right",
+          "left",
+          "auto"
+        ],
+        "unit": null,
+        "constraint": "right/left are legal only when input-depth=12; default auto is legal for other depths",
+        "semantics": "interpret 12-bit values inside a uint16 container; left divides stored values by 16"
+      },
+      {
+        "name": "--input-normalize",
+        "type": "string",
+        "default": "none",
+        "choices": [
+          "none",
+          "to-8",
+          "to-16",
+          "unit"
+        ],
+        "unit": null,
+        "semantics": "apply optional linear grayscale scaling before correlation"
+      },
+      {
+        "name": "--diagnostics",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "semantics": "write per-frame iteration/convergence/status diagnostics through a bounded background writer; publication failures fail the job"
+      },
+      {
+        "name": "--diagnostics-dir",
+        "type": "path",
+        "default": "",
+        "unit": null,
+        "semantics": "empty internal default while diagnostics is disabled; a supplied path also enables diagnostics"
+      },
+      {
+        "name": "--binary-output",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "alias_for": "--output-format raw",
+        "semantics": "legacy flag selecting raw binary output"
+      },
+      {
+        "name": "--preload",
+        "type": "boolean",
+        "default": true,
+        "unit": null,
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "preload target images on a host worker during multi-frame execution. Scheduling only, not part of the resume contract"
+      },
+      {
+        "name": "--no-preload",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "sets": {
+          "preload": false
+        },
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "load target images synchronously in the multi-frame loop. Scheduling only, not part of the resume contract"
+      },
+      {
+        "name": "--decode-threads",
+        "type": "integer",
+        "default": 1,
+        "minimum": 1,
+        "unit": "decode worker thread",
+        "applies_to": [
+          "multi_frame"
+        ],
+        "semantics": "image decode worker count for the multi-frame preloader; up to N frames are in flight, delivered in frame order, and decoded bytes are identical for any count. Scheduling only, not part of the resume contract"
+      },
+      {
+        "name": "--output-roi",
+        "type": "string",
+        "default": null,
+        "format": "x1,y1,x2,y2",
+        "unit": "pixel",
+        "semantics": "write-side output crop: keep only POIs whose integer coordinates fall in the inclusive rectangle; compute and QA still cover the full field; recorded in the raw manifest"
+      },
+      {
+        "name": "--output-step",
+        "type": "integer",
+        "default": 1,
+        "minimum": 1,
+        "unit": "grid point",
+        "semantics": "write-side output subsampling: keep only POIs whose x and y are both multiples of N. This is not every N-th grid point (the usage text of binaries built before 2026-10-05 says it is): the grid starts at margin = radius + 2, so for example radius 7 with grid spacing 2 and --output-step 2 keeps no POI at all, writes empty frames and still exits 0. Compute and QA still cover the full field; recorded in the raw manifest"
+      },
+      {
+        "name": "--compute-roi",
+        "type": "string",
+        "default": null,
+        "unit": "pixel",
+        "semantics": "Optional active compute ROI x0,x1,y0,y1 (inclusive pixel bounds, 0 <= x0 <= x1 and 0 <= y0 <= y1). Restricts the POI grid BEFORE FFTCC/ICGN execution; invalid bounds or --output-roi outside --compute-roi exit 2."
+      },
+      {
+        "name": "--mask",
+        "type": "path",
+        "default": null,
+        "unit": null,
+        "semantics": "Optional 8-bit single-channel grayscale mask image matching reference dimensions (nonzero = valid domain). Invalid path, dimensions, or channel count exit 2."
+      },
+      {
+        "name": "--mask-policy",
+        "type": "string",
+        "default": "subset",
+        "choices": [
+          "subset",
+          "center"
+        ],
+        "unit": null,
+        "semantics": "How --mask filters candidate POIs: subset (default) requires every pixel inside the (2r+1)x(2r+1) subset to be nonzero (O(1) 2D integral-image test); center checks only the POI center pixel."
+      },
+      {
+        "name": "--poi-fallback-backoff",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "semantics": "Opt-in exponential backoff for persistent failed POIs under --poi-fallback: 3-frame grace window followed by 4->8->16 frame cooldowns; disabled by default to preserve legacy anchor bit-identity."
+      },
+      {
+        "name": "--no-poi-fallback-backoff",
+        "type": "boolean",
+        "default": true,
+        "unit": null,
+        "semantics": "Disable --poi-fallback-backoff (default)."
+      },
+      {
+        "name": "--subset-radius",
+        "type": "string",
+        "default": null,
+        "unit": "pixel",
+        "semantics": "Subset RADIUS in pixels: scalar R (square) or Rx,Ry (rectangular), replacing the positional subset_radius. Supplying both --subset-radius and --subset-size or a positional radius exits 2."
+      },
+      {
+        "name": "--interp",
+        "type": "string",
+        "default": "auto",
+        "choices": [
+          "auto",
+          "lut",
+          "onthefly"
+        ],
+        "unit": null,
+        "semantics": "Cubic B-spline target interpolation mode: auto selects lut when image area <= 4,194,304 px (2048x2048) and onthefly above that threshold; lut precomputes the 16-float/px coefficient table; onthefly evaluates bicubic interpolation directly from texture/global memory."
+      },
+      {
+        "name": "--uncertainty",
+        "type": "boolean",
+        "default": false,
+        "unit": null,
+        "semantics": "Compute per-POI Cramér-Rao displacement uncertainty (sigma_u, sigma_v, sigma_uy, cov_u_uy) for first-order ICGN (shape-order 1 only). Writes 13-column CSV or 44-byte raw-pack Schema 1; combining with --shape-order 2 or --output-format raw exits 2."
+      },
+      {
+        "name": "--shape-order",
+        "type": "integer",
+        "default": 1,
+        "choices": [
+          1,
+          2
+        ],
+        "unit": null,
+        "semantics": "IC-GN warp shape-function order: 1 = 6-parameter affine ICGN2D1 (default); 2 = 12-parameter quadratic ICGN2D2 writing 15-column CSV or 52-byte raw-pack Schema 2 (combining with --output-format raw or --uncertainty exits 2)."
+      }
     ],
     "process_output": {
       "stdout": "every computing invocation (single-frame and multi-frame, successful or not, including a command line that was rejected) ends with exactly one JSON line, the status line. --version, --help and --verify-only print their own answer instead and no status line. A process that is killed or crashes prints none, so a missing status line means the run did not end by itself. The line is written even when the reader has closed the pipe (no SIGPIPE death). One exception: when stdout is non-blocking and has no room (a full pipe whose reader is busy) the binary waits up to 5 s in total for room; if the reader makes none, the line is missing or cut short although the run ended by itself with its normal exit code",
       "status_line_schema": "fasticgn.run-status/1",
-      "status_line_fields": ["schema", "status", "exit_code", "error", "mode", "frames_total", "frames_processed", "frames_skipped", "output_dir", "output_path", "output_format", "elapsed_sec", "tool", "version", "git_hash", "git_dirty", "build_date", "backend", "totals", "warning_count", "warnings"],
+      "status_line_fields": [
+        "schema",
+        "status",
+        "exit_code",
+        "error",
+        "mode",
+        "frames_total",
+        "frames_processed",
+        "frames_skipped",
+        "output_dir",
+        "output_path",
+        "output_format",
+        "elapsed_sec",
+        "tool",
+        "version",
+        "git_hash",
+        "git_dirty",
+        "build_date",
+        "backend",
+        "totals",
+        "warning_count",
+        "warnings"
+      ],
       "status_line_semantics": "status is ok exactly when exit_code is 0, otherwise error. error is the text of the first 'Error:' line (null on success). mode is single-frame, multi-frame, or null when the command line was rejected before a mode was chosen. frames_total counts the targets requested; frames_processed those computed by this invocation (a resume replays from frame 1, so it counts every frame again); frames_skipped those left alone because the directory verified as a complete run (frames_processed is then 0). output_dir is absolute; output_path exists only in single-frame mode; output_format is csv or raw. The line is strict UTF-8: single-frame mode accepts an output path that is not valid UTF-8 and writes the file there, but output_dir and output_path then show each undecodable byte as U+FFFD and no longer locate the file (multi-frame mode rejects such paths at startup). elapsed_sec is the wall time of the whole process. git_dirty is true, false or null. totals (multi-frame runs that computed and succeeded) holds skip_fftcc_frames, fallback_frames, poi_fallback_frames, poi_fallback_pois, poi_fallback_recovered, temporal_seed_frames, temporal_seed_pois and resumed_from_existing_files. warnings holds the text of the first 20 'Warning:' lines, warning_count their total",
       "stderr": "the run header, one progress line per frame plus [BASELINE], [FALLBACK] and [POI-FALLBACK] lines, warnings, errors and the closing totals. --quiet drops only the per-frame lines. The pipeline keeps the whole stream as events[].binary_stderr_log and discards the binary's stdout",
       "availability": "binaries whose --version prints a version= line (built from 2026-10-05 on); earlier ones print nothing on stdout except for --version",
@@ -420,15 +1017,69 @@
       "availability": "COD mode: intermediate files in <output-dir>/_frames_<event>/, deleted after a successful aggregation unless --keep-frames. Full-field mode: the product, always kept in <output-dir>/<event>/ (with --output-format raw they are .bin files described by raw_manifest instead).",
       "file_naming": "frame_NNNNNN.csv where NNNNNN is the zero-padded frame number the pipeline assigned to the target image (see cod_csv frame); the reference image has no file",
       "columns": [
-        {"index": 0, "name": "x", "type": "integer", "unit": "pixel", "meaning": "POI center x: reference-image column, increasing to the right"},
-        {"index": 1, "name": "y", "type": "integer", "unit": "pixel", "meaning": "POI center y: reference-image row, increasing downward"},
-        {"index": 2, "name": "u", "type": "number", "unit": "pixel", "meaning": "x displacement from the reference image (+x right)"},
-        {"index": 3, "name": "v", "type": "number", "unit": "pixel", "meaning": "y displacement from the reference image (+y down)"},
-        {"index": 4, "name": "zncc", "type": "number", "unit": "dimensionless", "meaning": "quality/status; zncc<0 is not a valid displacement row"},
-        {"index": 5, "name": "uy", "type": "number", "unit": "px/px", "meaning": "du/dy used by fill-boundary"},
-        {"index": 6, "name": "vy", "type": "number", "unit": "px/px", "meaning": "dv/dy"},
-        {"index": 7, "name": "ux", "type": "number", "unit": "px/px", "meaning": "du/dx"},
-        {"index": 8, "name": "vx", "type": "number", "unit": "px/px", "meaning": "dv/dx"}
+        {
+          "index": 0,
+          "name": "x",
+          "type": "integer",
+          "unit": "pixel",
+          "meaning": "POI center x: reference-image column, increasing to the right"
+        },
+        {
+          "index": 1,
+          "name": "y",
+          "type": "integer",
+          "unit": "pixel",
+          "meaning": "POI center y: reference-image row, increasing downward"
+        },
+        {
+          "index": 2,
+          "name": "u",
+          "type": "number",
+          "unit": "pixel",
+          "meaning": "x displacement from the reference image (+x right)"
+        },
+        {
+          "index": 3,
+          "name": "v",
+          "type": "number",
+          "unit": "pixel",
+          "meaning": "y displacement from the reference image (+y down)"
+        },
+        {
+          "index": 4,
+          "name": "zncc",
+          "type": "number",
+          "unit": "dimensionless",
+          "meaning": "quality/status; zncc<0 is not a valid displacement row"
+        },
+        {
+          "index": 5,
+          "name": "uy",
+          "type": "number",
+          "unit": "px/px",
+          "meaning": "du/dy used by fill-boundary"
+        },
+        {
+          "index": 6,
+          "name": "vy",
+          "type": "number",
+          "unit": "px/px",
+          "meaning": "dv/dy"
+        },
+        {
+          "index": 7,
+          "name": "ux",
+          "type": "number",
+          "unit": "px/px",
+          "meaning": "du/dx"
+        },
+        {
+          "index": 8,
+          "name": "vx",
+          "type": "number",
+          "unit": "px/px",
+          "meaning": "dv/dx"
+        }
       ],
       "serialization": "x/y are integers; floating columns use general format with six significant digits",
       "validity_rule": "For binary-compatible valid_ratio use finite(zncc) && zncc>=0. For displacement statistics additionally require finite(u) && finite(v).",
@@ -436,9 +1087,26 @@
     },
     "cod_csv": {
       "columns": [
-        {"index": 0, "name": "frame", "type": "integer", "meaning": "frame number of the target image as the pipeline assigned it: the first capture group of --image-pattern when it is all digits (by default the six digits before the extension), otherwise the 1-based position in sort order. It is the NNNNNN of _frames_<event>/frame_NNNNNN.csv. The reference image (the first in sort order) has no rows."},
-        {"index": 1, "name": "x_mm", "type": "number", "unit": "mm", "meaning": "x_px * cal, where x_px is the POI column in reference-image pixels. The origin is image column 0, not the --roi-cols start. Only POI columns inside --roi-cols (inclusive) appear; the column set is taken from the first frame CSV."},
-        {"index": 2, "name": "cod_um", "type": "number", "unit": "micrometre when cal is in mm/px", "meaning": "slip across the interface: the relative displacement of its two sides, i.e. the difference of the horizontal displacement u between the two lines, L0 side minus L1 side. It is not an opening displacement; the names cod_um, --cod-method and COD are historical and are kept. naive (default since 2026-10-05): 1000 * cal * (u_L0 - u_L1); fillboundary (--cod-method fillboundary; the default from 2026-07-09 to 2026-10-05): 1000 * cal * ([u_L0 + uy_L0 * (y0 - L0)] - [u_L1 + uy_L1 * (y0 - L1)]) with y0 = (L0 + L1) / 2, i.e. each line's u is extrapolated along its own uy = du/dy to the midpoint between the lines. L0 is the first --line-y value or interface_y - gauge//2, L1 the second or interface_y + gauge//2. The sign is fixed by that order and by nothing else (positive when the, possibly extrapolated, u on the L0 side exceeds the one on the L1 side, for cal > 0); the pipeline does not require L0 < L1, and reversing the order flips every sign. The method actually used is events[].cod_mode in the summary."}
+        {
+          "index": 0,
+          "name": "frame",
+          "type": "integer",
+          "meaning": "frame number of the target image as the pipeline assigned it: the first capture group of --image-pattern when it is all digits (by default the six digits before the extension), otherwise the 1-based position in sort order. It is the NNNNNN of _frames_<event>/frame_NNNNNN.csv. The reference image (the first in sort order) has no rows."
+        },
+        {
+          "index": 1,
+          "name": "x_mm",
+          "type": "number",
+          "unit": "mm",
+          "meaning": "x_px * cal, where x_px is the POI column in reference-image pixels. The origin is image column 0, not the --roi-cols start. Only POI columns inside --roi-cols (inclusive) appear; the column set is taken from the first frame CSV."
+        },
+        {
+          "index": 2,
+          "name": "cod_um",
+          "type": "number",
+          "unit": "micrometre when cal is in mm/px",
+          "meaning": "slip across the interface: the relative displacement of its two sides, i.e. the difference of the horizontal displacement u between the two lines, L0 side minus L1 side. It is not an opening displacement; the names cod_um, --cod-method and COD are historical and are kept. naive (default since 2026-10-05): 1000 * cal * (u_L0 - u_L1); fillboundary (--cod-method fillboundary; the default from 2026-07-09 to 2026-10-05): 1000 * cal * ([u_L0 + uy_L0 * (y0 - L0)] - [u_L1 + uy_L1 * (y0 - L1)]) with y0 = (L0 + L1) / 2, i.e. each line's u is extrapolated along its own uy = du/dy to the midpoint between the lines. L0 is the first --line-y value or interface_y - gauge//2, L1 the second or interface_y + gauge//2. The sign is fixed by that order and by nothing else (positive when the, possibly extrapolated, u on the L0 side exceeds the one on the L1 side, for cal > 0); the pipeline does not require L0 < L1, and reversing the order flips every sign. The method actually used is events[].cod_mode in the summary."
+        }
       ],
       "point_rule": "a (frame, x) point is written only when both lines have a valid row there (finite zncc >= 0) and the result is finite; otherwise it is omitted",
       "serialization": "x_mm and cod_um use four digits after the decimal point; non-finite COD points are omitted rather than written as NaN; rows are grouped by ascending frame, x ascending within a frame; the reference frame has no row",
@@ -454,40 +1122,198 @@
       "endianness": "little",
       "record_bytes": 36,
       "file_naming": "multi-frame: manifest.opencorr-raw.json in the output directory; single-frame: the .bin output path plus .manifest.json (out.csv becomes out.bin and out.bin.manifest.json)",
-      "top_level_fields": ["format", "endianness", "record_bytes", "ref_path", "tar_list_path", "output_dir", "subset_radius", "grid_space", "conv_threshold", "max_iteration", "durability", "engine", "input_image", "fields", "csv_field_order", "frames"],
-      "optional_top_level_fields": ["output_filter"],
-      "output_filter_fields": ["roi_enabled", "roi", "step"],
+      "top_level_fields": [
+        "format",
+        "endianness",
+        "record_bytes",
+        "ref_path",
+        "tar_list_path",
+        "output_dir",
+        "subset_radius",
+        "grid_space",
+        "conv_threshold",
+        "max_iteration",
+        "durability",
+        "engine",
+        "input_image",
+        "fields",
+        "csv_field_order",
+        "frames"
+      ],
+      "optional_top_level_fields": [
+        "output_filter"
+      ],
+      "output_filter_fields": [
+        "roi_enabled",
+        "roi",
+        "step"
+      ],
       "output_filter_semantics": "present only when --output-roi or --output-step is active; roi is present only when roi_enabled is true",
-      "engine_fields": ["implementation", "git_hash", "build_date", "version", "git_dirty", "icgn_backend", "icgn_kernel", "oob_policy", "fftcc_backend", "skip_fftcc", "poi_fallback", "temporal_extrapolation", "frame_fallback_policy", "preload", "durability", "threads", "decode_threads", "dual_gpu", "gpu_device", "cuda"],
-      "engine_cuda_fields": ["device_name", "compute_capability", "driver_version", "runtime_version"],
+      "engine_fields": [
+        "implementation",
+        "git_hash",
+        "build_date",
+        "version",
+        "git_dirty",
+        "icgn_backend",
+        "icgn_kernel",
+        "oob_policy",
+        "fftcc_backend",
+        "skip_fftcc",
+        "poi_fallback",
+        "temporal_extrapolation",
+        "frame_fallback_policy",
+        "preload",
+        "durability",
+        "threads",
+        "decode_threads",
+        "dual_gpu",
+        "gpu_device",
+        "cuda"
+      ],
+      "engine_cuda_fields": [
+        "device_name",
+        "compute_capability",
+        "driver_version",
+        "runtime_version"
+      ],
       "engine_semantics": "what actually ran, for replay and audit: solver backend and iteration kernel, out-of-bounds policy, FFTCC backend, the skip/fallback/temporal seeding policies, durability, build identity (version and git_dirty, true / false / null, since 2026-10-05: null means not built from a git checkout), host thread counts and the CUDA device. threads, decode_threads, preload and gpu_device are those of the run that wrote the manifest; they do not affect the output and a resume may use others. cuda is null in CPU-only builds, and each of its members is null when the CUDA query failed. Additive metadata only: frame payload bytes are unchanged, and the run ledger digests whatever manifest it finds, so completion records stay consistent. Manifests written before 2026-09-17 have no engine block.",
       "oob_policy_semantics": "geometric-v1: a POI whose warped target subset has any sample outside the bicubic interpolatable range is rejected with zncc = -3 (docs/output-format.md). Absent from manifests written before 2026-09-17, which predate the rule.",
       "frame_fallback_policy_semantics": "how the skip-FFTCC whole-frame fallback (skip attempt bad fraction above the first target's bad_ratio + 0.03; bad = non-finite zncc or zncc < 0.8, -3 not counted) combines its from-scratch pass (FFTCC from a zero guess, then ICGN) with the skip attempt. per-poi-merge-v1: a good skip result (finite zncc >= 0.8) is kept; a bad one is replaced only when the from-scratch zncc is finite, not -3 and at least as high (the POI-level repair rule); a -3 one only by a good from-scratch result, unlike the POI-level repair where -3 is terminal. The merged frame never has more bad POIs than the skip attempt; frame bad_ratio is the merged value. Once triggered the fallback may fire on every later frame, each time adding a full-frame FFTCC + ICGN. Absent from manifests of earlier builds, whose fallback replaced the whole skip attempt.",
       "durability_semantics": "effective --durability policy of the run that wrote the manifest; informational, it never changes frame payload bytes",
-      "input_image_fields": ["depth", "align", "normalize", "imread_flags", "reference_source_depth", "reference_source_range", "target_source_depth_mismatches", "gray_conversion"],
+      "input_image_fields": [
+        "depth",
+        "align",
+        "normalize",
+        "imread_flags",
+        "reference_source_depth",
+        "reference_source_range",
+        "target_source_depth_mismatches",
+        "gray_conversion"
+      ],
       "input_image_semantics": "depth, align, normalize and imread_flags are the requested options, not per-frame auto effective values. With the default depth 8 the image is read with IMREAD_GRAYSCALE, which reduces a 16-bit file to 8 bits before the solver sees it. reference_source_depth is the OpenCV depth of the reference file as stored (CV_8U, CV_16U, ...), read once more with IMREAD_ANYDEPTH when depth is 8, so a 16-bit source stays visible; reference_source_range is its [min, max] stored value; both are null when that read failed. target_source_depth_mismatches counts the target frames whose stored depth differs from the reference: with depth 8 the file headers are compared (TIFF, PNG, JPEG, PNM and BMP), otherwise the decoded depths. Stored depths up to 8 bits count as one grey scale (OpenCV expands them all to full-range 8-bit samples); above 8 bits the depths must be equal. A frame whose header cannot be read is not compared and not counted: another container, a Netpbm header that does not end within the first 512 bytes, a TIFF BitsPerSample that is neither SHORT nor LONG, a truncated file. The three fields are information, not part of the resume contract, and exist in manifests written by binaries whose --version prints a version= line (built from 2026-10-05 on). Those binaries also warn (stderr and status line) when a reference deeper than 8 bits is read with depth 8 and when a target differs from the reference.",
-      "frame_fields": ["tar_path", "output_name", "file", "rows", "bytes", "format_sec", "write_sec", "bad_ratio", "baseline_bad_ratio", "fallback_threshold", "fallback_used", "skip_fftcc_used", "valid_ratio", "iteration_mean", "iteration_max", "poi_fallback_count", "poi_fallback_recovered", "temporal_seed_used", "temporal_seed_count"],
-      "nullable_frame_fields": ["bad_ratio", "baseline_bad_ratio", "fallback_threshold", "fallback_used", "skip_fftcc_used", "valid_ratio", "iteration_mean", "iteration_max", "poi_fallback_count", "poi_fallback_recovered", "temporal_seed_used", "temporal_seed_count"],
+      "frame_fields": [
+        "tar_path",
+        "output_name",
+        "file",
+        "rows",
+        "bytes",
+        "format_sec",
+        "write_sec",
+        "bad_ratio",
+        "baseline_bad_ratio",
+        "fallback_threshold",
+        "fallback_used",
+        "skip_fftcc_used",
+        "valid_ratio",
+        "iteration_mean",
+        "iteration_max",
+        "poi_fallback_count",
+        "poi_fallback_recovered",
+        "temporal_seed_used",
+        "temporal_seed_count"
+      ],
+      "nullable_frame_fields": [
+        "bad_ratio",
+        "baseline_bad_ratio",
+        "fallback_threshold",
+        "fallback_used",
+        "skip_fftcc_used",
+        "valid_ratio",
+        "iteration_mean",
+        "iteration_max",
+        "poi_fallback_count",
+        "poi_fallback_recovered",
+        "temporal_seed_used",
+        "temporal_seed_count"
+      ],
       "frame_qa_semantics": "bad_ratio: fraction of all POIs whose zncc is non-finite or below 0.8, not counting zncc = -3, measured after any fallback. baseline_bad_ratio: set once, from the first target frame. fallback_threshold = baseline_bad_ratio + 0.03. fallback_used: the seeded attempt's bad ratio (printed on the [FALLBACK] stderr line, not stored) exceeded the threshold, so the whole frame was recomputed from a zero initial guess (FFTCC + ICGN) and merged with the seeded attempt per POI as engine.frame_fallback_policy describes; bad_ratio is then the merged value and never exceeds the seeded attempt's. Manifests without frame_fallback_policy come from builds whose fallback replaced the seeded attempt unconditionally. skip_fftcc_used: the frame was attempted with previous-frame seeds instead of FFTCC. poi_fallback_count / poi_fallback_recovered: POIs submitted to / recovered by the per-POI fallback. valid_ratio: fraction with finite zncc >= 0. CSV runs write no manifest; the same per-frame numbers then appear only on the binary's stderr ([FALLBACK] / [POI-FALLBACK] lines and the closing 'Frames with fallback FFTCC' totals), which the pipeline does not keep.",
       "record_layout": [
-        {"name": "x", "dtype": "int32", "offset": 0},
-        {"name": "y", "dtype": "int32", "offset": 4},
-        {"name": "u", "dtype": "float32", "offset": 8},
-        {"name": "v", "dtype": "float32", "offset": 12},
-        {"name": "ux", "dtype": "float32", "offset": 16},
-        {"name": "uy", "dtype": "float32", "offset": 20},
-        {"name": "vx", "dtype": "float32", "offset": 24},
-        {"name": "vy", "dtype": "float32", "offset": 28},
-        {"name": "zncc", "dtype": "float32", "offset": 32}
+        {
+          "name": "x",
+          "dtype": "int32",
+          "offset": 0
+        },
+        {
+          "name": "y",
+          "dtype": "int32",
+          "offset": 4
+        },
+        {
+          "name": "u",
+          "dtype": "float32",
+          "offset": 8
+        },
+        {
+          "name": "v",
+          "dtype": "float32",
+          "offset": 12
+        },
+        {
+          "name": "ux",
+          "dtype": "float32",
+          "offset": 16
+        },
+        {
+          "name": "uy",
+          "dtype": "float32",
+          "offset": 20
+        },
+        {
+          "name": "vx",
+          "dtype": "float32",
+          "offset": 24
+        },
+        {
+          "name": "vy",
+          "dtype": "float32",
+          "offset": 28
+        },
+        {
+          "name": "zncc",
+          "dtype": "float32",
+          "offset": 32
+        }
       ],
-      "csv_field_order": ["x", "y", "u", "v", "zncc", "uy", "vy", "ux", "vx"]
+      "csv_field_order": [
+        "x",
+        "y",
+        "u",
+        "v",
+        "zncc",
+        "uy",
+        "vy",
+        "ux",
+        "vx"
+      ]
     },
     "diagnostics_manifest": {
       "format": "opencorr-gpu-diagnostics-csv-v1",
-      "top_level_fields": ["format", "ref_path", "tar_list_path", "status_semantics", "durability", "engine", "columns", "frames"],
+      "top_level_fields": [
+        "format",
+        "ref_path",
+        "tar_list_path",
+        "status_semantics",
+        "durability",
+        "engine",
+        "columns",
+        "frames"
+      ],
       "engine_semantics": "identical engine block to the raw manifest",
-      "columns": ["x", "y", "iteration", "convergence", "status", "zncc"],
-      "frame_fields": ["tar_path", "output_name", "file", "rows"],
+      "columns": [
+        "x",
+        "y",
+        "iteration",
+        "convergence",
+        "status",
+        "zncc"
+      ],
+      "frame_fields": [
+        "tar_path",
+        "output_name",
+        "file",
+        "rows"
+      ],
       "status_rule": "finite zncc>=0 maps to 1; negative zncc is preserved; non-finite zncc maps to -5",
       "provenance_limitation": "the engine block records build identity (git_hash, build_date), kernel, policies and device, but the manifest does not record the subset radius, grid spacing, convergence threshold or input options; those are in the run ledger (.opencorr-state/contract.json) and, for raw runs, in the raw manifest",
       "output_filter_note": "--output-roi and --output-step do not apply to diagnostics CSV files, which always cover the full field, and this manifest carries no output_filter block"
@@ -496,7 +1322,13 @@
       "path": ".opencorr-state/ inside every multi-frame binary --output-dir (for the pipeline: <output-dir>/_frames_<event>/ in COD mode, <output-dir>/<event>/ in full-field mode); a separate --diagnostics-dir shares this ledger",
       "availability": "multi-frame runs in both CSV and raw format; single-frame mode has no ledger",
       "purpose": "integrity and resume ledger: run contract (binary/input/parameter identity), one per-file commit intent, the completion record and any quarantined files",
-      "members": ["contract.json", "contract.pending.json", "complete.json", "<32-hex>.json per output file", "quarantine/<timestamp>-<pid>/"],
+      "members": [
+        "contract.json",
+        "contract.pending.json",
+        "complete.json",
+        "<32-hex>.json per output file",
+        "quarantine/<timestamp>-<pid>/"
+      ],
       "archival_rule": "copy or move it together with the frame files; without it the frames are untracked and a later run in the same directory is rejected",
       "visibility": "hidden dot-directory; pipeline and MCP frame_*.csv / *.json globs do not match it",
       "safe_to_delete": "only when the frames are final and no resume is wanted; deleting it makes the directory unusable for resume",
@@ -504,73 +1336,449 @@
     },
     "json_summary": {
       "schema_version": 1,
-      "top_level_fields": ["schema_version", "params", "binary", "events", "global", "warnings", "warning_details", "verdict", "event_selection"],
-      "params_fields": ["photo_dir", "image_dir", "output_dir", "interface_y", "line_y", "events", "event_interface_y", "cal", "subset", "step", "output_format", "image_pattern", "image_order", "max_frames", "roi_cols", "gauge", "cod_method", "conv_threshold", "input_depth", "input_align", "input_normalize", "gpu_device", "gpu_bin", "keep_frames", "strict", "saturation_warn_fraction", "json_summary", "dry_run", "describe", "gpu_bin_source", "path_resolution_notes", "input_depth_effective", "input_align_effective", "input_normalize_effective", "field_mode"],
+      "top_level_fields": [
+        "schema_version",
+        "params",
+        "binary",
+        "events",
+        "global",
+        "warnings",
+        "warning_details",
+        "verdict",
+        "event_selection"
+      ],
+      "params_fields": [
+        "photo_dir",
+        "image_dir",
+        "output_dir",
+        "interface_y",
+        "line_y",
+        "events",
+        "event_interface_y",
+        "cal",
+        "subset",
+        "step",
+        "output_format",
+        "image_pattern",
+        "image_order",
+        "max_frames",
+        "roi_cols",
+        "gauge",
+        "cod_method",
+        "conv_threshold",
+        "input_depth",
+        "input_align",
+        "input_normalize",
+        "gpu_device",
+        "gpu_bin",
+        "keep_frames",
+        "strict",
+        "saturation_warn_fraction",
+        "json_summary",
+        "dry_run",
+        "describe",
+        "gpu_bin_source",
+        "path_resolution_notes",
+        "input_depth_effective",
+        "input_align_effective",
+        "input_normalize_effective",
+        "field_mode"
+      ],
       "params_semantics": "every argparse value as given, plus how the binary path was resolved (gpu_bin_source: argument, environment:FASTICGN_GPU_BIN, config:<file>, repository_build, legacy_lab_path or unresolved; path_resolution_notes: config-file problems and the deprecated-lab-path note, usually empty) and the effective input mode. gpu_bin is already absolute. The effective measurement lines and the rest of the geometry are in events[].geometry.",
-      "binary_fields": ["path", "git_hash", "build_date"],
-      "event_fields": ["status", "name", "field_mode", "frames", "poi_per_frame", "poi_per_frame_min", "poi_per_frame_max", "valid_ratio", "zncc_median", "cod_csv", "cod_method", "cod_mode", "field_dir", "field_dir_exists", "output_format", "input_pixel_max", "input_reference", "warnings", "input_saturated_fraction", "input_saturation", "target_frames_available", "target_frames_selected", "geometry", "cod_stats", "binary_exit_code", "binary_stderr_log", "binary_totals", "remediation", "warning_details"],
+      "binary_fields": [
+        "path",
+        "git_hash",
+        "build_date"
+      ],
+      "event_fields": [
+        "status",
+        "name",
+        "field_mode",
+        "frames",
+        "poi_per_frame",
+        "poi_per_frame_min",
+        "poi_per_frame_max",
+        "valid_ratio",
+        "zncc_median",
+        "cod_csv",
+        "cod_method",
+        "cod_mode",
+        "field_dir",
+        "field_dir_exists",
+        "output_format",
+        "input_pixel_max",
+        "input_reference",
+        "warnings",
+        "input_saturated_fraction",
+        "input_saturation",
+        "target_frames_available",
+        "target_frames_selected",
+        "geometry",
+        "cod_stats",
+        "binary_exit_code",
+        "binary_stderr_log",
+        "binary_totals",
+        "remediation",
+        "warning_details"
+      ],
       "status_semantics": "ok or fail for that event, decided by severity: fail when the event could not produce its result or any of its warnings has severity fail. Read it for every event: without --strict a campaign exits 0 even when events failed, and a single event whose COD came out empty (cod_empty) still exits 0 as it always did.",
       "cod_csv_semantics": "path of the COD CSV this run wrote, filled only when the event's status is ok; null in full-field mode and for every failed event. A file found at the target path of a failed event is reported as stale_cod_csv when this run did not write it; an empty COD (cod_empty) is still written as a header-only file, as before, and named in that warning.",
       "field_dir_semantics": "the event's frame directory (full-field mode: the frame payloads; COD mode: _frames_<event>), as in 638ad18 whether or not it still exists; field_dir_exists says whether it does. COD mode deletes it once the COD CSV is published, an empty COD included, unless --keep-frames (or, for an empty COD, --strict), so it usually no longer exists there; events whose binary, aggregation or COD CSV publication failed keep it (after a publication failure a re-run with the same parameters resumes from these frames, while the binary refuses the directory for other parameters). MCP results null a field_dir that does not exist (mcp.results.nulled_paths).",
       "cod_mode_semantics": "the aggregation that actually produced cod_csv: naive (the default since 2026-10-05) or fillboundary, null in full-field mode; cod_method is the requested method and cod_mode the one used, and they are always equal in COD mode. Under fillboundary a frame CSV without the uy column fails with cod_uy_column_missing instead of silently degrading fill-boundary to naive.",
       "field_mode_semantics": "cod when --interface-y/--line-y selected COD post-processing, full_field otherwise",
-      "input_reference_fields": ["source_depth", "source_min", "source_max", "effective_depth", "effective_align", "output_depth", "output_min", "output_max", "scale", "scope"],
+      "input_reference_fields": [
+        "source_depth",
+        "source_min",
+        "source_max",
+        "effective_depth",
+        "effective_align",
+        "output_depth",
+        "output_min",
+        "output_max",
+        "scale",
+        "scope"
+      ],
       "input_saturated_fraction_semantics": "fraction of the whole reference frame's pixels equal to 255 at effective depth 8 (Pillow grayscale conversion; the binary's OpenCV conversion can differ by one grey level), null at other depths or without --json-summary; it grades input_8bit_max_255 in full-field mode only (COD mode grades the measurement-line bands, input_saturation)",
-      "input_saturation_fields": ["basis", "value", "threshold", "frame_fraction", "severity", "container_bit_depth", "lines"],
-      "input_saturation_line_fields": ["label", "y", "band_rows", "band_cols", "band_fraction", "subsets", "subsets_with_saturation", "subsets_over_10pct"],
+      "input_saturation_fields": [
+        "basis",
+        "value",
+        "threshold",
+        "frame_fraction",
+        "severity",
+        "container_bit_depth",
+        "lines"
+      ],
+      "input_saturation_line_fields": [
+        "label",
+        "y",
+        "band_rows",
+        "band_cols",
+        "band_fraction",
+        "subsets",
+        "subsets_with_saturation",
+        "subsets_over_10pct"
+      ],
       "input_saturation_semantics": "added 2026-10-04: what input_8bit_max_255 is graded on, measured on the reference frame at effective depth 8 (null at other depths, when the reference cannot be read, or without --json-summary). basis is line_bands in COD mode and frame in full-field mode; value is the graded fraction (line_bands: the largest band_fraction, null when no line has a band; frame: the whole frame) and threshold the --saturation-warn-fraction it is compared with; frame_fraction = input_saturated_fraction; severity is the level input_8bit_max_255 gets (info when value <= threshold and the file is an 8-bit container, warn above it, when value is null, or whenever container_bit_depth > 8), null when no reference pixel is 255 and the warning is not raised. lines (COD mode, one entry per measurement line in L0, L1 order; empty in full-field mode): y is the line as passed to the binary; band_rows [y - r, y + r] and band_cols ([x0 - r, x1 + r] for --roi-cols x0,x1, else the binary's first and last POI column on the line +/- r), inclusive and clipped to the image, bound the band, the pixels of the line's subsets that enter the COD aggregation; band_fraction is the fraction of those pixels at 255; subsets is the number of those subsets (POI columns inside --roi-cols); subsets_with_saturation and subsets_over_10pct are the fractions of them holding at least one pixel at 255 and more than 10 % of their (2r + 1)^2 pixels at 255. A line the binary skips (inside its margin) or an --roi-cols without a POI column gives subsets 0 and nulls. r, the lines, the step and --roi-cols are the run's effective values (events[].geometry). The dry-run reports the same object per event (outputs.dry_run.input_saturation_semantics).",
       "target_frames_semantics": "target_frames_available: target images found after the reference; target_frames_selected: how many were run (smaller only with --max-frames)",
-      "geometry_fields": ["subset_size", "subset_radius", "step", "line_ys", "line_source", "line_separation_px", "gauge_mm", "extrapolation_target_y", "extrapolation_px", "roi_cols", "interface_y", "interface_y_source", "interface_y_overrides"],
+      "geometry_fields": [
+        "subset_size",
+        "subset_radius",
+        "step",
+        "line_ys",
+        "line_source",
+        "line_separation_px",
+        "gauge_mm",
+        "extrapolation_target_y",
+        "extrapolation_px",
+        "roi_cols",
+        "interface_y",
+        "interface_y_source",
+        "interface_y_overrides"
+      ],
       "geometry_semantics": "the geometry actually used: subset_radius = (subset_size - 1) // 2; line_ys = [L0, L1] as passed to the binary (line_source interface_y or line_y), null in full-field mode; line_separation_px = |L1 - L0|; gauge_mm = line_separation_px * cal; extrapolation_target_y = (L0 + L1) / 2 and extrapolation_px = [y0 - L0, y0 - L1] for fillboundary, null for naive (the default since 2026-10-05); roi_cols = the parsed --roi-cols; interface_y = the interface row this event's lines come from (L0 = interface_y - gauge//2), interface_y_source = interface_y (the --interface-y default) or event_interface_y (an --event-interface-y option), interface_y_overrides = the matching --event-interface-y options as given ([] for the default); all three null with --line-y or in full-field mode (added 2026-10-05)",
-      "cod_stats_fields": ["rows", "frames", "frames_with_points", "frames_without_points", "x_points", "line_rows", "line_rows_present", "all_zero", "max_um", "max_frame", "max_x_px", "max_x_mm", "min_um", "min_frame", "min_x_px", "min_x_mm", "abs_p95_um", "naive_at_max_um", "naive_at_min_um", "unreadable_frames"],
+      "cod_stats_fields": [
+        "rows",
+        "frames",
+        "frames_with_points",
+        "frames_without_points",
+        "x_points",
+        "line_rows",
+        "line_rows_present",
+        "all_zero",
+        "max_um",
+        "max_frame",
+        "max_x_px",
+        "max_x_mm",
+        "min_um",
+        "min_frame",
+        "min_x_px",
+        "min_x_mm",
+        "abs_p95_um",
+        "naive_at_max_um",
+        "naive_at_min_um",
+        "unreadable_frames"
+      ],
       "cod_stats_semantics": "COD mode only (null otherwise, or when no aggregation ran), read from the aggregated values without recomputing them: rows = data rows written to the COD CSV; frames / frames_with_points / frames_without_points count target frames; x_points = POI columns inside --roi-cols; line_rows = rows found at y = L0 and y = L1 in all frame CSVs (any zncc), line_rows_present whether each is non-zero; all_zero = every written cod_um is 0.0000; max/min = the largest and smallest written cod_um (micrometre, 4 decimals) with their frame, column (px) and x_mm; abs_p95_um = 95th percentile of |cod_um|; naive_at_max_um / naive_at_min_um = 1000 * cal * (u_L0 - u_L1) at the same (frame, x), filled only under fillboundary and null under naive (the default since 2026-10-05), where max_um and min_um are themselves naive values (docs/quality-checks.md section 6); unreadable_frames = frame CSVs the aggregation could not parse (their columns stay empty)",
       "binary_stderr_log_semantics": "path of the binary's complete stderr for this event, written next to the frame directory as <output-dir>/<frame directory name>.binary.log (not inside it, because the binary rejects files it did not write when it resumes a directory); the first lines record the command and the exit code. null when it could not be written",
-      "binary_totals_fields": ["processed_frames", "skipped_frames", "frames_with_skipped_fftcc", "frames_with_fallback_fftcc", "frames_with_poi_fallback", "pois_submitted_to_poi_fallback", "pois_recovered_by_poi_fallback", "frames_with_temporal_seed", "pois_seeded_by_temporal_extrapolation", "resume_verified_files", "verified_complete_run"],
+      "binary_totals_fields": [
+        "processed_frames",
+        "skipped_frames",
+        "frames_with_skipped_fftcc",
+        "frames_with_fallback_fftcc",
+        "frames_with_poi_fallback",
+        "pois_submitted_to_poi_fallback",
+        "pois_recovered_by_poi_fallback",
+        "frames_with_temporal_seed",
+        "pois_seeded_by_temporal_extrapolation",
+        "resume_verified_files",
+        "verified_complete_run"
+      ],
       "binary_totals_semantics": "the end-of-run counters the multi-frame binary prints on stderr, parsed when present (CSV runs write no manifest, so this is where whole-frame fallback counts appear); keys the binary did not print are absent, and the whole field is null when none was found",
       "binary_exit_code_semantics": "exit code of the binary for this event, null when it never ran",
       "remediation_semantics": "one actionable sentence for a binary failure that matched a known rejection (resume rejected, duplicate output name, untracked or ledger-less frame directory, locked directory, invalid GPU device, no POI, damaged frame, non-UTF-8 path, unreadable image, size mismatch, GPU out of memory), otherwise generic advice; null when the binary succeeded",
-      "warning_details_fields": ["code", "severity", "detail"],
+      "warning_details_fields": [
+        "code",
+        "severity",
+        "detail"
+      ],
       "warning_details_semantics": "every entry, the info ones included, with its code, severity (info, warn or fail as applied in this run; with --strict, codes listed under strict_severity fail) and full detail (the text after the first ':' or null), in the order found; it is the list the verdict is computed from. The warnings list next to it keeps the 638ad18 meaning: only the warn and fail entries, for codes 638ad18 already emitted in exactly its text (input_8bit_max_255: possible saturation_or_high_bit_truncation, the bare gpu_cli_failed, ...), for newer codes 'code: detail'. Top-level warning_details may also hold the --strict pre-check's warnings and notes, each with stage 'strict_precheck' and, when per event, 'event' (dry-run codes, outputs.dry_run); the warn-level ones also appear in the top-level warnings as 'code: message [event X]'.",
-      "global_fields": ["wall_time_s", "events_ok", "events_failed"],
-      "event_selection_fields": ["events_argument", "patterns", "events_discovered", "events_selected", "events_excluded", "excluded_events", "interface_y_default", "interface_y_overrides"],
+      "global_fields": [
+        "wall_time_s",
+        "events_ok",
+        "events_failed"
+      ],
+      "event_selection_fields": [
+        "events_argument",
+        "patterns",
+        "events_discovered",
+        "events_selected",
+        "events_excluded",
+        "excluded_events",
+        "interface_y_default",
+        "interface_y_overrides"
+      ],
       "event_selection_semantics": "campaign only, null for a single event (and absent from failure summaries): events_argument = --events as given (null: every event), patterns = its items, events_discovered = subdirectories with a recognized image, events_selected / events_excluded = how many --events keeps / leaves out, excluded_events = their names, interface_y_default = --interface-y (null with --line-y or in full-field mode), interface_y_overrides = one object per --event-interface-y option: argument, pattern, interface_y, events (the selected events it applies to). The dry-run has the same object (added 2026-10-05)",
-      "verdict_choices": ["ok", "warn", "fail"],
+      "verdict_choices": [
+        "ok",
+        "warn",
+        "fail"
+      ],
       "verdict_rule": "computed from warning_details: fail if any event failed or any entry has severity fail (pipeline_error); otherwise warn if any entry, top-level or per event, has severity warn; otherwise ok. info entries never change the verdict and never appear in the warnings lists, so warnings is empty under ok. The top-level lists carry binary, provenance, argument and --strict pre-check entries only, so they can be empty while the verdict is warn: always read events[].warnings (or warning_details).",
       "warnings_location": "events[].warnings for per-event codes, top-level warnings for binary, provenance and argument codes; both exist only when --json-summary is given (the console prints warn and fail reasons either way)",
       "warning_vocabulary": [
-        {"code": "insufficient_images", "where": "event", "severity": "fail", "meaning": "the event directory has fewer than 2 recognized images (with --json-summary a campaign reports such an event instead of skipping it)", "action": "check the directory and --image-pattern"},
-        {"code": "gpu_cli_failed", "where": "event", "severity": "fail", "meaning": "the binary exited non-zero. The warnings list carries the bare code, as in 638ad18; the warning_details detail is 'exit=<code>' plus the binary's first 'Error:' line. The frame directory is kept, the full stderr is in binary_stderr_log and remediation says what to do", "action": "follow remediation; 'resume rejected' means the output directory holds a different earlier run, so use a new --output-dir"},
-        {"code": "cod_uy_column_missing", "where": "event", "severity": "fail", "meaning": "--cod-method fillboundary needs the 9-column frame CSV and found fewer columns", "action": "use a binary that writes 9 columns, or drop --cod-method fillboundary (the default naive needs no uy column)"},
-        {"code": "cod_aggregation_failed", "where": "event", "severity": "fail", "meaning": "COD mode found no frame CSV to aggregate", "action": "inspect the frame directory and the binary output"},
-        {"code": "cod_empty", "where": "event", "severity": "fail", "meaning": "the COD CSV has a header and no data row (a line outside the image or inside the binary margin, a reversed --roi-cols, or no point valid on both lines); the header-only file is still written; the frame CSVs are deleted as after any aggregation (kept with --keep-frames or --strict)", "action": "run --dry-run with the same arguments; check --interface-y/--gauge/--line-y/--roi-cols against the image"},
-        {"code": "cod_line_missing", "where": "event", "severity": "fail", "meaning": "a measurement line has no row in any frame CSV; the binary skipped it (see binary_warning)", "action": "move the line out of the binary margin (subset radius + 2 px from the image edge)"},
-        {"code": "pipeline_exception", "where": "event", "severity": "fail", "meaning": "an unexpected exception inside the event (recorded only with --json-summary; without it the exception aborts the run)", "action": "read the message; report it with the full command"},
-        {"code": "cod_all_zero", "where": "event", "severity": "warn", "strict_severity": "fail", "meaning": "every written cod_um is 0.0000: both lines on one row (--gauge 0 or 1, equal --line-y values), --cal 0, or no motion at 4-decimal precision", "action": "check the line geometry in events[].geometry"},
-        {"code": "cod_frames_without_points", "where": "event", "severity": "warn", "meaning": "some target frames have no COD point at all", "action": "inspect those frames (valid_ratio, binary_totals, the binary stderr log)"},
-        {"code": "binary_warning", "where": "event", "severity": "warn", "meaning": "a 'Warning:' line the binary printed on a successful run (for example a measurement line skipped for being too close to the edge); at most five, then a count", "action": "read the warning; the full stderr is in binary_stderr_log"},
-        {"code": "stale_cod_csv", "where": "event", "severity": "warn", "meaning": "the event failed and a COD CSV at its target path was not written by this run; events[].cod_csv is null", "action": "do not use that file as this run's result; use a new --output-dir"},
-        {"code": "cod_csv_replaced", "where": "event", "severity": "warn", "meaning": "the run replaced a COD CSV that existed before it started (for example two single-event runs into one --output-dir both write cod_result.csv)", "action": "use a new --output-dir per run; earlier summaries may now name a file with different content"},
-        {"code": "duplicate_frame_number", "where": "event", "severity": "warn", "strict_severity": "fail", "meaning": "two or more target images share a frame number, so the binary rejects the duplicate output names (the event fails with gpu_cli_failed)", "action": "check --image-pattern and remove duplicate files such as macOS '._*' copies"},
-        {"code": "duplicate_reference_frame_number", "where": "event", "severity": "warn", "meaning": "more than one image carries the reference frame number; the first in name order is the reference and the others are not used (the run itself succeeds, also under --strict)", "action": "make sure the intended image is the reference; check --image-pattern and files such as macOS '._*' copies"},
-        {"code": "valid_ratio_below_0.95", "where": "event", "severity": "warn", "meaning": "pooled finite zncc >= 0 fraction below 0.95", "action": "look for low texture, out-of-range bands, large motion or frame fallback"},
-        {"code": "zncc_median_below_0.9", "where": "event", "severity": "warn", "meaning": "median zncc of the valid rows below 0.9", "action": "check image quality, subset size and decorrelation"},
-        {"code": "frame_stats_unavailable", "where": "event", "severity": "warn", "meaning": "no frame rows were found or parsed, so valid_ratio is null", "action": "inspect the frame files"},
-        {"code": "zncc_median_unavailable", "where": "event", "severity": "warn", "meaning": "no valid row, so zncc_median is null", "action": "treat the event as unmeasured"},
-        {"code": "input_8bit_max_255", "where": "event", "severity": "info or warn", "meaning": "the reference frame, read at effective depth 8, has at least one pixel equal to 255. As a warning its text in the warnings list is the 638ad18 one, 'input_8bit_max_255: possible saturation_or_high_bit_truncation'; the graded fraction, the threshold, the whole-frame fraction and (COD mode) each measurement line's band, band fraction and saturated-subset fractions are in the warning_details detail, and as fields in events[].input_saturation. The graded fraction is, in COD mode, the largest fraction of pixels at 255 among the measurement-line bands (the pixels of each line's subsets that enter the COD aggregation) and, in full-field mode, that of the whole frame (input_saturated_fraction). info when it is at most --saturation-warn-fraction (default 0.05) and the file is an 8-bit container; warn above it, when it is unknown (no line has a band), or when the container is deeper than 8 bits (possible high-bit truncation of a 16-bit file read as 8-bit). The dry-run forecasts the level (events[].input_saturation.severity). A heuristic, not proof", "action": "for warn: read events[].input_saturation (which line, how many of its subsets are saturated), look at those bands in the reference image (docs/quality-checks.md section 5) and check the source bit depth with --dry-run"},
-        {"code": "frame_csv_read_errors", "where": "event", "severity": "warn", "meaning": "some frame files could not be parsed and were left out of the statistics", "action": "inspect those files"},
-        {"code": "preexisting_frame_csv_detected", "where": "event", "severity": "warn", "meaning": "the frame directory already held frame files and the binary did not report verifying them (an older binary without the ledger, or a reused directory)", "action": "use a new --output-dir"},
-        {"code": "frame_count_differs_from_mode", "where": "event", "severity": "warn", "meaning": "in a campaign, this event's frame count differs from the unique most common count", "action": "check for missing or extra images"},
-        {"code": "effective_input_reference_unavailable", "where": "event", "severity": "warn", "meaning": "the binary's 'Reference input:' line was not found, so input_reference is null", "action": "check the binary version and log"},
-        {"code": "resumed_verified", "where": "event", "severity": "info", "meaning": "the frame directory held frames of a matching earlier run and the binary verified them against its ledger ('Verified complete run' or 'Resume: N verified files') instead of recomputing or mixing them", "action": "none"},
-        {"code": "max_frames_applied", "where": "event", "severity": "info", "meaning": "--max-frames limited the run to the first N of the available target frames", "action": "none; rerun without it for the whole sequence"},
-        {"code": "frame_fallback_used", "where": "event", "severity": "info", "meaning": "binary_totals.frames_with_fallback_fftcc > 0: some frames needed the whole-frame FFTCC fallback", "action": "treat valid POIs with zncc < 0.8 in those frames as suspect (docs/quality-checks.md section 7); the binary stderr log names the frames"},
-        {"code": "binary_log_unavailable", "where": "event", "severity": "info", "meaning": "the <frame directory>.binary.log file could not be opened; the binary's stderr was kept in memory only (binary_stderr_log is null) and parsed as usual", "action": "check that the output directory is writable"},
-        {"code": "pipeline_error", "where": "top-level", "severity": "fail", "meaning": "normal execution stopped before running any event (binary not found, --cal missing in COD mode, an unparsable --roi-cols, --line-y or --image-pattern, a missing input directory, no event found, an output directory that cannot be created, --strict validation failed with one entry per error, or the summary itself could not be written: summary_write_failed); events is empty and events_failed is 1", "action": "fix the reported problem; run --dry-run with the same arguments first"},
-        {"code": "argument_warning", "where": "top-level", "severity": "warn", "meaning": "without --strict, an argument the dry-run rejects but normal execution has always accepted; detail starts with the dry-run error code (for example invalid_subset_size, invalid_cal, invalid_gauge, line_y_not_distinct, roi_cols_out_of_bounds, invalid_conv_threshold, invalid_gpu_device, invalid_input_alignment, invalid_step) and says what the run did instead", "action": "fix the argument; --strict refuses such runs with exit 2"},
-        {"code": "gpu_bin_outside_checkout", "where": "top-level", "severity": "info", "meaning": "the binary came from the environment, a config file, another FASTICGN_HOME or the deprecated lab path, not from --gpu-bin or this checkout's build/ trees (normal for a lab deployment configured through the config file)", "action": "pass --gpu-bin when a specific build must be used"},
-        {"code": "binary_version_probe_failed", "where": "top-level", "severity": "warn", "meaning": "running the binary with --version failed, so provenance is missing", "action": "check the resolved binary path"},
-        {"code": "binary_git_hash_unavailable", "where": "top-level", "severity": "warn", "meaning": "--version printed no git_hash", "action": "provenance cannot be proven; rebuild from a git checkout"},
-        {"code": "binary_build_date_unavailable", "where": "top-level", "severity": "warn", "meaning": "--version printed no build_date", "action": "provenance cannot be proven"}
+        {
+          "code": "insufficient_images",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "the event directory has fewer than 2 recognized images (with --json-summary a campaign reports such an event instead of skipping it)",
+          "action": "check the directory and --image-pattern"
+        },
+        {
+          "code": "gpu_cli_failed",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "the binary exited non-zero. The warnings list carries the bare code, as in 638ad18; the warning_details detail is 'exit=<code>' plus the binary's first 'Error:' line. The frame directory is kept, the full stderr is in binary_stderr_log and remediation says what to do",
+          "action": "follow remediation; 'resume rejected' means the output directory holds a different earlier run, so use a new --output-dir"
+        },
+        {
+          "code": "cod_uy_column_missing",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "--cod-method fillboundary needs the 9-column frame CSV and found fewer columns",
+          "action": "use a binary that writes 9 columns, or drop --cod-method fillboundary (the default naive needs no uy column)"
+        },
+        {
+          "code": "cod_aggregation_failed",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "COD mode found no frame CSV to aggregate",
+          "action": "inspect the frame directory and the binary output"
+        },
+        {
+          "code": "cod_empty",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "the COD CSV has a header and no data row (a line outside the image or inside the binary margin, a reversed --roi-cols, or no point valid on both lines); the header-only file is still written; the frame CSVs are deleted as after any aggregation (kept with --keep-frames or --strict)",
+          "action": "run --dry-run with the same arguments; check --interface-y/--gauge/--line-y/--roi-cols against the image"
+        },
+        {
+          "code": "cod_line_missing",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "a measurement line has no row in any frame CSV; the binary skipped it (see binary_warning)",
+          "action": "move the line out of the binary margin (subset radius + 2 px from the image edge)"
+        },
+        {
+          "code": "pipeline_exception",
+          "where": "event",
+          "severity": "fail",
+          "meaning": "an unexpected exception inside the event (recorded only with --json-summary; without it the exception aborts the run)",
+          "action": "read the message; report it with the full command"
+        },
+        {
+          "code": "cod_all_zero",
+          "where": "event",
+          "severity": "warn",
+          "strict_severity": "fail",
+          "meaning": "every written cod_um is 0.0000: both lines on one row (--gauge 0 or 1, equal --line-y values), --cal 0, or no motion at 4-decimal precision",
+          "action": "check the line geometry in events[].geometry"
+        },
+        {
+          "code": "cod_frames_without_points",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "some target frames have no COD point at all",
+          "action": "inspect those frames (valid_ratio, binary_totals, the binary stderr log)"
+        },
+        {
+          "code": "binary_warning",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "a 'Warning:' line the binary printed on a successful run (for example a measurement line skipped for being too close to the edge); at most five, then a count",
+          "action": "read the warning; the full stderr is in binary_stderr_log"
+        },
+        {
+          "code": "stale_cod_csv",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "the event failed and a COD CSV at its target path was not written by this run; events[].cod_csv is null",
+          "action": "do not use that file as this run's result; use a new --output-dir"
+        },
+        {
+          "code": "cod_csv_replaced",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "the run replaced a COD CSV that existed before it started (for example two single-event runs into one --output-dir both write cod_result.csv)",
+          "action": "use a new --output-dir per run; earlier summaries may now name a file with different content"
+        },
+        {
+          "code": "duplicate_frame_number",
+          "where": "event",
+          "severity": "warn",
+          "strict_severity": "fail",
+          "meaning": "two or more target images share a frame number, so the binary rejects the duplicate output names (the event fails with gpu_cli_failed)",
+          "action": "check --image-pattern and remove duplicate files such as macOS '._*' copies"
+        },
+        {
+          "code": "duplicate_reference_frame_number",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "more than one image carries the reference frame number; the first in name order is the reference and the others are not used (the run itself succeeds, also under --strict)",
+          "action": "make sure the intended image is the reference; check --image-pattern and files such as macOS '._*' copies"
+        },
+        {
+          "code": "valid_ratio_below_0.95",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "pooled finite zncc >= 0 fraction below 0.95",
+          "action": "look for low texture, out-of-range bands, large motion or frame fallback"
+        },
+        {
+          "code": "zncc_median_below_0.9",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "median zncc of the valid rows below 0.9",
+          "action": "check image quality, subset size and decorrelation"
+        },
+        {
+          "code": "frame_stats_unavailable",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "no frame rows were found or parsed, so valid_ratio is null",
+          "action": "inspect the frame files"
+        },
+        {
+          "code": "zncc_median_unavailable",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "no valid row, so zncc_median is null",
+          "action": "treat the event as unmeasured"
+        },
+        {
+          "code": "input_8bit_max_255",
+          "where": "event",
+          "severity": "info or warn",
+          "meaning": "the reference frame, read at effective depth 8, has at least one pixel equal to 255. As a warning its text in the warnings list is the 638ad18 one, 'input_8bit_max_255: possible saturation_or_high_bit_truncation'; the graded fraction, the threshold, the whole-frame fraction and (COD mode) each measurement line's band, band fraction and saturated-subset fractions are in the warning_details detail, and as fields in events[].input_saturation. The graded fraction is, in COD mode, the largest fraction of pixels at 255 among the measurement-line bands (the pixels of each line's subsets that enter the COD aggregation) and, in full-field mode, that of the whole frame (input_saturated_fraction). info when it is at most --saturation-warn-fraction (default 0.05) and the file is an 8-bit container; warn above it, when it is unknown (no line has a band), or when the container is deeper than 8 bits (possible high-bit truncation of a 16-bit file read as 8-bit). The dry-run forecasts the level (events[].input_saturation.severity). A heuristic, not proof",
+          "action": "for warn: read events[].input_saturation (which line, how many of its subsets are saturated), look at those bands in the reference image (docs/quality-checks.md section 5) and check the source bit depth with --dry-run"
+        },
+        {
+          "code": "frame_csv_read_errors",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "some frame files could not be parsed and were left out of the statistics",
+          "action": "inspect those files"
+        },
+        {
+          "code": "preexisting_frame_csv_detected",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "the frame directory already held frame files and the binary did not report verifying them (an older binary without the ledger, or a reused directory)",
+          "action": "use a new --output-dir"
+        },
+        {
+          "code": "frame_count_differs_from_mode",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "in a campaign, this event's frame count differs from the unique most common count",
+          "action": "check for missing or extra images"
+        },
+        {
+          "code": "effective_input_reference_unavailable",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "the binary's 'Reference input:' line was not found, so input_reference is null",
+          "action": "check the binary version and log"
+        },
+        {
+          "code": "resumed_verified",
+          "where": "event",
+          "severity": "info",
+          "meaning": "the frame directory held frames of a matching earlier run and the binary verified them against its ledger ('Verified complete run' or 'Resume: N verified files') instead of recomputing or mixing them",
+          "action": "none"
+        },
+        {
+          "code": "max_frames_applied",
+          "where": "event",
+          "severity": "info",
+          "meaning": "--max-frames limited the run to the first N of the available target frames",
+          "action": "none; rerun without it for the whole sequence"
+        },
+        {
+          "code": "frame_fallback_used",
+          "where": "event",
+          "severity": "info",
+          "meaning": "binary_totals.frames_with_fallback_fftcc > 0: some frames needed the whole-frame FFTCC fallback",
+          "action": "treat valid POIs with zncc < 0.8 in those frames as suspect (docs/quality-checks.md section 7); the binary stderr log names the frames"
+        },
+        {
+          "code": "binary_log_unavailable",
+          "where": "event",
+          "severity": "info",
+          "meaning": "the <frame directory>.binary.log file could not be opened; the binary's stderr was kept in memory only (binary_stderr_log is null) and parsed as usual",
+          "action": "check that the output directory is writable"
+        },
+        {
+          "code": "pipeline_error",
+          "where": "top-level",
+          "severity": "fail",
+          "meaning": "normal execution stopped before running any event (binary not found, --cal missing in COD mode, an unparsable --roi-cols, --line-y or --image-pattern, a missing input directory, no event found, an output directory that cannot be created, --strict validation failed with one entry per error, or the summary itself could not be written: summary_write_failed); events is empty and events_failed is 1",
+          "action": "fix the reported problem; run --dry-run with the same arguments first"
+        },
+        {
+          "code": "argument_warning",
+          "where": "top-level",
+          "severity": "warn",
+          "meaning": "without --strict, an argument the dry-run rejects but normal execution has always accepted; detail starts with the dry-run error code (for example invalid_subset_size, invalid_cal, invalid_gauge, line_y_not_distinct, roi_cols_out_of_bounds, invalid_conv_threshold, invalid_gpu_device, invalid_input_alignment, invalid_step) and says what the run did instead",
+          "action": "fix the argument; --strict refuses such runs with exit 2"
+        },
+        {
+          "code": "gpu_bin_outside_checkout",
+          "where": "top-level",
+          "severity": "info",
+          "meaning": "the binary came from the environment, a config file, another FASTICGN_HOME or the deprecated lab path, not from --gpu-bin or this checkout's build/ trees (normal for a lab deployment configured through the config file)",
+          "action": "pass --gpu-bin when a specific build must be used"
+        },
+        {
+          "code": "binary_version_probe_failed",
+          "where": "top-level",
+          "severity": "warn",
+          "meaning": "running the binary with --version failed, so provenance is missing",
+          "action": "check the resolved binary path"
+        },
+        {
+          "code": "binary_git_hash_unavailable",
+          "where": "top-level",
+          "severity": "warn",
+          "meaning": "--version printed no git_hash",
+          "action": "provenance cannot be proven; rebuild from a git checkout"
+        },
+        {
+          "code": "binary_build_date_unavailable",
+          "where": "top-level",
+          "severity": "warn",
+          "meaning": "--version printed no build_date",
+          "action": "provenance cannot be proven"
+        }
       ],
       "warning_vocabulary_note": "codes are the stable prefixes of the warning strings (text after the first ':' is detail); every code the pipeline emits is listed here (a unit test enforces it). severity is the level in normal runs, strict_severity the level under --strict where it differs. The verdict depends on severity only (verdict_rule). info codes appear only in warning_details, never in the warnings lists.",
       "frames_semantics": "number of target/output frames; the fixed reference frame is excluded",
@@ -579,25 +1787,171 @@
     },
     "dry_run": {
       "schema_version": 1,
-      "required_top_level_fields": ["schema_version", "dry_run", "valid", "exit_code", "gpu_started", "filesystem_writes", "errors", "warnings", "notes", "events"],
-      "full_plan_additional_fields": ["input", "output_state", "resolved_params", "estimates", "known_limitations", "event_selection"],
-      "minimal_variants": ["argument_parse_error", "dry_run_exception"],
-      "event_fields": ["name", "image_dir", "images", "reference_frame", "target_frames", "target_frames_available", "target_frame_range", "first_frame", "input_recommendation", "input_saturation", "tar_list_path", "tar_entries", "binary_command", "field_dir", "cod_csv", "binary_stderr_log", "output_state", "geometry"],
+      "required_top_level_fields": [
+        "schema_version",
+        "dry_run",
+        "valid",
+        "exit_code",
+        "gpu_started",
+        "filesystem_writes",
+        "errors",
+        "warnings",
+        "notes",
+        "events"
+      ],
+      "full_plan_additional_fields": [
+        "input",
+        "output_state",
+        "resolved_params",
+        "estimates",
+        "known_limitations",
+        "event_selection"
+      ],
+      "minimal_variants": [
+        "argument_parse_error",
+        "dry_run_exception"
+      ],
+      "event_fields": [
+        "name",
+        "image_dir",
+        "images",
+        "reference_frame",
+        "target_frames",
+        "target_frames_available",
+        "target_frame_range",
+        "first_frame",
+        "input_recommendation",
+        "input_saturation",
+        "tar_list_path",
+        "tar_entries",
+        "binary_command",
+        "field_dir",
+        "cod_csv",
+        "binary_stderr_log",
+        "output_state",
+        "geometry"
+      ],
       "event_semantics": "target_frames is what the run will compute (after --max-frames), target_frames_available what was found, target_frame_range the first and last planned frame numbers. binary_command is the exact argv of the real run (relative binary paths are already absolute). binary_stderr_log is where the real run will keep the binary's stderr. geometry is the event's geometry as the summary's events[].geometry will give it (per-event lines and interface_y with --event-interface-y); resolved_params.geometry is the run-wide default. With --events only the selected events are listed; input.events_with_images counts every event found, event_selection the selected ones.",
       "input_saturation_semantics": "the object the run's summary will carry as events[].input_saturation (outputs.json_summary.input_saturation_semantics), computed from the same reference image with the same code and the same effective geometry and --saturation-warn-fraction; severity forecasts the level of input_8bit_max_255 (null: no pixel at 255, no warning). null when the reference will not be read at effective depth 8: --input-depth 12 or 16, or auto with a container deeper than 8 bits (auto reads an 8-bit file as 8-bit), or when the first frame cannot be probed. It is not a dry-run warning: the plan's warnings and notes do not change.",
-      "input_fields": ["mode", "path", "event_subdirectories", "events_with_images"],
-      "output_state_fields": ["path", "exists", "is_directory", "writable", "nearest_existing_ancestor"],
+      "input_fields": [
+        "mode",
+        "path",
+        "event_subdirectories",
+        "events_with_images"
+      ],
+      "output_state_fields": [
+        "path",
+        "exists",
+        "is_directory",
+        "writable",
+        "nearest_existing_ancestor"
+      ],
       "output_state_semantics": "the --output-dir as it is now: writable means the existing directory is writable, or, when it does not exist yet, that its nearest existing ancestor is a writable directory so it can be created",
-      "event_output_state_fields": ["frame_dir", "frame_dir_exists", "frame_dir_is_directory", "frame_dir_entries", "ledger_contract", "ledger_complete_record", "untracked_entries", "binary_expectation", "cod_csv_exists", "binary_stderr_log_exists", "ledger_targets"],
+      "event_output_state_fields": [
+        "frame_dir",
+        "frame_dir_exists",
+        "frame_dir_is_directory",
+        "frame_dir_entries",
+        "ledger_contract",
+        "ledger_complete_record",
+        "untracked_entries",
+        "binary_expectation",
+        "cod_csv_exists",
+        "binary_stderr_log_exists",
+        "ledger_targets"
+      ],
       "event_output_state_semantics": "binary_expectation, from file names only: fresh (no frame directory, an empty one, or only a tar_list.txt left by a failed run), resume_if_unchanged (a ledger contract exists and the planned targets start with its target list: the binary resumes or verifies it when binary, inputs and parameters are unchanged, and rejects the run otherwise), reject_targets_changed (the planned targets do not start with the ledger's list, for example --max-frames shortened it; ledger_targets is the recorded count), reject_untracked (entries without a ledger, which the binary rejects), fail_not_a_directory (a file occupies the frame directory path)",
       "first_frame_precision": "PNG container_bit_depth comes from IHDR (with a mode I -> 16 fallback for older Pillow versions that decode 16-bit grayscale PNG as int32; dtype and pillow_mode still describe the decoded array, and pixel values are not used to guess storage depth); a TIFF's comes from BitsPerSample when that is deeper than the decoded preview (genuine 32-bit integer TIFF remains 32). When Pillow drops the low bits of a 16-bit colour PNG or TIFF, pixel_min, pixel_max and low_4_bits_all_zero are null and input_depth 16 is recommended.",
-      "first_frame_fields": ["path", "width", "height", "pillow_mode", "dtype", "container_bit_depth", "pixel_min", "pixel_max", "low_4_bits_all_zero"],
-      "input_recommendation_fields": ["input_depth", "input_align", "suggested_args", "reason", "limitations", "auto_limitation"],
-      "issue_fields": ["code", "message", "event", "severity"],
+      "first_frame_fields": [
+        "path",
+        "width",
+        "height",
+        "pillow_mode",
+        "dtype",
+        "container_bit_depth",
+        "pixel_min",
+        "pixel_max",
+        "low_4_bits_all_zero"
+      ],
+      "input_recommendation_fields": [
+        "input_depth",
+        "input_align",
+        "suggested_args",
+        "reason",
+        "limitations",
+        "auto_limitation"
+      ],
+      "issue_fields": [
+        "code",
+        "message",
+        "event",
+        "severity"
+      ],
       "issue_semantics": "event is present for per-event issues; severity is present on warnings and notes. errors are always blocking; warnings (severity warn) need a look before running; notes (severity info) are context only. As in 638ad18, a deployment configured through the config file (no --gpu-bin) gets an empty warnings list: gpu_bin_outside_checkout, line_y_overrides_interface_y, max_frames_applied and json_summary_ignored are notes. The minimal variants (argument_parse_error, dry_run_exception) have every required_top_level_fields entry too, with empty warnings, notes and events.",
-      "error_codes": ["argument_parse_error", "dry_run_exception", "invalid_subset_size", "invalid_step", "invalid_gauge", "invalid_cal", "missing_cal", "cod_requires_csv_frames", "invalid_image_pattern", "invalid_conv_threshold", "invalid_gpu_device", "invalid_input_alignment", "gpu_binary_missing", "gpu_binary_not_executable", "gpu_binary_unresolved", "gpu_bin_legacy_lab_path", "invalid_roi_cols", "invalid_line_y", "output_dir_not_directory", "output_dir_not_writable", "input_directory_missing", "no_event_images", "no_images", "insufficient_images", "duplicate_frame_number", "input_depth_truncates_container", "image_probe_failed", "image_too_narrow_for_subset", "image_too_short_for_subset", "interface_y_out_of_bounds", "line_y_not_distinct", "line_y_out_of_bounds", "line_y_inside_binary_margin", "roi_cols_out_of_bounds", "roi_has_no_poi_columns", "frame_dir_not_directory", "frame_dir_targets_changed", "frame_dir_untracked", "invalid_events", "events_requires_photo_dir", "event_not_found", "event_pattern_no_match", "no_events_selected", "invalid_event_interface_y", "event_interface_y_requires_photo_dir", "event_interface_y_requires_interface_y", "event_interface_y_with_line_y", "event_interface_y_no_match", "event_interface_y_conflict"],
+      "error_codes": [
+        "argument_parse_error",
+        "dry_run_exception",
+        "invalid_subset_size",
+        "invalid_step",
+        "invalid_gauge",
+        "invalid_cal",
+        "missing_cal",
+        "cod_requires_csv_frames",
+        "invalid_image_pattern",
+        "invalid_conv_threshold",
+        "invalid_gpu_device",
+        "invalid_input_alignment",
+        "gpu_binary_missing",
+        "gpu_binary_not_executable",
+        "gpu_binary_unresolved",
+        "gpu_bin_legacy_lab_path",
+        "invalid_roi_cols",
+        "invalid_line_y",
+        "output_dir_not_directory",
+        "output_dir_not_writable",
+        "input_directory_missing",
+        "no_event_images",
+        "no_images",
+        "insufficient_images",
+        "duplicate_frame_number",
+        "input_depth_truncates_container",
+        "image_probe_failed",
+        "image_too_narrow_for_subset",
+        "image_too_short_for_subset",
+        "interface_y_out_of_bounds",
+        "line_y_not_distinct",
+        "line_y_out_of_bounds",
+        "line_y_inside_binary_margin",
+        "roi_cols_out_of_bounds",
+        "roi_has_no_poi_columns",
+        "frame_dir_not_directory",
+        "frame_dir_targets_changed",
+        "frame_dir_untracked",
+        "invalid_events",
+        "events_requires_photo_dir",
+        "event_not_found",
+        "event_pattern_no_match",
+        "no_events_selected",
+        "invalid_event_interface_y",
+        "event_interface_y_requires_photo_dir",
+        "event_interface_y_requires_interface_y",
+        "event_interface_y_with_line_y",
+        "event_interface_y_no_match",
+        "event_interface_y_conflict"
+      ],
       "error_code_notes": "gpu_bin_legacy_lab_path and input_depth_truncates_container occur only with --strict (the second when the first frame's container is deeper than 8 bits and the effective --input-depth is 8; its message gives the probe's recommendation). line_y_not_distinct and the ordering/negativity part of roi_cols_out_of_bounds are checked once without reading images and therefore carry no event; the image-width part of roi_cols_out_of_bounds and the line bounds are per event. duplicate_frame_number covers duplicate target numbers only (the binary rejects the output names); a duplicate of the reference number is the warning duplicate_reference_frame_number, because that run succeeds. frame_dir_targets_changed: an existing ledger records a target list the planned one does not start with. The --events / --event-interface-y codes (invalid_events through event_interface_y_conflict) carry no event except event_interface_y_conflict; normal execution refuses them with exit 2 in every mode, unlike the other argument checks.",
-      "warning_codes": ["json_summary_ignored", "event_without_images", "input_mode_differs_from_probe", "path_resolution", "gpu_bin_outside_checkout", "line_y_overrides_interface_y", "max_frames_applied", "cod_csv_exists", "frame_dir_has_ledger", "duplicate_reference_frame_number"],
+      "warning_codes": [
+        "json_summary_ignored",
+        "event_without_images",
+        "input_mode_differs_from_probe",
+        "path_resolution",
+        "gpu_bin_outside_checkout",
+        "line_y_overrides_interface_y",
+        "max_frames_applied",
+        "cod_csv_exists",
+        "frame_dir_has_ledger",
+        "duplicate_reference_frame_number"
+      ],
       "warning_code_semantics": {
         "json_summary_ignored": "info: --json-summary was given; dry-run writes its JSON to stdout instead",
         "event_without_images": "warn: a campaign subdirectory has no recognized image and will be skipped",
@@ -611,11 +1965,30 @@
         "duplicate_reference_frame_number": "warn: more than one image carries the reference frame number; the first in name order is the reference and the others are not used (the run succeeds, also under --strict)"
       },
       "not_checked": "--dry-run does not run the binary or check that --gpu-device exists, and it does not compare the binary or input fingerprints of an existing ledger (only its target list), so a plan can still be valid while the real run is rejected (resume rejected, invalid device ordinal)",
-      "resolved_params_additional_fields": ["subset_radius", "line_ys", "roi_cols_parsed", "geometry"],
-      "estimate_fields": ["rough", "basis", "mode", "target_frames", "frame_rows", "runtime_s", "runtime_s_range", "calibration", "peak_output_bytes", "retained_output_bytes"],
+      "resolved_params_additional_fields": [
+        "subset_radius",
+        "line_ys",
+        "roi_cols_parsed",
+        "geometry"
+      ],
+      "estimate_fields": [
+        "rough",
+        "basis",
+        "mode",
+        "target_frames",
+        "frame_rows",
+        "runtime_s",
+        "runtime_s_range",
+        "calibration",
+        "peak_output_bytes",
+        "retained_output_bytes"
+      ],
       "estimate_semantics": "runtime_s = start-up + frame rows x a per-row cost for the mode (cod, full_field_csv or full_field_raw; frame rows = target frames x POIs per frame), measured end to end (pipeline start-up, binary, frame parsing, aggregation and, when --json-summary is given, the summary statistics) on the date and binary in calibration; runtime_s_range multiplies it by calibration.range_factors to cover a cold page cache or a busy host. Use the upper end of runtime_s_range, not runtime_s, when you set a timeout. Byte estimates use the measured bytes per frame row of the frame format and per COD row.",
       "side_effect_contract": "No output directory, tar-list, summary file, or GPU process is created by the pipeline. stdout is the JSON result.",
-      "exit_codes": {"valid": 0, "errors_present": 2}
+      "exit_codes": {
+        "valid": 0,
+        "errors_present": 2
+      }
     }
   },
   "mcp": {
@@ -625,14 +1998,18 @@
     "transport": "stdio",
     "server_name": "FastICGN",
     "server_version": "serverInfo.version is the package version from pyproject.toml (1.2.0 on 2026-10-19), not the FastMCP version",
-    "interface_revision": 3,
-    "interface_revision_note": "revision 3 (2026-10-19): dic_describe() without arguments stopped carrying the whole mcp section and exit_codes: it returns the before-run keys of the mcp section and lists the others, which are read with section='mcp.<key>' (results.envelope names every key that left the default reply); the job model: the control key wait (false returns a job handle instead of blocking), progress in the job record and a ninth tool, dic_job_cancel (jobs; blocking calls and their replies are unchanged); and cod_um is described as the slip across the interface, not an opening. Later on 2026-10-19, without a revision change, the lab-only pitfalls moved out of pitfalls into the new top-level section lab_notes (highspeed2 bit depth, the 30 kN line conventions, parameter regimes, spaced paths in old binaries, campaign event counts): dic_get_pitfalls and section='pitfalls' keep the six general entries, dic_describe(section='lab_notes') returns the five lab entries, and the default dic_describe() reply only lists that section. revision 2 (2026-10-03): typed params schema, server instructions, tool titles and annotations, structured error fields, job runner with job record, bounded manifest queries, stricter aggregation output rules; with the batch-2 pipeline also max_frames, plans and runs in the pipeline's --strict mode, a brief built from the summary's geometry, cod_stats and warning severities, and dic_describe answering with an index by default; after review 2026-10-04 also compact replies for plans and campaigns of more than 10 events within a hard size cap, a hard max_bytes for dic_query_manifest, failed events named in the brief and in condensed lists, adoption of a job whose runner was killed, rejection of output_dir inside another run, and structured errors for names that are not UTF-8. On 2026-10-05, without a revision change, the default of the run parameter cod_method and of dic_aggregate_cod's method went from fillboundary to naive (fillboundary stays selectable; a five-column frame CSV now aggregates under the default) and run_params.campaign_keys were added. Revision 1 was the 2026-07-10 server with an untyped params object. Plans report it as mcp.interface_revision.",
+    "interface_revision": 4,
+    "interface_revision_note": "revision 4 (2026-11-27): added two first-class tools — dic_run_fullfield (full-field GPU DIC with compute_roi, mask, raw-pack, uncertainty, interp, shape_order, rectangular subset and displacement/strain summary) and dic_extract_profile (millisecond horizontal-line or inclined-fault transect extraction with analytic slip uncertainty directly from frames.ocraw without re-running the GPU); tool_count 9 -> 11, all nine revision-3 tools keep their exact order and compatibility. revision 3 (2026-10-19): dic_describe() without arguments stopped carrying the whole mcp section and exit_codes: it returns the before-run keys of the mcp section and lists the others, which are read with section='mcp.<key>' (results.envelope names every key that left the default reply); the job model: the control key wait (false returns a job handle instead of blocking), progress in the job record and a ninth tool, dic_job_cancel (jobs; blocking calls and their replies are unchanged); and cod_um is described as the slip across the interface, not an opening. Later on 2026-10-19, without a revision change, the lab-only pitfalls moved out of pitfalls into the new top-level section lab_notes (highspeed2 bit depth, the 30 kN line conventions, parameter regimes, spaced paths in old binaries, campaign event counts): dic_get_pitfalls and section='pitfalls' keep the six general entries, dic_describe(section='lab_notes') returns the five lab entries, and the default dic_describe() reply only lists that section. revision 2 (2026-10-03): typed params schema, server instructions, tool titles and annotations, structured error fields, job runner with job record, bounded manifest queries, stricter aggregation output rules; with the batch-2 pipeline also max_frames, plans and runs in the pipeline's --strict mode, a brief built from the summary's geometry, cod_stats and warning severities, and dic_describe answering with an index by default; after review 2026-10-04 also compact replies for plans and campaigns of more than 10 events within a hard size cap, a hard max_bytes for dic_query_manifest, failed events named in the brief and in condensed lists, adoption of a job whose runner was killed, rejection of output_dir inside another run, and structured errors for names that are not UTF-8. On 2026-10-05, without a revision change, the default of the run parameter cod_method and of dic_aggregate_cod's method went from fillboundary to naive (fillboundary stays selectable; a five-column frame CSV now aggregates under the default) and run_params.campaign_keys were added. Revision 1 was the 2026-07-10 server with an untyped params object. Plans report it as mcp.interface_revision.",
     "instructions": "sent at initialize (SERVER_INSTRUCTIONS in mcp_server.py), at most 3000 characters, in this order: what COD mode measures; the workflow dic_probe_images -> dic_plan -> run tool (max_frames for a trial) -> check ok, verdict, events[].warning_details and mcp.brief (--strict, so a failed event means ok false); long jobs (wait=false, polling the job record, dic_job_cancel, never cancel a job you did not start); then traps (subset SIZE, cal mm/px, line_y order, naive COD, 12-bit TIFFs, zncc < 0, output_dir reuse, gpu_busy) and campaign keys; errors and isError; compact replies above 10 events; dic_describe gives the before-run part and section='mcp.<key>' the rest. Everything up to and including the long-jobs paragraph lies within the first 1500 characters, because some clients cut a server's instructions at about 2000.",
     "numeric_core_modified": false,
     "numeric_core_modified_semantics": "false means the server contains no DIC numerics; it validates input, delegates to dic_pipeline.py and reuses its COD aggregation",
-    "supported_modes": ["cod"],
-    "mode_limitation": "MCP runs COD mode only: dic_plan, dic_run_event and dic_run_campaign require cal and one of interface_y or line_y, so full-field runs are not available through MCP. output_format (raw), image_pattern and image_order are not accepted either, so only images whose file names end in a six-digit frame number with a jpg/jpeg/tif/tiff/png/bmp extension are found. Use the pipeline CLI for anything else. Such requests are rejected with a message that says MCP runs COD mode only (missing_parameter or unknown_params).",
-    "tool_count": 9,
+    "supported_modes": [
+      "cod",
+      "fullfield",
+      "profile"
+    ],
+    "mode_limitation": "dic_plan, dic_run_event and dic_run_campaign run COD mode (require interface_y or line_y, and cal). Use dic_run_fullfield for full-field displacement/strain runs (default raw-pack) and dic_extract_profile to slice lines or inclined transects directly from frames.ocraw.",
+    "tool_count": 11,
     "tool_names": [
       "dic_describe",
       "dic_get_pitfalls",
@@ -642,12 +2019,16 @@
       "dic_run_campaign",
       "dic_aggregate_cod",
       "dic_query_manifest",
-      "dic_job_cancel"
+      "dic_job_cancel",
+      "dic_run_fullfield",
+      "dic_extract_profile"
     ],
     "tools": [
       {
         "name": "dic_describe",
-        "parameters": ["section"],
+        "parameters": [
+          "section"
+        ],
         "read_only": true,
         "returns": "without section (or section='index'): {schema_version, contract, view: 'index', full_contract_bytes, sections: [{section, bytes, summary}], included_sections: [] (no section is included whole since 2026-10-05), mcp: the before-run keys of the mcp section (implementation, dependency, dependency_file, transport, server_name, server_version, interface_revision, supported_modes, mode_limitation, tool_count, tool_names, run_params, guardrails), mcp_view: {view: 'before_run', included_keys, on_demand: [{section: 'mcp.<key>', bytes, summary}] for every other key of the mcp section, how}, more}; at most 20480 bytes. section='mcp.<key>' (any key of the mcp section, e.g. 'mcp.results', 'mcp.errors', 'mcp.job_record', 'mcp.manifest_query', 'mcp.known_issues'): {schema_version, section, mcp: {<key>: ...}}, the same JSON path as in the whole contract; the default reply and the on_demand parts together are the whole mcp section. A section name ('mcp', 'outputs', 'exit_codes', ...): {schema_version, section, <section>: ...}. section='all': interface_contract.json as one object (over 120 KB, more than many MCP clients accept in one reply)"
       },
@@ -659,25 +2040,33 @@
       },
       {
         "name": "dic_probe_images",
-        "parameters": ["image_dir"],
+        "parameters": [
+          "image_dir"
+        ],
         "read_only": true,
         "returns": "ok, image count, reference_frame, target_frames, runnable (at least 2 images), first-frame probe, input-depth recommendation and warnings; never starts the GPU"
       },
       {
         "name": "dic_plan",
-        "parameters": ["params"],
+        "parameters": [
+          "params"
+        ],
         "read_only": true,
         "returns": "pipeline --dry-run plan plus ok (= valid), call_id and the mcp block (run_params.plan_mcp_block); MCP warnings are appended to warnings with source 'mcp'. Keys come in the order ok, valid, exit_code, errors, warnings, notes, mcp, estimates, then the rest; with more than 10 events each event is a compact record (results.compact_events) and the reply stays within results.max_reply_bytes"
       },
       {
         "name": "dic_run_event",
-        "parameters": ["params"],
+        "parameters": [
+          "params"
+        ],
         "read_only": false,
         "returns": "the pipeline --json-summary object (schema_version 1, outputs.json_summary) of a completed pipeline invocation, plus ok, call_id and the mcp block (results.run_mcp_block); with wait=false the job handle instead (jobs.handle)"
       },
       {
         "name": "dic_run_campaign",
-        "parameters": ["params"],
+        "parameters": [
+          "params"
+        ],
         "read_only": false,
         "returns": "the pipeline --json-summary object (schema_version 1, outputs.json_summary), plus ok, call_id and the mcp block; at most 120 selected events. Keys come in the order ok, verdict, mcp (brief first), global, then the rest; with more than 10 events each event is a compact record (results.compact_events); the full summary stays in <output_dir>/summary.json; with wait=false the job handle instead (jobs.handle)"
       },
@@ -697,15 +2086,57 @@
       },
       {
         "name": "dic_query_manifest",
-        "parameters": ["run_dir", "detail", "fields", "documents", "max_bytes"],
+        "parameters": [
+          "run_dir",
+          "detail",
+          "fields",
+          "documents",
+          "max_bytes"
+        ],
         "read_only": true,
         "returns": "ok, run_dir, documents, document_views, available_documents, complete, errors, truncated, max_bytes, and when needed omitted, missing_fields, hint and budget_notes (manifest_query); the whole reply, call_id included, stays within max_bytes"
       },
       {
         "name": "dic_job_cancel",
-        "parameters": ["output_dir", "job_id", "cancel_token"],
+        "parameters": [
+          "output_dir",
+          "job_id",
+          "cancel_token"
+        ],
         "read_only": false,
         "returns": "ok, action ('cancelled': this call stopped the job; 'none': nothing was signalled because the job had already ended or ended by itself; 'settled': no process was left and the stale record was closed), state (the record's final state), job_id, output_dir, job_record, job (state, tool, gpu_device, exit_code, ended_at, wall_s, cancel_reason, verdict, note), progress, partial (frame_files, summary_json), processes (runner_alive, job_group_alive), note, and hint after 'cancelled'; rejections job_not_found, job_id_mismatch, job_not_owned, cancel_failed (jobs.cancel_outcomes)"
+      },
+      {
+        "name": "dic_run_fullfield",
+        "parameters": [
+          "params"
+        ],
+        "read_only": false,
+        "returns": "summary of a guarded full-field run (ok, verdict, events, mcp.fullfield_summary with displacement/strain/uncertainty stats, job record); with wait=false returns the job handle"
+      },
+      {
+        "name": "dic_extract_profile",
+        "parameters": [
+          "frames_dir",
+          "cal",
+          "line_y",
+          "interface_y",
+          "gauge",
+          "start",
+          "end",
+          "offset_px",
+          "n_samples",
+          "spacing_px",
+          "method",
+          "roi_cols",
+          "frame_indices",
+          "max_frames",
+          "include_uncertainty",
+          "output_path",
+          "overwrite"
+        ],
+        "read_only": false,
+        "returns": "{ok, mode, schema_id, schema_name, frames, rows, has_uncertainty, slip_*_um, sigma_median_um, sigma_p95_um, output_path} extracted directly from frames.ocraw without the GPU"
       }
     ],
     "run_params": {
@@ -744,11 +2175,28 @@
       "strict": "server behaviour, not a parameter: dic_plan and the run tools always pass --strict to the pipeline, so the plan and its run judge the inputs alike and cod_all_zero / duplicate_frame_number count as failures. The pipeline then repeats every dry-run check before it writes anything; if that check fails (exit 2, possible only when the inputs, the binary or output_dir changed after the MCP plan check) the run tool returns plan_invalid with the pipeline's errors, output_dir and job_record. An event that failed ends the pipeline with exit 3 and the run tool still returns the summary (verdict fail, ok false, mcp.job.exit_code 3). For a campaign the check is all or nothing: one event the dry-run refuses (for example a subdirectory with a single image, or a 16-bit event that would be read as 8-bit) makes the plan invalid and the run tool returns plan_invalid without running any event; run the other events as their own campaign.",
       "coordinates": "line_y holds two distinct non-negative rows; the order is kept and sets the sign (COD = u(L0) - u(L1); a descending pair adds warning line_y_descending). roi_cols needs 0 <= x_min <= x_max; interface_y >= 0. There is no negative or -1 'full range' shorthand. interface_y and gauge are ignored when line_y is given (warning interface_y_ignored / gauge_ignored).",
       "gpu_device": "integer >= 0 and below the number of CUDA devices the server sees (CUDA_VISIBLE_DEVICES, else /proc/driver/nvidia/gpus); when that number is unknown the plan warns gpu_device_unverified",
-      "control_keys": ["timeout", "overwrite", "wait"],
+      "control_keys": [
+        "timeout",
+        "overwrite",
+        "wait"
+      ],
       "wait": "control key, boolean, default true: the run tool blocks until the job ends and returns the summary, as before. false: the tool returns as soon as the job has started, with the job handle (job_id, output_dir, job_record, summary_json, cancel_token, mcp.poll, mcp.cancel) instead of the summary; the job is then watched with dic_query_manifest(run_dir=output_dir, documents=['.mcp-job.json']) and stopped with dic_job_cancel. Every refusal that happens before the job starts (plan_invalid, gpu_busy, output_exists and the rest) comes back as for a blocking call. dic_plan accepts and ignores it. Details: dic_describe(section='mcp.jobs')",
-      "forbidden_keys": ["gpu_bin", "json_summary", "dry_run", "describe", "strict"],
-      "cli_only_keys": ["output_format", "image_pattern", "image_order"],
-      "line_y_and_roi_cols_forms": ["comma-separated two-integer string", "two-integer JSON array"],
+      "forbidden_keys": [
+        "gpu_bin",
+        "json_summary",
+        "dry_run",
+        "describe",
+        "strict"
+      ],
+      "cli_only_keys": [
+        "output_format",
+        "image_pattern",
+        "image_order"
+      ],
+      "line_y_and_roi_cols_forms": [
+        "comma-separated two-integer string",
+        "two-integer JSON array"
+      ],
       "timeout_default_seconds": 600,
       "timeout_hint": "dic_plan reports mcp.suggested_timeout_s = 60 s + 0.04 s per target frame, capped at 3600 (a heuristic from the lab host, where 800-frame 8-bit events took 5-26 s end to end); estimates.runtime_s is GPU-only and optimistic",
       "overwrite_semantics": "false rejects every existing output. true permits an existing empty run directory, but non-empty run directories remain rejected so stale frames are never mixed or deleted. dic_aggregate_cod may atomically replace its one explicit output_path when overwrite=true, never a file inside a run directory.",
@@ -799,7 +2247,13 @@
       "max_reply_bytes": "every reply of dic_plan, dic_run_event and dic_run_campaign stays within 49152 bytes of compact JSON, call_id and the omitted notes included: plans and run results, and also their rejections (plan_invalid from the plan check or from the pipeline's own --strict check, timeout, pipeline_failed, job_lost and the rest). Small replies are unchanged. Run results leave out, in this order, the stdout/stderr tails, params, list tails, events (failed ones kept first) and then all but ok, verdict, global and the essential mcp fields (brief, job, events_view with the failed events, their reasons and how_to_read, error_lines, hint); plans leave out known_limitations, list tails, events (those with errors kept first) and error tails; rejections leave out the tails, then the tails of errors, warnings and error_lines (for plan_invalid error stays the JSON text of the errors kept), then long strings. Each step is a note in mcp.omitted (plans, runs) or the top-level omitted (rejections): the field, how many were kept and the total, and where or how to read it in full"
     },
     "errors": {
-      "shape": ["ok=false", "code", "error", "call_id", "retryable"],
+      "shape": [
+        "ok=false",
+        "code",
+        "error",
+        "call_id",
+        "retryable"
+      ],
       "optional_fields": [
         "field",
         "got (bounded echo of the rejected value)",
@@ -870,9 +2324,20 @@
           "no_cod_rows",
           "aggregate_output_rejected"
         ],
-        "queries": ["manifest_not_found", "manifest_too_large (per document, in errors[])"],
-        "jobs": ["job_not_found", "job_id_mismatch", "job_not_owned", "cancel_failed"],
-        "server": ["audit_unavailable", "internal_error"]
+        "queries": [
+          "manifest_not_found",
+          "manifest_too_large (per document, in errors[])"
+        ],
+        "jobs": [
+          "job_not_found",
+          "job_id_mismatch",
+          "job_not_owned",
+          "cancel_failed"
+        ],
+        "server": [
+          "audit_unavailable",
+          "internal_error"
+        ]
       },
       "retryable": "true only for gpu_busy, output_busy (wait, or another gpu_device), timeout, job_cancelled and job_lost (with a NEW output_dir), and cancel_failed (call dic_job_cancel again)"
     },
@@ -881,7 +2346,9 @@
       "read_allowlist_legacy_extra": "a historical deployment convention also keeps <operator home>/DIC* readable, and only while that home directory really exists; it adds to the allowlist and never replaces it.",
       "job_root": "resolved once at server start: $FASTICGN_JOB_ROOT, else the optional config file [paths].job_root, else ~/dic_jobs. <job_root> below means this directory.",
       "job_root_permissions": "the job root and <job_root>/.mcp-control are created with mode 0700; existing directories keep their mode",
-      "write_allowlist": ["<job_root> children"],
+      "write_allowlist": [
+        "<job_root> children"
+      ],
       "nested_outputs": "a run's output_dir must not lie inside another run directory (one holding summary.json or .mcp-job.json) or inside any _frames_* directory: nested_output_dir. Output locks are per exact path, so a nested run could otherwise put a foreign entry into a running run's frames directory",
       "symlink_policy": "all user paths are resolved before allowlist checks; source event-directory and recognized image/frame descendants are validated and symlink descendants are rejected; <job_root> itself must not be a symlink",
       "path_character_policy": "C0 control characters U+0000..U+001F and DEL U+007F are rejected in user paths, in every name directly under photo_dir (stray files included, as in 638ad18) and in recognized images and frame CSVs, so tar-list records cannot be injected; names that are not valid UTF-8 are rejected where they are read, so every reply can be serialised: photo_dir subdirectories (every one is an event the plan lists), recognized images and frame CSVs (unsafe_path_characters, the name shown with \\xNN escapes). A stray file under photo_dir whose name is not UTF-8 (for example a GBK-named notes file) is accepted, as in 638ad18",
@@ -940,8 +2407,20 @@
     },
     "job_record": {
       "path": "<output_dir>/.mcp-job.json, written by run tools before the job starts and updated by the job runner",
-      "logs": ["<output_dir>/.mcp-pipeline.stdout.log", "<output_dir>/.mcp-pipeline.stderr.log"],
-      "states": ["starting", "running", "exited", "timed_out", "cancelled", "spawn_failed", "runner_lost", "job_lost"],
+      "logs": [
+        "<output_dir>/.mcp-pipeline.stdout.log",
+        "<output_dir>/.mcp-pipeline.stderr.log"
+      ],
+      "states": [
+        "starting",
+        "running",
+        "exited",
+        "timed_out",
+        "cancelled",
+        "spawn_failed",
+        "runner_lost",
+        "job_lost"
+      ],
       "fields": [
         "schema (fasticgn.mcp_job/1)",
         "state",
@@ -1029,7 +2508,9 @@
     "dry_run_side_effect_note": "dic_plan preserves pipeline gpu_started=false and filesystem_writes=false. The MCP server separately appends the mandatory audit log, disclosed in result.mcp.",
     "client_config": {
       "command": "<python>",
-      "args": ["<repository>/pipeline/mcp_server.py"],
+      "args": [
+        "<repository>/pipeline/mcp_server.py"
+      ],
       "remote_form": {
         "command": "ssh",
         "args": [
@@ -1048,14 +2529,33 @@
   },
   "exit_codes": {
     "pipeline": [
-      {"code": 0, "meaning": "success. Without --strict a campaign exits 0 even when events failed, and a single event exits 0 when its only failure is an empty COD (cod_empty), as it always did; inspect the summary verdict, events_failed and every events[].status. With --strict, 0 means every event has status ok"},
-      {"code": 1, "meaning": "post-parse preflight or runtime failure in normal execution; without --strict also a failed single event (binary failure, aggregation failure, pipeline exception) and a summary that could not be written"},
-      {"code": 2, "meaning": "argument parsing failure (including a NaN or infinite --conv-threshold, a NaN or infinite --cal in COD mode, and an ambiguous abbreviation such as --d), --describe misuse, dry-run validation failure, --strict validation failure (nothing was written), or an invalid --events / --event-interface-y in any mode (nothing was written)"},
-      {"code": 3, "meaning": "--strict only: the run finished but at least one event has status fail (including cod_all_zero and duplicate_frame_number, which --strict counts as failures)", "strict_only": true}
+      {
+        "code": 0,
+        "meaning": "success. Without --strict a campaign exits 0 even when events failed, and a single event exits 0 when its only failure is an empty COD (cod_empty), as it always did; inspect the summary verdict, events_failed and every events[].status. With --strict, 0 means every event has status ok"
+      },
+      {
+        "code": 1,
+        "meaning": "post-parse preflight or runtime failure in normal execution; without --strict also a failed single event (binary failure, aggregation failure, pipeline exception) and a summary that could not be written"
+      },
+      {
+        "code": 2,
+        "meaning": "argument parsing failure (including a NaN or infinite --conv-threshold, a NaN or infinite --cal in COD mode, and an ambiguous abbreviation such as --d), --describe misuse, dry-run validation failure, --strict validation failure (nothing was written), or an invalid --events / --event-interface-y in any mode (nothing was written)"
+      },
+      {
+        "code": 3,
+        "meaning": "--strict only: the run finished but at least one event has status fail (including cod_all_zero and duplicate_frame_number, which --strict counts as failures)",
+        "strict_only": true
+      }
     ],
     "binary": [
-      {"code": 0, "meaning": "successful computation or --version"},
-      {"code": 1, "meaning": "usage, option, input, compute, or output error"}
+      {
+        "code": 0,
+        "meaning": "successful computation or --version"
+      },
+      {
+        "code": 1,
+        "meaning": "usage, option, input, compute, or output error"
+      }
     ]
   },
   "pitfalls": [

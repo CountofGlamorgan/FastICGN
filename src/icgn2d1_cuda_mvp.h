@@ -11,6 +11,8 @@
 #ifndef OPENCORR_ICGN2D1_CUDA_MVP_H_
 #define OPENCORR_ICGN2D1_CUDA_MVP_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -32,6 +34,32 @@ enum class ICGN2D1IterationKernelMode
 {
   Legacy,
   Warp
+};
+
+enum class CudaInterpMode : uint8_t
+{
+  Auto = 0,
+  Lut = 1,
+  OnTheFly = 2
+};
+using InterpMode = CudaInterpMode;
+
+static constexpr size_t kAutoOnTheFlyPixelThreshold = 4194304ULL;
+
+struct PoiUncertainty2D1
+{
+  float sigma_u = 0.0f;
+  float sigma_v = 0.0f;
+  float sigma_uy = 0.0f;
+  float cov_u_uy = 0.0f;
+};
+
+struct CudaDeviceImageView
+{
+  const float* d_data = nullptr;
+  int width = 0;
+  int height = 0;
+  int device_id = 0;
 };
 
 struct ICGN2D1CudaMvpProfileStats
@@ -83,6 +111,9 @@ public:
     int device_id;
     bool dual_gpu;
     ICGN2D1IterationKernelMode iteration_kernel_mode = ICGN2D1IterationKernelMode::Warp;
+    CudaInterpMode interp_mode = CudaInterpMode::Auto;
+    bool uncertainty_enabled = false;
+    std::vector<PoiUncertainty2D1> last_uncertainties;
     const Image2D* ref_img = nullptr;
     const Image2D* tar_img = nullptr;
     bool ref_ready = false;
@@ -119,7 +150,34 @@ public:
   void prepareRef(const std::vector<POI2D>& poi_queue);
   void prepareTar();
   void adoptPreparedTar(const ICGN2D1CudaMvp& donor);
+  // Read-only view of the prepared row-major float32 target image on single-GPU
+  // instances so FFTCC2DCuda can share d_tar without duplicating host transpose
+  // and H2D upload. Returns {nullptr, 0, 0, device_id} if unavailable or dual-GPU.
+  CudaDeviceImageView preparedTarDeviceView() const noexcept;
+  // Launch the configured ICGN iteration kernel directly on device-resident
+  // input/output buffers (matching GpuPoiInput/GpuPoiOutput ABI). When
+  // `d_donor_indices != nullptr`, reads precomputed reference data from slot
+  // `d_donor_indices[i]` of this instance's resident prepared layout (eliminating
+  // gatherPrecomputedPoiKernel and any second solver instance).
+  // Borrow a caller-owned row-major float32 target image already on the same
+  // CUDA device (non-owning). In OnTheFly mode skips d_tar_b allocation and
+  // precomputeBMatrixKernel completely; in Lut mode populates d_tar_b on
+  // cuda_stream. Calling setTarImage()/setImages() detaches the external view.
+  void setTarDeviceView(const float* d_tar_row_major, int width, int height,
+                        void* cuda_stream = nullptr);
+  void launchDeviceResidentIteration(const void* d_poi_in, void* d_poi_out,
+                                     const int* d_donor_indices, int count,
+                                     void* cuda_stream = nullptr,
+                                     void* d_uncert_out = nullptr);
   void setIterationKernelMode(ICGN2D1IterationKernelMode mode);
+  void setInterpMode(CudaInterpMode mode);
+  CudaInterpMode interpMode() const noexcept { return impl_->interp_mode; }
+  void setUncertaintyEnabled(bool enabled);
+  bool uncertaintyEnabled() const noexcept { return impl_->uncertainty_enabled; }
+  const std::vector<PoiUncertainty2D1>& lastUncertainties() const noexcept
+  {
+    return impl_->last_uncertainties;
+  }
   void compute(std::vector<POI2D>& poi_queue);
   // Fast path for fixed-grid multi-frame callers whose poi_queue coordinates
   // match the layout already prepared by prepareRef(poi_queue) or a prior

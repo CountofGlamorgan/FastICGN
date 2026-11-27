@@ -8,13 +8,18 @@
 ## 这是什么
 
 FastICGN 用数字图像相关（DIC）从图像序列里测全场位移：FFT 互相关给初值，
-再用逆向组合高斯-牛顿（IC-GN，一阶形函数）迭代细化。参考图、梯度和每个 POI
-的 Hessian 常驻显存并跨帧复用，所以一段长高速录像是**一个流式任务**，
-而不是 N 对独立图像。
+再用逆向组合高斯-牛顿（IC-GN，支持一阶 6 参数仿射或二阶 12 参数二次形函数）
+迭代细化。参考图、梯度、每个 POI 的 Hessian 以及帧间序列状态全程常驻显存，
+所以一段长高速录像或超高分辨率序列是**一个设备常驻流式任务**，而不是 N 对独立图像。
 
 数值定义来自上游 OpenCorr（源码 vendored 在 `src/`，见 [`NOTICE.md`](../NOTICE.md)）；
-FastICGN 加的是 CUDA IC-GN kernel、batched cuFFT 的 FFTCC、带校验且可断点续跑的
-多帧输出，以及 Python / agent 管线。两者都是 MPL-2.0。
+FastICGN 提供一阶与二阶 CUDA IC-GN kernel、支持正方形与矩形子区（`--subset-size WxH`）
+的 batched cuFFT FFTCC、免查表 On-the-Fly 三次样条插值（`--interp auto|lut|onthefly`，
+超过 4 Mpx 自动省去巨型系数表显存）、逐点解析不确定度（`--uncertainty`）、
+有效计算域裁剪（`--compute-roi` / `--mask`）、单文件 4096 B 页对齐容器
+`frames.ocraw`（`--output-format raw-pack`，支持 28 / 44 / 52 字节三种 schema）、
+纯 C99 零拷贝流式库 `libfasticgn_capi.so` + `python/fasticgn`（零拷贝 NumPy /
+`__cuda_array_interface__` / `__dlpack__`），以及 11 工具 MCP 接口。两者均为 MPL-2.0。
 
 它**不是** GUI、不是立体/3D-DIC、也不做应变后处理：输出是位移场和形函数梯度场，
 分析在下游。
@@ -114,9 +119,12 @@ skip/fallback/temporal 策略（`frame_fallback_policy` 记录整帧 fallback �
   2026-10-05 起）；`--cod-method fillboundary` 可选（沿 `∂u/∂y` 外推到两线中点，
   2026-07-09 至 2026-10-05 曾是默认）。fillboundary 遇到缺 `uy` 列的帧**直接报
   `cod_uy_column_missing`**，不再静默退化成 naive。
-- **MCP / agent 接口**：`pipeline/mcp_server.py`，带写入沙箱、读白名单和审计日志，
-  不含任何数值实现；只支持 COD 模式，plan 与 run 一律带 `--strict` 调 pipeline；campaign 可用
-  `events`、`event_interface_y`（对应 `--events`、`--event-interface-y`）。
+- **MCP / agent 接口**：`pipeline/mcp_server.py`（契约修订 4，共 11 个工具），带写入沙箱、
+  读白名单和审计日志，不含任何数值实现；除 9 个 COD / campaign / 作业管理工具外，新增
+  `dic_run_fullfield`（全场 `raw-pack`/`raw`/`csv` 运行并汇总位移、应变与不确定度）和
+  `dic_extract_profile`（免重跑 GPU 直接从 `frames.ocraw` 提取水平测线或倾斜断层断面及解析误差棒）；
+  plan 与 run 一律带 `--strict` 调 pipeline；campaign 可用 `events`、`event_interface_y`
+  （对应 `--events`、`--event-interface-y`）。
 - **部署路径**：`FASTICGN_GPU_BIN` 等环境变量 → 可选
   `~/.config/fasticgn/config.toml`（模板 `pipeline/config.example.toml`）→ 仓库
   自身的 `build/` 树 → 历史 `/home/chonglang` 路径（仍可用，但会打 deprecation 警告）。

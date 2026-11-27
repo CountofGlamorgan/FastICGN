@@ -34,8 +34,19 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
+
+_REQUIRES_NUMPY_PIL = unittest.skipIf(
+    np is None or Image is None,
+    "requires numpy and Pillow (pass --python <venv-python> to run full suite)",
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -147,6 +158,7 @@ def _group_gone(pgid: int, wait: float = 3.0) -> bool:
     return False
 
 
+@_REQUIRES_NUMPY_PIL
 class McpTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -2837,10 +2849,12 @@ class FastMcpRegistrationTests(unittest.IsolatedAsyncioTestCase):
         contract = json.loads(server.CONTRACT_PATH.read_text(encoding="utf-8"))
         self.assertEqual(names, expected)
         self.assertEqual(names, contract["mcp"]["tool_names"])
-        self.assertEqual(contract["mcp"]["tool_count"], 9)
+        self.assertEqual(contract["mcp"]["tool_count"], 11)
+        self.assertEqual(contract["mcp"]["interface_revision"], 4)
         self.assertEqual(names[:8], ["dic_describe", "dic_get_pitfalls", "dic_probe_images", "dic_plan",
                                      "dic_run_event", "dic_run_campaign", "dic_aggregate_cod", "dic_query_manifest"])
         self.assertEqual(names[8], "dic_job_cancel")
+        self.assertEqual(names[9:], ["dic_run_fullfield", "dic_extract_profile"])
 
     async def test_tools_list_publishes_typed_documented_schemas(self) -> None:
         from fastmcp import Client
@@ -3200,8 +3214,9 @@ class StdioServerTests(McpTestBase):
             # Leaving the context closes stdin; the server exits (or is sent SIGTERM after ~2 s).
 
         names, first, states, late, handle = asyncio.run(scenario())
-        self.assertEqual(len(names), 9)
-        self.assertEqual(names[-1], "dic_job_cancel")
+        self.assertEqual(len(names), 11)
+        self.assertEqual(names[8], "dic_job_cancel")
+        self.assertEqual(names[9:], ["dic_run_fullfield", "dic_extract_profile"])
         self.assertTrue(first["ok"], first)
         self.assertIn(first["state"], {"starting", "running"})  # returned while the job was going
         self.assertIn(states[0], {"starting", "running"})
@@ -3401,6 +3416,189 @@ class StdioServerTests(McpTestBase):
         self.assertEqual([(action, free) for action, free, _ in rows], [("cancelled", True)] * 4, rows)
         self.assertTrue(all("locks are released" in note for _, _, note in rows), rows)
 
+
+
+@_REQUIRES_NUMPY_PIL
+class McpRev4FullFieldAndProfileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / "data"
+        self.jobs = self.root / "jobs"
+        self.data.mkdir()
+        self.jobs.mkdir()
+        self.event = self.data / "event01"
+        self.event.mkdir()
+        for idx in range(3):
+            img = np.full((64, 64), 100 + idx * 5, dtype=np.uint8)
+            Image.fromarray(img).save(self.event / f"{idx + 1:06d}.tif")
+
+        # Fake GPU binary that writes a valid Schema-1 frames.ocraw container
+        self.fake_bin = self.root / "fake_fullfield_gpu"
+        self.fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, struct, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('FastICGN fake-2.0.0-dev git_hash=0000000 build_date=2026-11-27')\n"
+            "    sys.exit(0)\n"
+            "from pathlib import Path\n"
+            "import numpy as np\n"
+            "args = sys.argv[1:]\n"
+            "out_dir = Path(args[args.index('--output-dir') + 1])\n"
+            "out_dir.mkdir(parents=True, exist_ok=True)\n"
+            "uncert = '--uncertainty' in args\n"
+            "schema = 1 if uncert else 0\n"
+            "gx, gy = np.meshgrid(np.arange(10, 32, 2, dtype=np.int32), np.arange(10, 32, 2, dtype=np.int32))\n"
+            "xs, ys = gx.ravel(), gy.ravel()\n"
+            "if schema == 1:\n"
+            "    dt = np.dtype([('u','<f4'),('v','<f4'),('ux','<f4'),('uy','<f4'),('vx','<f4'),('vy','<f4'),('zncc','<f4'),('sigma_u','<f4'),('sigma_v','<f4'),('sigma_uy','<f4'),('cov_u_uy','<f4')])\n"
+            "else:\n"
+            "    dt = np.dtype([('u','<f4'),('v','<f4'),('ux','<f4'),('uy','<f4'),('vx','<f4'),('vy','<f4'),('zncc','<f4')])\n"
+            "frames = []\n"
+            "for fi in range(2):\n"
+            "    arr = np.zeros(xs.size, dtype=dt)\n"
+            "    upper = ys > xs\n"
+            "    arr['u'] = np.where(upper, 1.0 + fi * 0.1, -1.0)\n"
+            "    arr['v'] = np.where(upper, 1.0, -1.0)\n"
+            "    arr['ux'] = 0.001\n"
+            "    arr['uy'] = 0.01\n"
+            "    arr['vx'] = -0.002\n"
+            "    arr['vy'] = 0.003\n"
+            "    arr['zncc'] = 0.99\n"
+            "    if schema == 1:\n"
+            "        arr['sigma_u'] = 0.03\n"
+            "        arr['sigma_v'] = 0.04\n"
+            "        arr['sigma_uy'] = 0.002\n"
+            "        arr['cov_u_uy'] = 1e-5\n"
+            "    frames.append(arr)\n"
+            "grid = np.empty(xs.size, dtype=np.dtype([('x','<i4'),('y','<i4')]))\n"
+            "grid['x'], grid['y'] = xs, ys\n"
+            "data_off = ((4096 + grid.nbytes + 4095) // 4096) * 4096\n"
+            "fbytes = xs.size * dt.itemsize\n"
+            "fstride = ((fbytes + 4095) // 4096) * 4096\n"
+            "hdr = bytearray(4096)\n"
+            "hdr[0:4] = b'OCRP'\n"
+            "struct.pack_into('<7I4Q', hdr, 4, 1, 0, dt.itemsize, len(frames), xs.size, 4096, schema, 4096, data_off, fstride, fbytes)\n"
+            "with (out_dir / 'frames.ocraw').open('wb') as fh:\n"
+            "    fh.write(hdr)\n"
+            "    fh.write(grid.tobytes())\n"
+            "    fh.write(b'\\x00' * (data_off - 4096 - grid.nbytes))\n"
+            "    for arr in frames:\n"
+            "        raw_f = arr.tobytes()\n"
+            "        fh.write(raw_f)\n"
+            "        fh.write(b'\\x00' * (fstride - len(raw_f)))\n"
+            "(out_dir / 'manifest.opencorr-raw-pack.json').write_text(json.dumps({'format': 'opencorr-gpu-raw-pack-v1', 'endianness': 'little', 'record_bytes': dt.itemsize, 'schema': schema, 'container': 'frames.ocraw', 'frames': [{'index': i, 'output_name': f'frame_{i+1:04d}.bin'} for i in range(len(frames))]}))\n",
+            encoding="utf-8",
+        )
+        self.fake_bin.chmod(0o755)
+        self.patches = [
+            mock.patch.object(server, "READ_ROOTS", (self.data, self.jobs)),
+            mock.patch.object(server, "JOB_ROOT", self.jobs),
+            mock.patch.object(server, "DIC_HOME", self.root / "home"),
+            mock.patch.object(server, "GPU_BIN", self.fake_bin),
+            mock.patch.dict(os.environ, {"FASTICGN_CONFIG": str(_EMPTY_CONFIG)}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_dic_run_fullfield_and_dic_extract_profile_end_to_end(self) -> None:
+        out_dir = self.jobs / "ff-run"
+        res = server.dic_run_fullfield({
+            "image_dir": str(self.event),
+            "output_dir": str(out_dir),
+            "cal": 0.1,
+            "subset": "15x15",
+            "step": 2,
+            "input_depth": "8",
+            "uncertainty": True,
+            "output_format": "raw-pack",
+        })
+        self.assertTrue(res["ok"], res)
+        ff = res["mcp"].get("fullfield_summary")
+        self.assertIsNotNone(ff, res["mcp"])
+        self.assertEqual(ff["storage_format"], "raw-pack")
+        self.assertEqual(ff["schema_id"], 1)
+        self.assertIsNotNone(ff["uncertainty_px"])
+
+        frame_dir = out_dir / "event01"
+        # 1) Horizontal lines profile directly from frames.ocraw
+        lines_csv = self.jobs / "ff-run" / "profile_lines.csv"
+        p_lines = server.dic_extract_profile(
+            frames_dir=str(frame_dir),
+            cal=0.1,
+            line_y=[12, 28],
+            method="fillboundary",
+            include_uncertainty=True,
+            output_path=str(lines_csv),
+        )
+        self.assertTrue(p_lines["ok"], p_lines)
+        self.assertEqual(p_lines["mode"], "lines")
+        self.assertTrue(p_lines["has_uncertainty"])
+        self.assertTrue(lines_csv.is_file())
+        self.assertEqual(lines_csv.read_text(encoding="utf-8").splitlines()[0], "frame,x_mm,cod_um,cod_sigma_um")
+
+        # 2) Inclined 45-deg fault transect directly from frames.ocraw
+        tr_csv = self.jobs / "ff-run" / "profile_transect.csv"
+        p_tr = server.dic_extract_profile(
+            frames_dir=str(frame_dir),
+            cal=0.1,
+            start=[14.0, 14.0],
+            end=[26.0, 26.0],
+            offset_px=4.0,
+            spacing_px=2.0,
+            include_uncertainty=True,
+            output_path=str(tr_csv),
+        )
+        self.assertTrue(p_tr["ok"], p_tr)
+        self.assertEqual(p_tr["mode"], "transect")
+        self.assertTrue(p_tr["has_uncertainty"])
+        self.assertAlmostEqual(p_tr["sigma_median_um"], 5.0, places=2)
+        self.assertTrue(tr_csv.is_file())
+
+    def test_dic_run_fullfield_and_extract_profile_guardrails(self) -> None:
+        # Incompatible shape_order=2 + uncertainty=True
+        bad_combo = server.dic_run_fullfield({
+            "image_dir": str(self.event),
+            "output_dir": str(self.jobs / "bad-combo"),
+            "shape_order": 2,
+            "uncertainty": True,
+            "input_depth": "8",
+        })
+        self.assertFalse(bad_combo["ok"])
+        self.assertEqual(bad_combo["code"], "invalid_value")
+
+        # Unknown key rejected
+        bad_key = server.dic_run_fullfield({
+            "image_dir": str(self.event),
+            "output_dir": str(self.jobs / "bad-key"),
+            "line_y": [10, 20],
+        })
+        self.assertFalse(bad_key["ok"])
+        self.assertEqual(bad_key["code"], "unknown_params")
+
+        # Missing frames.ocraw
+        no_pack = server.dic_extract_profile(frames_dir=str(self.event), line_y=[10, 20])
+        self.assertFalse(no_pack["ok"])
+        self.assertEqual(no_pack["code"], "ocraw_not_found")
+
+        # Mutually exclusive line_y and start/end
+        # First create a dummy frames.ocraw so _resolve_ocraw_path succeeds
+        dummy_dir = self.jobs / "dummy-pack"
+        dummy_dir.mkdir()
+        (dummy_dir / "frames.ocraw").write_bytes(b"placeholder")
+        both = server.dic_extract_profile(
+            frames_dir=str(dummy_dir),
+            line_y=[10, 20],
+            start=[0.0, 0.0],
+            end=[10.0, 10.0],
+        )
+        self.assertFalse(both["ok"])
+        self.assertEqual(both["code"], "invalid_value")
 
 if __name__ == "__main__":
     unittest.main()

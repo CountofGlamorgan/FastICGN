@@ -55,6 +55,17 @@
 #include "oc_poi.h"
 #include "oc_point.h"
 #include "opencorr_gpu_mvp_version.h"
+#include "ocraw_pack.h"
+#include "sequence_domain.h"
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_DEVICE_SEQUENCE_LOOP)
+#include "device_sequence_loop.h"
+#endif
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_ICGN2D2_CUDA)
+#include "icgn2d2_cuda.h"
+#endif
+#if defined(OPENCORR_HAS_FFTCC2D_RECT_CPU)
+#include "fftcc2d_rect_cpu.h"
+#endif
 
 using namespace opencorr;
 using namespace std;
@@ -72,7 +83,8 @@ namespace
 enum class OutputFormat
 {
   Csv,
-  RawBinary
+  RawBinary,
+  RawPack
 };
 
 // review-2026-09-02 section 4: selects the FFTCC initial-guess backend.  Gpu
@@ -118,6 +130,27 @@ struct OutputFilter
   }
 };
 
+enum class CliInterpMode : uint8_t
+{
+  Auto = 0,
+  Lut = 1,
+  OnTheFly = 2,
+};
+
+const char* cliInterpModeName(CliInterpMode mode) noexcept
+{
+  switch (mode)
+  {
+    case CliInterpMode::Auto: return "auto";
+    case CliInterpMode::Lut: return "lut";
+    case CliInterpMode::OnTheFly: return "onthefly";
+  }
+  return "auto";
+}
+
+using UncertaintyQuad = std::array<float, 4>;
+using SharedUncertaintyVec = std::shared_ptr<const std::vector<UncertaintyQuad>>;
+
 struct CliOptions
 {
   int gpu_device = 0;
@@ -125,6 +158,12 @@ struct CliOptions
   // works in radius, and radius = (size - 1) / 2 exactly as the positional
   // subset_radius argument. Only the spelling differs, never the numbers.
   int subset_size = 0;
+  int subset_radius_x = 0;
+  int subset_radius_y = 0;
+  bool explicit_subset_spec = false;
+  int shape_order = 1;
+  CliInterpMode interp_mode = CliInterpMode::Auto;
+  bool uncertainty_enabled = false;
   int max_iteration = 10;
   float conv_threshold = 0.001f;
   int num_threads = 1;
@@ -137,7 +176,9 @@ struct CliOptions
 #endif
   bool skip_fftcc = true;
   bool poi_fallback = true;
+  bool poi_fallback_backoff = false;
   bool temporal_extrapolation = false;
+  opencorr_domain::DomainSpec domain_spec;
   OutputFormat output_format = OutputFormat::Csv;
   bool diagnostics_enabled = false;
   bool preload_enabled = true;
@@ -416,6 +457,9 @@ struct FrameQaRecord
 
 struct OutputFrameRecord
 {
+  uint32_t frame_index = 0;
+  uint64_t pack_offset = 0;
+  string pack_digest;
   string tar_path;
   string output_name;
   string file_name;
@@ -479,6 +523,8 @@ struct ProcessFrameScratch
   vector<vector<size_t>> tls_fallback;
   vector<POI2D> fallback_queue;
   vector<int> donor_indices;
+  vector<uint16_t> backoff_fail_streak;
+  vector<uint16_t> backoff_cooldown;
 };
 
 bool writeCsv(const string& output_path, const vector<POI2D>& poi_queue,
@@ -929,9 +975,18 @@ size_t estimateCsvBytes(size_t poi_count)
   return kCsvHeaderLength + poi_count * kCsvBytesPerRow;
 }
 
+opencorr_pack::PackSchema activePackSchema(const CliOptions& options) noexcept
+{
+  if (options.shape_order == 2) return opencorr_pack::PackSchema::SecondOrder52;
+  if (options.uncertainty_enabled) return opencorr_pack::PackSchema::FirstOrderUncert44;
+  return opencorr_pack::PackSchema::FirstOrder28;
+}
+
 const char* outputFormatName(OutputFormat format)
 {
-  return format == OutputFormat::Csv ? "csv" : "raw";
+  if (format == OutputFormat::Csv) return "csv";
+  if (format == OutputFormat::RawPack) return "raw-pack";
+  return "raw";
 }
 
 const char* iterationKernelModeName(ICGN2D1IterationKernelMode mode)
@@ -961,7 +1016,8 @@ const char* fftccBackendName(FftccBackend backend)
 fs::path makeOutputPath(const string& output_dir, const string& output_name, OutputFormat format)
 {
   fs::path output_path = fs::path(output_dir) / output_name;
-  if (format == OutputFormat::RawBinary && output_path.extension() == ".csv")
+  if ((format == OutputFormat::RawBinary || format == OutputFormat::RawPack)
+      && output_path.extension() == ".csv")
   {
     output_path.replace_extension(".bin");
   }
@@ -974,6 +1030,10 @@ fs::path makeSingleOutputPath(const string& output_path, OutputFormat format)
   if (format == OutputFormat::RawBinary && path.extension() == ".csv")
   {
     path.replace_extension(".bin");
+  }
+  else if (format == OutputFormat::RawPack && (path.extension() == ".csv" || path.extension() == ".bin"))
+  {
+    path.replace_extension(".ocraw");
   }
   return path;
 }
@@ -1066,18 +1126,33 @@ bool readRawManifestFrames(const fs::path& path, vector<OutputFrameRecord>& fram
   try
   {
     const Json document = opencorr_cli_io::readJson(path);
-    if (!document.is_object() || document.at("format") != "opencorr-gpu-raw-v1"
-        || document.at("record_bytes") != kRawBinaryRecordBytes
-        || document.at("endianness") != "little" || !document.at("frames").is_array())
+    if (!document.is_object() || document.at("endianness") != "little" || !document.at("frames").is_array())
       throw runtime_error("invalid raw manifest schema");
-    const std::array<const char*, 9> field_names{{"x", "y", "u", "v", "ux", "uy", "vx", "vy", "zncc"}};
-    const auto& fields = document.at("fields");
-    if (!fields.is_array() || fields.size() != field_names.size()) throw runtime_error("invalid raw field layout");
-    for (size_t i = 0; i < field_names.size(); ++i)
-      if (fields[i].at("name") != field_names[i] || fields[i].at("offset") != i * 4
-          || fields[i].at("dtype") != (i < 2 ? "int32" : "float32"))
-        throw runtime_error("invalid raw field layout");
-    if (document.at("csv_field_order") != Json({"x","y","u","v","zncc","uy","vy","ux","vx"}))
+    const string fmt = document.at("format").get<string>();
+    const bool is_pack = (fmt == opencorr_pack::kPackFormatName);
+    const size_t rec_bytes = document.at("record_bytes").get<size_t>();
+    const uint32_t schema_id = document.value("schema_id", 0U);
+    const bool valid_rec = is_pack
+        ? opencorr_pack::packSchemaValid(schema_id, static_cast<uint32_t>(rec_bytes))
+        : (rec_bytes == kRawBinaryRecordBytes);
+    if ((fmt != "opencorr-gpu-raw-v1" && !is_pack) || !valid_rec)
+      throw runtime_error("invalid raw manifest schema");
+    if (!is_pack)
+    {
+      const std::array<const char*, 9> field_names{{"x", "y", "u", "v", "ux", "uy", "vx", "vy", "zncc"}};
+      const auto& fields = document.at("fields");
+      if (!fields.is_array() || fields.size() != field_names.size()) throw runtime_error("invalid raw field layout");
+      for (size_t i = 0; i < field_names.size(); ++i)
+        if (fields[i].at("name") != field_names[i] || fields[i].at("offset") != i * 4
+            || fields[i].at("dtype") != (i < 2 ? "int32" : "float32"))
+          throw runtime_error("invalid raw field layout");
+    }
+    const auto& csv_order = document.at("csv_field_order");
+    const bool valid_csv_order =
+        (csv_order == Json({"x","y","u","v","zncc","uy","vy","ux","vx"}))
+        || (is_pack && csv_order == Json({"x","y","u","v","zncc","uy","vy","ux","vx","sigma_u","sigma_v","sigma_uy","cov_u_uy"}))
+        || (is_pack && csv_order == Json({"x","y","u","ux","uy","uxx","uxy","uyy","v","vx","vy","vxx","vxy","vyy","zncc"}));
+    if (!valid_csv_order)
       throw runtime_error("invalid CSV field order");
     std::set<string> names;
     for (const auto& item : document.at("frames"))
@@ -1086,13 +1161,20 @@ bool readRawManifestFrames(const fs::path& path, vector<OutputFrameRecord>& fram
       frame.tar_path = item.at("tar_path").get<string>();
       frame.output_name = item.at("output_name").get<string>();
       frame.file_name = item.at("file").get<string>();
-      if (!names.insert(frame.file_name).second) throw runtime_error("duplicate manifest frame file");
+      const string uniq_key = is_pack ? frame.output_name : frame.file_name;
+      if (!names.insert(uniq_key).second) throw runtime_error("duplicate manifest frame entry");
       if (!item.at("rows").is_number_unsigned() || !item.at("bytes").is_number_unsigned())
         throw runtime_error("invalid manifest frame size");
       frame.rows = item.at("rows").get<size_t>();
       frame.bytes = item.at("bytes").get<size_t>();
-      if (frame.rows > std::numeric_limits<size_t>::max() / kRawBinaryRecordBytes
-          || frame.bytes != frame.rows * kRawBinaryRecordBytes)
+      if (is_pack)
+      {
+        frame.frame_index = item.value("index", 0U);
+        frame.pack_offset = item.value("offset", uint64_t{0});
+        frame.pack_digest = item.value("digest", string{});
+      }
+      if (frame.rows > std::numeric_limits<size_t>::max() / rec_bytes
+          || frame.bytes != frame.rows * rec_bytes)
         throw runtime_error("raw manifest row/byte count mismatch");
       frame.format_time = item.value("format_sec", 0.0);
       frame.write_time = item.value("write_sec", 0.0);
@@ -1285,68 +1367,68 @@ void appendChar(vector<char>& buffer, size_t& length, char c)
 }
 
 bool serializeCsv(const vector<POI2D>& poi_queue, SerializedCsv& csv_data,
-                  const OutputFilter& filter)
+                  const OutputFilter& filter, int shape_order = 1,
+                  const std::vector<UncertaintyQuad>* uncertainties = nullptr)
 {
-  if (csv_data.buffer.size() < estimateCsvBytes(poi_queue.size()))
+  const bool with_uncert = (shape_order == 1 && uncertainties != nullptr);
+  const char* header = (shape_order == 2)
+      ? "x,y,u,ux,uy,uxx,uxy,uyy,v,vx,vy,vxx,vxy,vyy,zncc\n"
+      : (with_uncert
+             ? "x,y,u,v,zncc,uy,vy,ux,vx,sigma_u,sigma_v,sigma_uy,cov_u_uy\n"
+             : "x,y,u,v,zncc,uy,vy,ux,vx\n");
+  const size_t min_bytes = estimateCsvBytes(poi_queue.size()) * ((shape_order == 2 || with_uncert) ? 2u : 1u);
+  if (csv_data.buffer.size() < min_bytes)
   {
-    csv_data.buffer.resize(estimateCsvBytes(poi_queue.size()));
+    csv_data.buffer.resize(min_bytes);
   }
-
   csv_data.length = 0;
-  if (!appendFormat(csv_data.buffer, csv_data.length, "x,y,u,v,zncc,uy,vy,ux,vx\n"))
+  if (!appendFormat(csv_data.buffer, csv_data.length, "%s", header))
   {
     return false;
   }
 
-  for (const auto& poi : poi_queue)
+  const float qnan = numeric_limits<float>::quiet_NaN();
+  for (size_t idx = 0; idx < poi_queue.size(); ++idx)
   {
+    const auto& poi = poi_queue[idx];
     if (!filter.keep(static_cast<int>(poi.x), static_cast<int>(poi.y)))
     {
       continue;
     }
-    if (!appendInt(csv_data.buffer, csv_data.length, static_cast<int>(poi.x)))
-    {
-      return false;
-    }
+    if (!appendInt(csv_data.buffer, csv_data.length, static_cast<int>(poi.x))) return false;
     appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendInt(csv_data.buffer, csv_data.length, static_cast<int>(poi.y)))
+    if (!appendInt(csv_data.buffer, csv_data.length, static_cast<int>(poi.y))) return false;
+    if (shape_order == 2)
     {
-      return false;
+      for (int k = 0; k < 12; ++k)
+      {
+        appendChar(csv_data.buffer, csv_data.length, ',');
+        if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.p[k])) return false;
+      }
+      appendChar(csv_data.buffer, csv_data.length, ',');
+      if (!appendFloat(csv_data.buffer, csv_data.length, poi.result.zncc)) return false;
     }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.u))
+    else
     {
-      return false;
-    }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.v))
-    {
-      return false;
-    }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.result.zncc))
-    {
-      return false;
-    }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.uy))
-    {
-      return false;
-    }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.vy))
-    {
-      return false;
-    }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.ux))
-    {
-      return false;
-    }
-    appendChar(csv_data.buffer, csv_data.length, ',');
-    if (!appendFloat(csv_data.buffer, csv_data.length, poi.deformation.vx))
-    {
-      return false;
+      const float cols[7] = {
+          poi.deformation.u, poi.deformation.v, poi.result.zncc,
+          poi.deformation.uy, poi.deformation.vy, poi.deformation.ux, poi.deformation.vx};
+      for (int k = 0; k < 7; ++k)
+      {
+        appendChar(csv_data.buffer, csv_data.length, ',');
+        if (!appendFloat(csv_data.buffer, csv_data.length, cols[k])) return false;
+      }
+      if (with_uncert)
+      {
+        const UncertaintyQuad uq = (idx < uncertainties->size())
+            ? (*uncertainties)[idx]
+            : UncertaintyQuad{qnan, qnan, qnan, qnan};
+        for (int k = 0; k < 4; ++k)
+        {
+          appendChar(csv_data.buffer, csv_data.length, ',');
+          if (!appendFloat(csv_data.buffer, csv_data.length, uq[k])) return false;
+        }
+      }
     }
     appendChar(csv_data.buffer, csv_data.length, '\n');
   }
@@ -1702,7 +1784,8 @@ public:
   }
 
   bool submit(string output_path, PublishedPoiBuffer poi_queue,
-              const OutputFilter& filter, double& wait_time, double& enqueue_time)
+              const OutputFilter& filter, double& wait_time, double& enqueue_time,
+              int shape_order = 1, SharedUncertaintyVec uncertainties = nullptr)
   {
     int slot_index = acquireSlot(wait_time);
     if (slot_index < 0)
@@ -1715,6 +1798,8 @@ public:
     slot.output_path = std::move(output_path);
     slot.poi_queue = std::move(poi_queue);
     slot.filter = filter;
+    slot.shape_order = shape_order;
+    slot.uncertainties = std::move(uncertainties);
     enqueue_time = omp_get_wtime() - enqueue_start;
 
     {
@@ -1776,6 +1861,8 @@ private:
     PublishedPoiBuffer poi_queue;
     SerializedCsv csv_data;
     OutputFilter filter;
+    int shape_order = 1;
+    SharedUncertaintyVec uncertainties;
   };
 
   int acquireSlot(double& wait_time)
@@ -1839,7 +1926,7 @@ private:
         }
         else
         {
-          success = serializeCsv(*slot.poi_queue, slot.csv_data, slot.filter);
+          success = serializeCsv(*slot.poi_queue, slot.csv_data, slot.filter, slot.shape_order, slot.uncertainties.get());
           format_time = omp_get_wtime() - format_start;
           if (success)
           {
@@ -1901,6 +1988,55 @@ private:
 // cheap place to hold the queue that absorbs writer jitter.
 // Both stages are single-threaded and both queues are FIFO, so completed frames
 // keep submission order for the manifest.
+class PinnedOrHeapBuffer
+{
+public:
+  PinnedOrHeapBuffer() = default;
+  ~PinnedOrHeapBuffer() { release(); }
+  PinnedOrHeapBuffer(const PinnedOrHeapBuffer&) = delete;
+  PinnedOrHeapBuffer& operator=(const PinnedOrHeapBuffer&) = delete;
+
+  char* data() noexcept { return ptr_; }
+  const char* data() const noexcept { return ptr_; }
+  size_t capacity() const noexcept { return capacity_; }
+
+  void ensureCapacity(size_t bytes)
+  {
+    if (bytes <= capacity_ && ptr_ != nullptr) return;
+    release();
+    if (bytes == 0) return;
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_DEVICE_SEQUENCE_LOOP)
+    ptr_ = static_cast<char*>(DeviceSequenceRunner::allocPinnedBytes(bytes));
+    pinned_ = true;
+#else
+    heap_.resize(bytes);
+    ptr_ = heap_.data();
+    pinned_ = false;
+#endif
+    capacity_ = bytes;
+  }
+
+  void release() noexcept
+  {
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_DEVICE_SEQUENCE_LOOP)
+    if (pinned_ && ptr_ != nullptr)
+    {
+      DeviceSequenceRunner::freePinnedBytes(ptr_);
+    }
+#endif
+    heap_.clear();
+    ptr_ = nullptr;
+    capacity_ = 0;
+    pinned_ = false;
+  }
+
+private:
+  char* ptr_ = nullptr;
+  size_t capacity_ = 0;
+  bool pinned_ = false;
+  vector<char> heap_;
+};
+
 class AsyncRawBinaryWriter
 {
 public:
@@ -1948,6 +2084,67 @@ public:
     return true;
   }
 
+  int acquirePrepackedPayload(size_t capacity_bytes, void*& out_ptr, double& wait_time)
+  {
+    double wait_start = omp_get_wtime();
+    int payload_index = -1;
+    {
+      unique_lock<mutex> lock(mutex_);
+      cv_format_.wait(lock, [&]
+      {
+        return stop_ || !free_payloads_.empty();
+      });
+      wait_time = omp_get_wtime() - wait_start;
+      if (!last_success_)
+      {
+        cerr << last_error_ << endl;
+        return -1;
+      }
+      if (stop_) return -1;
+      payload_index = free_payloads_.front();
+      free_payloads_.erase(free_payloads_.begin());
+      ++publish_in_flight_;
+    }
+    Payload& payload = payloads_[payload_index];
+    payload.pinned_buffer.ensureCapacity(capacity_bytes);
+    payload.use_pinned = true;
+    out_ptr = payload.pinned_buffer.data();
+    return payload_index;
+  }
+
+  void releasePrepackedPayload(int payload_index) noexcept
+  {
+    if (payload_index < 0) return;
+    {
+      lock_guard<mutex> lock(mutex_);
+      --publish_in_flight_;
+      free_payloads_.push_back(payload_index);
+    }
+    cv_format_.notify_one();
+    cv_drain_.notify_all();
+  }
+
+  bool submitPrepackedPayload(int payload_index, const string& output_path,
+                              OutputFrameRecord frame, size_t rows, size_t bytes,
+                              double& enqueue_time)
+  {
+    double enqueue_start = omp_get_wtime();
+    Payload& payload = payloads_[payload_index];
+    payload.used = bytes;
+    payload.output_path = output_path;
+    payload.frame = std::move(frame);
+    payload.frame.rows = rows;
+    payload.frame.bytes = bytes;
+    payload.digest.clear();
+    {
+      lock_guard<mutex> lock(mutex_);
+      prepacked_digest_queue_.push_back(payload_index);
+    }
+    enqueue_time = omp_get_wtime() - enqueue_start;
+    cv_format_.notify_one();
+    return true;
+  }
+
   bool finish()
   {
     unique_lock<mutex> lock(mutex_);
@@ -1958,7 +2155,7 @@ public:
 
     cv_drain_.wait(lock, [&]
     {
-      return ready_slots_.empty() && in_flight_ == 0
+      return ready_slots_.empty() && prepacked_digest_queue_.empty() && in_flight_ == 0
              && ready_payloads_.empty() && publish_in_flight_ == 0;
     });
 
@@ -2023,6 +2220,8 @@ private:
   struct Payload
   {
     vector<char> buffer;
+    PinnedOrHeapBuffer pinned_buffer;
+    bool use_pinned = false;
     size_t used = 0;
     string output_path;
     string digest;
@@ -2062,22 +2261,50 @@ private:
     {
       int slot_index = -1;
       int payload_index = -1;
+      bool prepacked_only = false;
       {
         unique_lock<mutex> lock(mutex_);
         cv_format_.wait(lock, [&]
         {
-          return (stop_ && ready_slots_.empty())
+          return (stop_ && ready_slots_.empty() && prepacked_digest_queue_.empty())
+                 || !prepacked_digest_queue_.empty()
                  || (!ready_slots_.empty() && !free_payloads_.empty());
         });
-        if (ready_slots_.empty())
+        if (!prepacked_digest_queue_.empty())
+        {
+          payload_index = prepacked_digest_queue_.front();
+          prepacked_digest_queue_.erase(prepacked_digest_queue_.begin());
+          prepacked_only = true;
+        }
+        else if (ready_slots_.empty())
         {
           return; // implies stop_
         }
-
-        slot_index = ready_slots_.front();
-        ready_slots_.erase(ready_slots_.begin());
-        payload_index = free_payloads_.front();
-        free_payloads_.erase(free_payloads_.begin());
+        else
+        {
+          slot_index = ready_slots_.front();
+          ready_slots_.erase(ready_slots_.begin());
+          payload_index = free_payloads_.front();
+          free_payloads_.erase(free_payloads_.begin());
+        }
+      }
+      if (prepacked_only)
+      {
+        Payload& payload = payloads_[payload_index];
+        double digest_time = 0.0;
+        if (session_ != nullptr)
+        {
+          double digest_start = omp_get_wtime();
+          payload.digest = opencorr_cli_io::digest(payload.pinned_buffer.data(), payload.used);
+          digest_time = omp_get_wtime() - digest_start;
+        }
+        {
+          lock_guard<mutex> lock(mutex_);
+          ready_payloads_.push_back(payload_index);
+          total_format_time_ += digest_time;
+        }
+        cv_publish_.notify_one();
+        continue;
       }
 
       Slot& slot = slots_[slot_index];
@@ -2103,6 +2330,7 @@ private:
       catch (const exception& ex) { ErrorLine() << "raw serializer: " << ex.what(); }
       if (success)
       {
+        payload.use_pinned = false;
         payload.used = stats.bytes;
         payload.output_path = slot.output_path;
         payload.frame = slot.frame;
@@ -2165,7 +2393,8 @@ private:
       try
       {
         const string* digest_ptr = payload.digest.empty() ? nullptr : &payload.digest;
-        success = publishBytes(payload.output_path, payload.buffer.data(), payload.used, session_, digest_ptr);
+        const char* data_ptr = payload.use_pinned ? payload.pinned_buffer.data() : payload.buffer.data();
+        success = publishBytes(payload.output_path, data_ptr, payload.used, session_, digest_ptr);
       }
       catch (const exception& ex) { ErrorLine() << "raw writer: " << ex.what(); }
       double write_time = omp_get_wtime() - write_start;
@@ -2215,6 +2444,7 @@ private:
   vector<int> free_slots_;
   vector<int> ready_slots_;
   vector<int> free_payloads_;
+  vector<int> prepacked_digest_queue_;
   vector<int> ready_payloads_;
   vector<OutputFrameRecord> completed_frames_;
   int in_flight_ = 0;
@@ -2227,18 +2457,407 @@ CliOptions defaultOptions();
 
 // Usage errors print this to stderr and exit 1; --help prints it to stdout,
 // followed by every option with its default, and exits 0.
+class AsyncRawPackWriter
+{
+public:
+  explicit AsyncRawPackWriter(OutputSession* session = nullptr, int worker_count = 4)
+      : session_(session), worker_count_(max(1, min(worker_count, 8)))
+  {
+    for (int i = 0; i < kNumSlots; ++i)
+    {
+      free_slots_.push_back(i);
+    }
+  }
+
+  ~AsyncRawPackWriter()
+  {
+    try { finish(); } catch (...) {}
+  }
+
+  void open(const fs::path& pack_path,
+            uint32_t frame_count,
+            const vector<opencorr_pack::GridPoint>& grid,
+            const string& contract_digest_hex,
+            bool resume_existing,
+            opencorr_pack::PackSchema schema = opencorr_pack::PackSchema::FirstOrder28)
+  {
+    schema_ = schema;
+    pack_writer_.open(pack_path, frame_count, grid, contract_digest_hex, resume_existing, schema);
+    opened_ = true;
+    workers_.reserve(static_cast<size_t>(worker_count_));
+    for (int w = 0; w < worker_count_; ++w)
+    {
+      workers_.emplace_back(&AsyncRawPackWriter::workerMain, this);
+    }
+  }
+
+  const opencorr_pack::PackHeader& header() const noexcept { return pack_writer_.header(); }
+
+  bool submit(uint32_t frame_index, string frame_key, OutputFrameRecord frame,
+              PublishedPoiBuffer poi_queue, const OutputFilter& filter,
+              double& wait_time, double& enqueue_time,
+              SharedUncertaintyVec uncertainties = nullptr)
+  {
+    double wait_start = omp_get_wtime();
+    int slot_index = -1;
+    {
+      unique_lock<mutex> lock(mutex_);
+      cv_free_.wait(lock, [&] { return stop_ || !free_slots_.empty(); });
+      wait_time = omp_get_wtime() - wait_start;
+      if (!last_success_)
+      {
+        cerr << last_error_ << endl;
+        return false;
+      }
+      if (stop_) return false;
+      slot_index = free_slots_.front();
+      free_slots_.erase(free_slots_.begin());
+      ++in_flight_;
+    }
+
+    double enqueue_start = omp_get_wtime();
+    Slot& slot = slots_[slot_index];
+    slot.frame_index = frame_index;
+    slot.frame_key = std::move(frame_key);
+    slot.frame = std::move(frame);
+    slot.poi_queue = std::move(poi_queue);
+    slot.uncertainties = std::move(uncertainties);
+    slot.filter = filter;
+    slot.prepacked = false;
+    slot.use_pinned = false;
+    slot.used_bytes = 0;
+    slot.rows = 0;
+    enqueue_time = omp_get_wtime() - enqueue_start;
+
+    {
+      lock_guard<mutex> lock(mutex_);
+      ready_slots_.push_back(slot_index);
+    }
+    cv_ready_.notify_one();
+    return true;
+  }
+
+  int acquirePrepackedSlot(size_t capacity_bytes, void*& out_ptr, double& wait_time)
+  {
+    double wait_start = omp_get_wtime();
+    int slot_index = -1;
+    {
+      unique_lock<mutex> lock(mutex_);
+      cv_free_.wait(lock, [&] { return stop_ || !free_slots_.empty(); });
+      wait_time = omp_get_wtime() - wait_start;
+      if (!last_success_)
+      {
+        cerr << last_error_ << endl;
+        return -1;
+      }
+      if (stop_) return -1;
+      slot_index = free_slots_.front();
+      free_slots_.erase(free_slots_.begin());
+      ++in_flight_;
+    }
+    Slot& slot = slots_[slot_index];
+    slot.pinned_buffer.ensureCapacity(capacity_bytes);
+    slot.use_pinned = true;
+    out_ptr = slot.pinned_buffer.data();
+    return slot_index;
+  }
+
+  void releasePrepackedSlot(int slot_index) noexcept
+  {
+    if (slot_index < 0) return;
+    {
+      lock_guard<mutex> lock(mutex_);
+      --in_flight_;
+      free_slots_.push_back(slot_index);
+    }
+    cv_free_.notify_one();
+    cv_drain_.notify_all();
+  }
+
+  bool submitPrepackedSlot(int slot_index, uint32_t frame_index, string frame_key,
+                           OutputFrameRecord frame, size_t rows, size_t bytes,
+                           double& enqueue_time)
+  {
+    double enqueue_start = omp_get_wtime();
+    Slot& slot = slots_[slot_index];
+    slot.frame_index = frame_index;
+    slot.frame_key = std::move(frame_key);
+    slot.frame = std::move(frame);
+    slot.poi_queue.reset();
+    slot.prepacked = true;
+    slot.rows = rows;
+    slot.used_bytes = bytes;
+    enqueue_time = omp_get_wtime() - enqueue_start;
+    {
+      lock_guard<mutex> lock(mutex_);
+      ready_slots_.push_back(slot_index);
+    }
+    cv_ready_.notify_one();
+    return true;
+  }
+
+  bool finish(bool sync_file = true)
+  {
+    unique_lock<mutex> lock(mutex_);
+    if (stopped_) return last_success_;
+    cv_drain_.wait(lock, [&] { return ready_slots_.empty() && in_flight_ == 0; });
+    bool success = last_success_;
+    string error_message = last_error_;
+    stop_ = true;
+    stopped_ = true;
+    cv_ready_.notify_all();
+    lock.unlock();
+
+    for (auto& t : workers_)
+    {
+      if (t.joinable()) t.join();
+    }
+    workers_.clear();
+
+    if (opened_)
+    {
+      try
+      {
+        if (success && sync_file) pack_writer_.sync();
+        pack_writer_.close();
+      }
+      catch (const exception& ex)
+      {
+        success = false;
+        error_message = string("Error: raw-pack sync/close failed: ") + ex.what();
+      }
+      opened_ = false;
+    }
+
+    if (!success && !error_message.empty())
+    {
+      cerr << error_message << endl;
+    }
+    return success;
+  }
+
+  vector<OutputFrameRecord> completedFrames() const
+  {
+    lock_guard<mutex> lock(mutex_);
+    vector<OutputFrameRecord> sorted = completed_frames_;
+    sort(sorted.begin(), sorted.end(), [](const OutputFrameRecord& a, const OutputFrameRecord& b) {
+      return a.frame_index < b.frame_index;
+    });
+    return sorted;
+  }
+
+  double totalFormatTime() const
+  {
+    lock_guard<mutex> lock(mutex_);
+    return total_format_time_;
+  }
+
+  double totalWriteTime() const
+  {
+    lock_guard<mutex> lock(mutex_);
+    return total_write_time_;
+  }
+
+private:
+  static constexpr int kNumSlots = 8;
+
+  struct Slot
+  {
+    uint32_t frame_index = 0;
+    string frame_key;
+    OutputFrameRecord frame;
+    PublishedPoiBuffer poi_queue;
+    SharedUncertaintyVec uncertainties;
+    OutputFilter filter;
+    bool prepacked = false;
+    size_t rows = 0;
+    size_t used_bytes = 0;
+    vector<char> buffer;
+    PinnedOrHeapBuffer pinned_buffer;
+    bool use_pinned = false;
+  };
+
+  static void formatPack(opencorr_pack::PackSchema schema,
+                         const vector<POI2D>& poi_queue,
+                         const std::vector<UncertaintyQuad>* uncertainties,
+                         const OutputFilter& filter,
+                         vector<char>& buffer, size_t& out_rows, size_t& out_bytes,
+                         double& out_format_time)
+  {
+    double t0 = omp_get_wtime();
+    const size_t rec_bytes = opencorr_pack::packSchemaRecordBytes(schema);
+    const size_t cap = poi_queue.size() * rec_bytes;
+    if (buffer.size() < cap) buffer.resize(cap);
+    char* cursor = buffer.data();
+    const float qnan = numeric_limits<float>::quiet_NaN();
+    for (size_t idx = 0; idx < poi_queue.size(); ++idx)
+    {
+      const auto& poi = poi_queue[idx];
+      const int32_t x = static_cast<int32_t>(poi.x);
+      const int32_t y = static_cast<int32_t>(poi.y);
+      if (!filter.keep(x, y)) continue;
+      if (schema == opencorr_pack::PackSchema::SecondOrder52)
+      {
+        float rec[13];
+        for (int k = 0; k < 12; ++k) rec[k] = poi.deformation.p[k];
+        rec[12] = poi.result.zncc;
+        memcpy(cursor, rec, sizeof(rec));
+        cursor += sizeof(rec);
+      }
+      else if (schema == opencorr_pack::PackSchema::FirstOrderUncert44)
+      {
+        const UncertaintyQuad uq = (uncertainties != nullptr && idx < uncertainties->size())
+            ? (*uncertainties)[idx]
+            : UncertaintyQuad{qnan, qnan, qnan, qnan};
+        const float rec[11] = {
+            poi.deformation.u, poi.deformation.v, poi.deformation.ux, poi.deformation.uy,
+            poi.deformation.vx, poi.deformation.vy, poi.result.zncc,
+            uq[0], uq[1], uq[2], uq[3]};
+        memcpy(cursor, rec, sizeof(rec));
+        cursor += sizeof(rec);
+      }
+      else
+      {
+        const float rec[7] = {
+            poi.deformation.u, poi.deformation.v, poi.deformation.ux, poi.deformation.uy,
+            poi.deformation.vx, poi.deformation.vy, poi.result.zncc};
+        memcpy(cursor, rec, sizeof(rec));
+        cursor += sizeof(rec);
+      }
+    }
+    out_bytes = static_cast<size_t>(cursor - buffer.data());
+    out_rows = out_bytes / rec_bytes;
+    out_format_time = omp_get_wtime() - t0;
+  }
+
+  void workerMain()
+  {
+    while (true)
+    {
+      int slot_index = -1;
+      {
+        unique_lock<mutex> lock(mutex_);
+        cv_ready_.wait(lock, [&] { return stop_ || !ready_slots_.empty(); });
+        if (ready_slots_.empty()) return;
+        slot_index = ready_slots_.front();
+        ready_slots_.erase(ready_slots_.begin());
+      }
+
+      Slot& slot = slots_[slot_index];
+      double format_time = 0.0;
+      double write_time = 0.0;
+      bool success = false;
+      string err;
+      OutputFrameRecord completed = std::move(slot.frame);
+      completed.frame_index = slot.frame_index;
+      try
+      {
+        size_t rows = slot.rows;
+        size_t bytes = slot.used_bytes;
+        if (!slot.prepacked)
+        {
+          formatPack(schema_, *slot.poi_queue, slot.uncertainties.get(), slot.filter, slot.buffer, rows, bytes, format_time);
+        }
+        const char* payload_ptr = slot.use_pinned ? slot.pinned_buffer.data() : slot.buffer.data();
+        double digest_start = omp_get_wtime();
+        const string digest = opencorr_cli_io::digest(payload_ptr, bytes);
+        format_time += omp_get_wtime() - digest_start;
+
+        double w_start = omp_get_wtime();
+        uint64_t offset = pack_writer_.frameOffset(slot.frame_index);
+        {
+          lock_guard<mutex> wlock(write_mutex_);
+          const bool already_committed = session_ != nullptr && session_->packFrameCommitted(slot.frame_index);
+          if (!already_committed)
+          {
+            offset = pack_writer_.writeFrame(slot.frame_index, payload_ptr, bytes);
+          }
+          if (session_ != nullptr)
+          {
+            session_->recordPackFrame(slot.frame_index, slot.frame_key, offset, bytes, rows, digest);
+          }
+        }
+        write_time = omp_get_wtime() - w_start;
+
+        completed.rows = rows;
+        completed.bytes = bytes;
+        completed.pack_offset = offset;
+        completed.pack_digest = digest;
+        completed.format_time = format_time;
+        completed.write_time = write_time;
+        success = true;
+      }
+      catch (const exception& ex)
+      {
+        err = string("Error: raw-pack worker failed for frame ")
+              + to_string(slot.frame_index) + ": " + ex.what();
+        ErrorLine() << err;
+      }
+
+      {
+        lock_guard<mutex> lock(mutex_);
+        if (!success)
+        {
+          last_success_ = false;
+          if (last_error_.empty()) last_error_ = err;
+        }
+        else
+        {
+          completed_frames_.push_back(std::move(completed));
+        }
+        slot.poi_queue.reset();
+        slot.frame_key.clear();
+        slot.frame = OutputFrameRecord();
+        total_format_time_ += format_time;
+        total_write_time_ += write_time;
+        --in_flight_;
+        free_slots_.push_back(slot_index);
+      }
+      cv_free_.notify_one();
+      cv_drain_.notify_all();
+    }
+  }
+
+  OutputSession* session_ = nullptr;
+  int worker_count_ = 4;
+  bool opened_ = false;
+  opencorr_pack::PackSchema schema_ = opencorr_pack::PackSchema::FirstOrder28;
+  opencorr_pack::PackFileWriter pack_writer_;
+  array<Slot, kNumSlots> slots_;
+  vector<thread> workers_;
+  mutable mutex mutex_;
+  mutex write_mutex_;
+  condition_variable cv_ready_;
+  condition_variable cv_free_;
+  condition_variable cv_drain_;
+  bool stop_ = false;
+  bool stopped_ = false;
+  bool last_success_ = true;
+  string last_error_;
+  vector<int> free_slots_;
+  vector<int> ready_slots_;
+  int in_flight_ = 0;
+  vector<OutputFrameRecord> completed_frames_;
+  double total_format_time_ = 0.0;
+  double total_write_time_ = 0.0;
+};
+
 void printUsage(ostream& out, bool with_defaults)
 {
   out << "FastICGN (opencorr_cli_cuda_mvp)" << endl;
   out << "Usage: opencorr_cli_cuda_mvp <ref_image> <tar_image> <subset_radius> <grid_space> <output_path>" << endl;
   out << "       [--subset-size N] [--gpu-device N] [--max-iter M] [--conv-threshold T] [--line y1,y2] [--threads N] [--dual-gpu]" << endl;
-  out << "       [--output-format csv|raw] [--diagnostics|--diagnostics-dir DIR] [--kernel legacy|warp] [--fftcc cpu|gpu]" << endl;
+  out << "       [--output-format csv|raw|raw-pack] [--diagnostics|--diagnostics-dir DIR] [--kernel legacy|warp] [--fftcc cpu|gpu]" << endl;
   out << "       [--input-depth 8|12|16|auto] [--input-align right|left|auto] [--input-normalize none|to-8|to-16|unit]" << endl;
+  out << "       [--subset-radius R|Rx,Ry] [--interp auto|lut|onthefly] [--uncertainty] [--shape-order 1|2]" << endl;
   out << "       [--output-roi x1,y1,x2,y2] [--output-step N] [--durability rename|fsync] [--quiet]" << endl;
   out << "   or: opencorr_cli_cuda_mvp --multi-frame --ref <ref_image> --tar-list <tar_list.txt> --output-dir <output_dir>" << endl;
   out << "       <subset_radius> <grid_space> [--subset-size N] [--gpu-device N] [--max-iter M] [--conv-threshold T] [--line y1,y2]" << endl;
-  out << "       [--threads N] [--dual-gpu] [--skip-fftcc|--no-skip-fftcc] [--output-format csv|raw]" << endl;
-  out << "       [--poi-fallback|--no-poi-fallback] [--temporal-extrapolation] [--preload|--no-preload] [--decode-threads N]" << endl;
+  out << "       [--threads N] [--dual-gpu] [--skip-fftcc|--no-skip-fftcc] [--output-format csv|raw|raw-pack]" << endl;
+  out << "       [--poi-fallback|--no-poi-fallback] [--poi-fallback-backoff|--no-poi-fallback-backoff]" << endl;
+  out << "       [--temporal-extrapolation] [--preload|--no-preload] [--decode-threads N]" << endl;
+  out << "       [--subset-radius R|Rx,Ry] [--interp auto|lut|onthefly] [--uncertainty] [--shape-order 1|2]" << endl;
+  out << "       [--compute-roi x0,x1,y0,y1] [--mask PATH] [--mask-policy subset|center]" << endl;
   out << "       [--diagnostics|--diagnostics-dir DIR] [--kernel legacy|warp] [--fftcc cpu|gpu]" << endl;
   out << "       [--output-roi x1,y1,x2,y2] [--output-step N]" << endl;
   out << "       [--input-depth 8|12|16|auto] [--input-align right|left|auto] [--input-normalize none|to-8|to-16|unit]" << endl;
@@ -2280,7 +2899,11 @@ void printUsage(ostream& out, bool with_defaults)
   const auto onOff = [](bool value) { return value ? "on" : "off"; };
   out << endl;
   out << "Options (default in brackets):" << endl;
-  out << "  --subset-size N               odd subset SIZE in pixels, instead of the positional radius [unset]" << endl;
+  out << "  --subset-size S|WxH           odd subset SIZE in pixels (square or WxH), instead of the positional radius [unset]" << endl;
+  out << "  --subset-radius R|Rx,Ry       subset RADIUS in pixels (square or Rx,Ry), instead of the positional radius [unset]" << endl;
+  out << "  --interp auto|lut|onthefly    cubic B-spline target interpolation mode [auto]" << endl;
+  out << "  --uncertainty                 compute per-POI Cramér-Rao displacement uncertainty (order 1 only) [off]" << endl;
+  out << "  --shape-order 1|2             ICGN shape function order (1 = affine, 2 = quadratic) [1]" << endl;
   out << "  --gpu-device N                CUDA device for FFTCC and ICGN [" << defaults.gpu_device << "]" << endl;
   out << "  --dual-gpu                    split the ICGN POIs across CUDA devices 0 and 1 [" << onOff(defaults.dual_gpu) << "]" << endl;
   out << "  --max-iter M                  maximum ICGN iterations per POI [" << defaults.max_iteration << "]" << endl;
@@ -2293,8 +2916,11 @@ void printUsage(ostream& out, bool with_defaults)
   out << "  --fftcc cpu|gpu               FFTCC initial-guess backend [" << fftccBackendName(defaults.fftcc_backend) << " in this build]" << endl;
   out << "  --threads N                   host OpenMP threads [logical CPUs - 1, at least 1: " << defaults.num_threads << " here]" << endl;
   out << "  --line y1,y2,...              compute only these image rows; repeatable [all rows]" << endl;
-  out << "  --output-format csv|raw       payload encoding; binary is accepted for raw [" << outputFormatName(defaults.output_format) << "]" << endl;
+  out << "  --output-format csv|raw|raw-pack  payload encoding; binary is accepted for raw [" << outputFormatName(defaults.output_format) << "]" << endl;
   out << "  --binary-output               same as --output-format raw [off]" << endl;
+  out << "  --compute-roi x0,x1,y0,y1     compute only POIs inside inclusive x=[x0..x1], y=[y0..y1] [off]" << endl;
+  out << "  --mask PATH                   8-bit single-channel mask image (nonzero = valid domain) [off]" << endl;
+  out << "  --mask-policy subset|center   require whole subset or center pixel inside --mask [subset]" << endl;
   out << "  --output-roi x1,y1,x2,y2      write only POIs inside this inclusive rectangle [off]" << endl;
   out << "  --output-step N               write only POIs whose x and y are multiples of N [" << defaults.output_filter.step << "]" << endl;
   out << "  --diagnostics                 also write per-POI iteration/convergence CSV files [" << onOff(defaults.diagnostics_enabled) << "]" << endl;
@@ -2309,6 +2935,7 @@ void printUsage(ostream& out, bool with_defaults)
   out << "Multi-frame only (accepted and ignored in single-frame mode):" << endl;
   out << "  --skip-fftcc | --no-skip-fftcc    seed each frame after the first from the previous one [" << onOff(defaults.skip_fftcc) << "]" << endl;
   out << "  --poi-fallback | --no-poi-fallback  re-seed failed POIs one by one [" << onOff(defaults.poi_fallback) << "]" << endl;
+  out << "  --poi-fallback-backoff | --no-poi-fallback-backoff  3-frame grace + 4/8/16 exponential backoff [" << onOff(defaults.poi_fallback_backoff) << "]" << endl;
   out << "  --temporal-extrapolation | --no-temporal-extrapolation  two-frame displacement extrapolation seed ["
       << onOff(defaults.temporal_extrapolation) << "]" << endl;
   out << "  --preload | --no-preload      decode the next target image in the background [" << onOff(defaults.preload_enabled) << "]" << endl;
@@ -2444,8 +3071,13 @@ bool parseOutputFormatStrict(const string& text, OutputFormat& output_format, st
     output_format = OutputFormat::RawBinary;
     return true;
   }
+  if (text == "raw-pack")
+  {
+    output_format = OutputFormat::RawPack;
+    return true;
+  }
 
-  error = "--output-format must be csv or raw, got '" + text + "'";
+  error = "--output-format must be csv, raw, or raw-pack, got '" + text + "'";
   return false;
 }
 
@@ -2617,6 +3249,52 @@ bool parseInputNormalizeStrict(const string& text, ImageInputNormalize& normaliz
   return false;
 }
 
+bool isDomainParseError(const string& error)
+{
+  return error.find("--compute-roi") != string::npos
+      || error.find("--mask") != string::npos
+      || error.find("--output-roi") != string::npos
+      || error.find("--interp") != string::npos
+      || error.find("--uncertainty") != string::npos
+      || error.find("--shape-order") != string::npos
+      || error.find("--subset-radius") != string::npos;
+}
+
+bool validateM4Options(const CliOptions& options, string& error)
+{
+  if (options.uncertainty_enabled && options.shape_order != 1)
+  {
+    error = "--uncertainty is only supported for first-order DIC (--shape-order 1)";
+    return false;
+  }
+  if (options.uncertainty_enabled && options.output_format == OutputFormat::RawBinary)
+  {
+    error = "--uncertainty supports --output-format csv or raw-pack (FirstOrderUncert44); legacy raw is 36B fixed";
+    return false;
+  }
+  if (options.shape_order == 2 && options.output_format == OutputFormat::RawBinary)
+  {
+    error = "--shape-order 2 supports --output-format csv or raw-pack (SecondOrder52); legacy raw is first-order only";
+    return false;
+  }
+  return true;
+}
+
+vector<opencorr_pack::GridPoint> buildFilteredPackGrid(const vector<POI2D>& poi_template,
+                                                       const OutputFilter& filter)
+{
+  vector<opencorr_pack::GridPoint> grid;
+  grid.reserve(poi_template.size());
+  for (const auto& poi : poi_template)
+  {
+    const int32_t x = static_cast<int32_t>(poi.x);
+    const int32_t y = static_cast<int32_t>(poi.y);
+    if (!filter.keep(x, y)) continue;
+    grid.push_back({x, y});
+  }
+  return grid;
+}
+
 bool validateInputOptions(const CliOptions& options, string& error)
 {
 #ifndef OPENCORR_GPU_MVP_USE_CUDA
@@ -2681,10 +3359,11 @@ vector<POI2D> buildPoiQueue(const Image2D& ref_img, int subset_radius, int grid_
 }
 
 bool writeCsv(const string& output_path, const vector<POI2D>& poi_queue,
-              const OutputFilter& filter)
+              const OutputFilter& filter, int shape_order = 1,
+              const std::vector<UncertaintyQuad>* uncertainties = nullptr)
 {
   SerializedCsv csv_data;
-  if (!serializeCsv(poi_queue, csv_data, filter))
+  if (!serializeCsv(poi_queue, csv_data, filter, shape_order, uncertainties))
   {
     ErrorLine() << "failed to serialize CSV data for " << output_path;
     return false;
@@ -2821,10 +3500,183 @@ void writeEngineMetadata(ostringstream& out, const CliOptions& options,
   out << "\n" << indent << "},\n";
 }
 
+void writeDomainMetadata(ostringstream& out,
+                         const opencorr_domain::DomainBuildResult& domain,
+                         const opencorr_domain::DomainSpec& spec,
+                         const char* indent)
+{
+  out << indent << "\"domain\": {\n";
+  out << indent << "  \"mode\": \"" << jsonEscape(domain.mode) << "\",\n";
+  out << indent << "  \"total_grid_pois\": " << domain.total_grid_pois << ",\n";
+  out << indent << "  \"domain_active_pois\": " << domain.domain_active_pois << ",\n";
+  out << indent << "  \"domain_excluded_pois\": " << domain.domain_excluded_pois << ",\n";
+  out << indent << "  \"compute_roi\": ";
+  if (spec.compute_roi.enabled)
+  {
+    out << "{\"x0\": " << spec.compute_roi.x0 << ", \"x1\": " << spec.compute_roi.x1
+        << ", \"y0\": " << spec.compute_roi.y0 << ", \"y1\": " << spec.compute_roi.y1 << "}";
+  }
+  else
+  {
+    out << "null";
+  }
+  out << ",\n";
+  out << indent << "  \"mask_policy\": \"" << opencorr_domain::maskPolicyName(spec.mask_policy) << "\",\n";
+  out << indent << "  \"mask_sha256\": ";
+  if (domain.has_mask && !domain.mask_sha256.empty())
+  {
+    out << "\"" << jsonEscape(domain.mask_sha256) << "\"";
+  }
+  else
+  {
+    out << "null";
+  }
+  out << "\n" << indent << "},\n";
+}
+
+bool writeRawPackManifest(const fs::path& manifest_path, const string& ref_path,
+                          const string& tar_list_path, const string& output_dir,
+                          const string& container_name,
+                          const opencorr_pack::PackHeader& hdr,
+                          int subset_radius, int grid_space, const CliOptions& options,
+                          const opencorr_domain::DomainBuildResult& domain,
+                          const vector<OutputFrameRecord>& frames,
+                          const InputDepthAudit& input_audit)
+{
+  ostringstream out;
+  out << "{\n";
+  out << "  \"format\": \"" << opencorr_pack::kPackFormatName << "\",\n";
+  out << "  \"endianness\": \"little\",\n";
+  out << "  \"container\": \"" << jsonEscape(container_name) << "\",\n";
+  const auto pack_schema = static_cast<opencorr_pack::PackSchema>(hdr.schema);
+  out << "  \"schema_id\": " << hdr.schema << ",\n";
+  out << "  \"schema\": \"" << opencorr_pack::packSchemaName(pack_schema) << "\",\n";
+  out << "  \"record_bytes\": " << hdr.record_bytes << ",\n";
+  out << "  \"header_bytes\": " << hdr.header_bytes << ",\n";
+  out << "  \"grid_offset\": " << hdr.grid_offset << ",\n";
+  out << "  \"data_offset\": " << hdr.data_offset << ",\n";
+  out << "  \"frame_stride\": " << hdr.frame_stride << ",\n";
+  out << "  \"poi_count\": " << hdr.poi_count << ",\n";
+  out << "  \"ref_path\": \"" << jsonEscape(ref_path) << "\",\n";
+  out << "  \"tar_list_path\": \"" << jsonEscape(tar_list_path) << "\",\n";
+  out << "  \"output_dir\": \"" << jsonEscape(output_dir) << "\",\n";
+  out << "  \"subset_radius\": " << subset_radius << ",\n";
+  out << "  \"grid_space\": " << grid_space << ",\n";
+  out << "  \"conv_threshold\": " << options.conv_threshold << ",\n";
+  out << "  \"max_iteration\": " << options.max_iteration << ",\n";
+  out << "  \"durability\": \""
+      << opencorr_cli_io::durabilityName(opencorr_cli_io::defaultDurability()) << "\",\n";
+  writeEngineMetadata(out, options, "  ");
+  writeDomainMetadata(out, domain, options.domain_spec, "  ");
+  if (options.output_filter.active())
+  {
+    out << "  \"output_filter\": {\n";
+    out << "    \"roi_enabled\": " << (options.output_filter.roi_enabled ? "true" : "false");
+    if (options.output_filter.roi_enabled)
+    {
+      out << ",\n    \"roi\": [" << options.output_filter.roi_x1 << ", "
+          << options.output_filter.roi_y1 << ", " << options.output_filter.roi_x2
+          << ", " << options.output_filter.roi_y2 << "]";
+    }
+    out << ",\n    \"step\": " << options.output_filter.step << "\n";
+    out << "  },\n";
+  }
+  out << "  \"input_image\": {\n";
+  out << "    \"depth\": \"" << imageInputDepthModeName(options.input_options.depth) << "\",\n";
+  out << "    \"align\": \"" << imageInputAlignmentName(options.input_options.alignment) << "\",\n";
+  out << "    \"normalize\": \"" << imageInputNormalizeName(options.input_options.normalize) << "\",\n";
+  out << "    \"imread_flags\": \"" << inputImreadFlagsName(options.input_options) << "\"\n";
+  out << "  },\n";
+  out << "  \"grid_fields\": [\n";
+  out << "    {\"name\": \"x\", \"dtype\": \"int32\", \"offset\": 0},\n";
+  out << "    {\"name\": \"y\", \"dtype\": \"int32\", \"offset\": 4}\n";
+  out << "  ],\n";
+  out << "  \"fields\": [\n";
+  if (pack_schema == opencorr_pack::PackSchema::SecondOrder52)
+  {
+    const char* names[13] = {"u","ux","uy","uxx","uxy","uyy","v","vx","vy","vxx","vxy","vyy","zncc"};
+    for (int k = 0; k < 13; ++k)
+    {
+      out << "    {\"name\": \"" << names[k] << "\", \"dtype\": \"float32\", \"offset\": " << (k * 4) << "}"
+          << (k + 1 < 13 ? ",\n" : "\n");
+    }
+    out << "  ],\n";
+    out << "  \"csv_field_order\": [\"x\", \"y\", \"u\", \"ux\", \"uy\", \"uxx\", \"uxy\", \"uyy\", \"v\", \"vx\", \"vy\", \"vxx\", \"vxy\", \"vyy\", \"zncc\"],\n";
+  }
+  else if (pack_schema == opencorr_pack::PackSchema::FirstOrderUncert44)
+  {
+    const char* names[11] = {"u","v","ux","uy","vx","vy","zncc","sigma_u","sigma_v","sigma_uy","cov_u_uy"};
+    for (int k = 0; k < 11; ++k)
+    {
+      out << "    {\"name\": \"" << names[k] << "\", \"dtype\": \"float32\", \"offset\": " << (k * 4) << "}"
+          << (k + 1 < 11 ? ",\n" : "\n");
+    }
+    out << "  ],\n";
+    out << "  \"csv_field_order\": [\"x\", \"y\", \"u\", \"v\", \"zncc\", \"uy\", \"vy\", \"ux\", \"vx\", \"sigma_u\", \"sigma_v\", \"sigma_uy\", \"cov_u_uy\"],\n";
+  }
+  else
+  {
+    out << "    {\"name\": \"u\", \"dtype\": \"float32\", \"offset\": 0},\n";
+    out << "    {\"name\": \"v\", \"dtype\": \"float32\", \"offset\": 4},\n";
+    out << "    {\"name\": \"ux\", \"dtype\": \"float32\", \"offset\": 8},\n";
+    out << "    {\"name\": \"uy\", \"dtype\": \"float32\", \"offset\": 12},\n";
+    out << "    {\"name\": \"vx\", \"dtype\": \"float32\", \"offset\": 16},\n";
+    out << "    {\"name\": \"vy\", \"dtype\": \"float32\", \"offset\": 20},\n";
+    out << "    {\"name\": \"zncc\", \"dtype\": \"float32\", \"offset\": 24}\n";
+    out << "  ],\n";
+    out << "  \"csv_field_order\": [\"x\", \"y\", \"u\", \"v\", \"zncc\", \"uy\", \"vy\", \"ux\", \"vx\"],\n";
+  }
+  out << "  \"frames\": [\n";
+  for (size_t i = 0; i < frames.size(); ++i)
+  {
+    const OutputFrameRecord& frame = frames[i];
+    out << "    {\"index\": " << frame.frame_index
+        << ", \"tar_path\": \"" << jsonEscape(frame.tar_path)
+        << "\", \"output_name\": \"" << jsonEscape(frame.output_name)
+        << "\", \"file\": \"" << jsonEscape(container_name)
+        << "\", \"offset\": " << frame.pack_offset
+        << ", \"rows\": " << frame.rows
+        << ", \"bytes\": " << frame.bytes
+        << ", \"digest\": \"" << jsonEscape(frame.pack_digest)
+        << "\", \"qa\": {"
+        << "\"bad_ratio\":";
+    writeJsonNullableFloat(out, frame.qa.has_bad_ratio, frame.qa.bad_ratio);
+    out << ",\"baseline_bad_ratio\":";
+    writeJsonNullableFloat(out, frame.qa.has_baseline_bad_ratio, frame.qa.baseline_bad_ratio);
+    out << ",\"fallback_threshold\":";
+    writeJsonNullableFloat(out, frame.qa.has_fallback_threshold, frame.qa.fallback_threshold);
+    out << ",\"fallback_used\":";
+    writeJsonNullableBool(out, frame.qa.has_fallback_used, frame.qa.fallback_used);
+    out << ",\"skip_fftcc_used\":";
+    writeJsonNullableBool(out, frame.qa.has_skip_fftcc_used, frame.qa.skip_fftcc_used);
+    out << ",\"valid_ratio\":";
+    writeJsonNullableFloat(out, frame.qa.has_valid_ratio, frame.qa.valid_ratio);
+    out << ",\"iteration_mean\":";
+    writeJsonNullableFloat(out, frame.qa.has_iteration_mean, frame.qa.iteration_mean);
+    out << ",\"iteration_max\":";
+    writeJsonNullableInt(out, frame.qa.has_iteration_max, frame.qa.iteration_max);
+    out << ",\"poi_fallback_count\":";
+    writeJsonNullableInt(out, frame.qa.has_poi_fallback_count, frame.qa.poi_fallback_count);
+    out << ",\"poi_fallback_recovered\":";
+    writeJsonNullableInt(out, frame.qa.has_poi_fallback_recovered, frame.qa.poi_fallback_recovered);
+    out << ",\"temporal_seed_used\":";
+    writeJsonNullableBool(out, frame.qa.has_temporal_seed_used, frame.qa.temporal_seed_used);
+    out << ",\"temporal_seed_count\":";
+    writeJsonNullableInt(out, frame.qa.has_temporal_seed_count, frame.qa.temporal_seed_count);
+    out << "}}";
+    if (i + 1 < frames.size()) out << ",";
+    out << "\n";
+  }
+  out << "  ]\n}\n";
+  (void)input_audit;
+  return publishMetadata(manifest_path, out.str());
+}
+
 bool writeRawManifest(const fs::path& manifest_path, const string& ref_path,
                       const string& tar_list_path, const string& output_dir,
                       int subset_radius, int grid_space, const CliOptions& options,
-                      const vector<OutputFrameRecord>& frames, const InputDepthAudit& input_audit)
+                      const vector<OutputFrameRecord>& frames, const InputDepthAudit& input_audit,
+                      const opencorr_domain::DomainBuildResult* domain = nullptr)
 {
   ostringstream out;
 
@@ -2842,6 +3694,10 @@ bool writeRawManifest(const fs::path& manifest_path, const string& ref_path,
   out << "  \"durability\": \""
       << opencorr_cli_io::durabilityName(opencorr_cli_io::defaultDurability()) << "\",\n";
   writeEngineMetadata(out, options, "  ");
+  if (domain != nullptr)
+  {
+    writeDomainMetadata(out, *domain, options.domain_spec, "  ");
+  }
   if (options.output_filter.active())
   {
     out << "  \"output_filter\": {\n";
@@ -3022,34 +3878,44 @@ fs::path diagnosticsPathForFrame(const fs::path& diagnostics_dir, const fs::path
 class FftccEngine
 {
 public:
-  FftccEngine(FftccBackend backend, int subset_radius, int thread_number, int device_id)
+  FftccEngine(FftccBackend backend, int subset_radius_x, int subset_radius_y, int thread_number, int device_id)
   {
 #ifdef OPENCORR_HAS_FFTW
     if (backend == FftccBackend::Cpu)
     {
-      cpu_ = make_unique<FFTCC2D>(subset_radius, subset_radius, thread_number);
+      if (subset_radius_x != subset_radius_y)
+      {
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+        cpu_rect_ = make_unique<FFTCC2DRectCpu>(subset_radius_x, subset_radius_y, thread_number);
+        return;
+#else
+        throw runtime_error("rectangular CPU FFTCC requires FFTCC2DRectCpu");
+#endif
+      }
+      cpu_ = make_unique<FFTCC2D>(subset_radius_x, subset_radius_y, thread_number);
       return;
     }
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     if (backend == FftccBackend::Gpu)
     {
-      gpu_ = make_unique<FFTCC2DCuda>(subset_radius, subset_radius, device_id);
+      gpu_ = make_unique<FFTCC2DCuda>(subset_radius_x, subset_radius_y, device_id);
       return;
     }
 #endif
     throw runtime_error(string("FFTCC backend '") + fftccBackendName(backend)
                         + "' is not available in this build");
   }
+  FftccEngine(FftccBackend backend, int subset_radius, int thread_number, int device_id)
+      : FftccEngine(backend, subset_radius, subset_radius, thread_number, device_id) {}
 
   void setImages(Image2D& ref_img, Image2D& tar_img)
   {
 #ifdef OPENCORR_HAS_FFTW
-    if (cpu_)
-    {
-      cpu_->setImages(ref_img, tar_img);
-      return;
-    }
+    if (cpu_) { cpu_->setImages(ref_img, tar_img); return; }
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) { cpu_rect_->setImages(ref_img, tar_img); return; }
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     gpu_->setImages(ref_img, tar_img);
@@ -3059,11 +3925,10 @@ public:
   void prepareTar()
   {
 #ifdef OPENCORR_HAS_FFTW
-    if (cpu_)
-    {
-      cpu_->prepareTar();
-      return;
-    }
+    if (cpu_) { cpu_->prepareTar(); return; }
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) { cpu_rect_->prepareTar(); return; }
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     gpu_->prepareTar();
@@ -3075,11 +3940,10 @@ public:
     if (refImage() == nullptr)
       throw logic_error("FftccEngine::setTarImage requires a reference image");
 #ifdef OPENCORR_HAS_FFTW
-    if (cpu_)
-    {
-      cpu_->setTarImage(tar_img);
-      return;
-    }
+    if (cpu_) { cpu_->setTarImage(tar_img); return; }
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) { cpu_rect_->setTarImage(tar_img); return; }
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     gpu_->setTarImage(tar_img);
@@ -3090,6 +3954,9 @@ public:
   {
 #ifdef OPENCORR_HAS_FFTW
     if (cpu_) return cpu_->ref_img;
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) return cpu_rect_->refImage();
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     return gpu_->refImage();
@@ -3102,6 +3969,9 @@ public:
   {
 #ifdef OPENCORR_HAS_FFTW
     if (cpu_) return cpu_->hasPreparedReference(ref);
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) return cpu_rect_->hasPreparedReference(ref);
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     return gpu_->hasPreparedReference(ref);
@@ -3113,11 +3983,10 @@ public:
   void prepareRef(const vector<POI2D>& poi_queue)
   {
 #ifdef OPENCORR_HAS_FFTW
-    if (cpu_)
-    {
-      cpu_->prepareRef(poi_queue);
-      return;
-    }
+    if (cpu_) { cpu_->prepareRef(poi_queue); return; }
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) { cpu_rect_->prepareRef(poi_queue); return; }
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     gpu_->prepareRef(poi_queue);
@@ -3127,11 +3996,10 @@ public:
   void compute(vector<POI2D>& poi_queue)
   {
 #ifdef OPENCORR_HAS_FFTW
-    if (cpu_)
-    {
-      cpu_->compute(poi_queue);
-      return;
-    }
+    if (cpu_) { cpu_->compute(poi_queue); return; }
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) { cpu_rect_->compute(poi_queue); return; }
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     gpu_->compute(poi_queue);
@@ -3141,11 +4009,10 @@ public:
   void compute(vector<POI2D>& poi_queue, const vector<size_t>& cache_indices)
   {
 #ifdef OPENCORR_HAS_FFTW
-    if (cpu_)
-    {
-      cpu_->compute(poi_queue, cache_indices);
-      return;
-    }
+    if (cpu_) { cpu_->compute(poi_queue, cache_indices); return; }
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+    if (cpu_rect_) { cpu_rect_->compute(poi_queue, cache_indices); return; }
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
     gpu_->compute(poi_queue, cache_indices);
@@ -3155,6 +4022,9 @@ public:
 private:
 #ifdef OPENCORR_HAS_FFTW
   unique_ptr<FFTCC2D> cpu_;
+#ifdef OPENCORR_HAS_FFTCC2D_RECT_CPU
+  unique_ptr<FFTCC2DRectCpu> cpu_rect_;
+#endif
 #endif
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   unique_ptr<FFTCC2DCuda> gpu_;
@@ -3289,7 +4159,8 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
                   float temporal_seed_max_delta = numeric_limits<float>::infinity(),
                   float fallback_bad_ratio_threshold = numeric_limits<float>::infinity(),
                   FrameProcessStats* stats = nullptr,
-                  ProcessFrameScratch* scratch = nullptr)
+                  ProcessFrameScratch* scratch = nullptr,
+                  bool enable_poi_fallback_backoff = false)
 {
   FrameProcessStats local_stats;
   if (!fftcc.hasPreparedReference(ref_img) || !icgn.hasPreparedReference(ref_img))
@@ -3465,6 +4336,11 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
         }
       }
 
+      if (enable_poi_fallback_backoff && scratch != nullptr)
+      {
+        fill(scratch->backoff_fail_streak.begin(), scratch->backoff_fail_streak.end(), uint16_t{0});
+        fill(scratch->backoff_cooldown.begin(), scratch->backoff_cooldown.end(), uint16_t{0});
+      }
       const size_t post_fallback_bad = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold,
                                                     local_stats.qa_counts);
       local_stats.bad_ratio = computeBadZnccRatioFromCount(post_fallback_bad, poi_queue);
@@ -3476,6 +4352,40 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
     // that call rebuilds the repair instance's whole B-spline table.
     else if (enable_poi_fallback && !fallback_indices.empty())
     {
+      vector<size_t> active_fallback_indices;
+      const vector<size_t>* submitted_indices = &fallback_indices;
+      if (enable_poi_fallback_backoff && scratch != nullptr)
+      {
+        const size_t n_pois = poi_queue.size();
+        if (scratch->backoff_fail_streak.size() != n_pois)
+        {
+          scratch->backoff_fail_streak.assign(n_pois, uint16_t{0});
+          scratch->backoff_cooldown.assign(n_pois, uint16_t{0});
+        }
+        for (size_t idx = 0; idx < n_pois; ++idx)
+        {
+          if (!isBadPoiForFallback(poi_queue[idx], kSkipFftccZnccThreshold))
+          {
+            scratch->backoff_fail_streak[idx] = 0;
+            scratch->backoff_cooldown[idx] = 0;
+          }
+          else if (scratch->backoff_cooldown[idx] > 0)
+          {
+            --scratch->backoff_cooldown[idx];
+          }
+        }
+        active_fallback_indices.reserve(fallback_indices.size());
+        for (size_t idx : fallback_indices)
+        {
+          if (scratch->backoff_cooldown[idx] == 0)
+          {
+            active_fallback_indices.push_back(idx);
+          }
+        }
+        submitted_indices = &active_fallback_indices;
+      }
+      if (!submitted_indices->empty())
+      {
       ICGN2D1CudaMvp* repair_icgn = poi_fallback_icgn != nullptr ? poi_fallback_icgn : &icgn;
       if (poi_fallback_icgn != nullptr)
       {
@@ -3485,7 +4395,7 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
         local_stats.poi_fallback_timing.adopt_prepared_tar_sec +=
             omp_get_wtime() - adopt_prepared_tar_start;
       }
-      const size_t recovered = runPoiLevelFallback(poi_template, fallback_indices, fftcc,
+      const size_t recovered = runPoiLevelFallback(poi_template, *submitted_indices, fftcc,
                                                    icgn, *repair_icgn, poi_queue, fftcc_time,
                                                    icgn_time, local_stats, scratch);
       if (recovered > bad_count)
@@ -3493,11 +4403,34 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
         ErrorLine() << "POI fallback recovered count exceeds initial bad count";
         return false;
       }
+      if (enable_poi_fallback_backoff && scratch != nullptr)
+      {
+        for (size_t idx : *submitted_indices)
+        {
+          if (!isBadPoiForFallback(poi_queue[idx], kSkipFftccZnccThreshold))
+          {
+            scratch->backoff_fail_streak[idx] = 0;
+            scratch->backoff_cooldown[idx] = 0;
+          }
+          else
+          {
+            uint16_t streak = scratch->backoff_fail_streak[idx];
+            if (streak < 16) ++streak;
+            scratch->backoff_fail_streak[idx] = streak;
+            if (streak >= 3)
+            {
+              const uint32_t shift = min<uint32_t>(static_cast<uint32_t>(streak - 3), 2U);
+              scratch->backoff_cooldown[idx] = static_cast<uint16_t>(4U << shift);
+            }
+          }
+        }
+      }
       // Candidates are a subset of the initially bad POIs, repair mutates only
       // candidate indices, and recovered counts exactly replacements that are no
       // longer bad. Therefore the remaining bad count is exact in integer space.
       local_stats.bad_ratio =
           computeBadZnccRatioFromCount(bad_count - recovered, poi_queue);
+      }
     }
   }
   else
@@ -3572,17 +4505,101 @@ bool parseCommonOption(const vector<string>& args, size_t& i, CliOptions& option
     {
       return false;
     }
-    int size = 0;
-    if (!parseIntStrict(*value, "--subset-size", 3, numeric_limits<int>::max(), size, error))
+    const size_t sep = value->find_first_of("xX");
+    int size_w = 0;
+    int size_h = 0;
+    if (sep == string::npos)
     {
+      if (!parseIntStrict(*value, "--subset-size", 3, numeric_limits<int>::max(), size_w, error))
+      {
+        return false;
+      }
+      if (size_w % 2 == 0)
+      {
+        error = "--subset-size must be an odd subset SIZE in pixels; radius = (size - 1) / 2";
+        return false;
+      }
+      size_h = size_w;
+    }
+    else
+    {
+      if (value->find_first_of("xX", sep + 1) != string::npos
+          || !parseIntStrict(value->substr(0, sep), "--subset-size", 3, numeric_limits<int>::max(), size_w, error)
+          || !parseIntStrict(value->substr(sep + 1), "--subset-size", 3, numeric_limits<int>::max(), size_h, error))
+      {
+        error = "--subset-size must be odd S or WxH (>= 3), got '" + *value + "'";
+        return false;
+      }
+      if (size_w % 2 == 0 || size_h % 2 == 0)
+      {
+        error = "--subset-size must be odd S or WxH (>= 3); radius = (size - 1) / 2";
+        return false;
+      }
+    }
+    options.subset_size = (size_w == size_h) ? size_w : -1;
+    options.subset_radius_x = (size_w - 1) / 2;
+    options.subset_radius_y = (size_h - 1) / 2;
+    options.explicit_subset_spec = true;
+    return true;
+  }
+  if (arg == "--subset-radius")
+  {
+    const string* value = requireValue("--subset-radius");
+    if (value == nullptr) return false;
+    const size_t comma = value->find(',');
+    int rx = 0, ry = 0;
+    if (comma == string::npos)
+    {
+      if (!parseIntStrict(*value, "--subset-radius", 1, numeric_limits<int>::max(), rx, error))
+        return false;
+      ry = rx;
+    }
+    else
+    {
+      if (value->find(',', comma + 1) != string::npos
+          || !parseIntStrict(value->substr(0, comma), "--subset-radius", 1, numeric_limits<int>::max(), rx, error)
+          || !parseIntStrict(value->substr(comma + 1), "--subset-radius", 1, numeric_limits<int>::max(), ry, error))
+      {
+        error = "--subset-radius must be R or Rx,Ry (>= 1), got '" + *value + "'";
+        return false;
+      }
+    }
+    options.subset_size = (rx == ry) ? (2 * rx + 1) : -1;
+    options.subset_radius_x = rx;
+    options.subset_radius_y = ry;
+    options.explicit_subset_spec = true;
+    return true;
+  }
+  if (arg == "--interp")
+  {
+    const string* value = requireValue("--interp");
+    if (value == nullptr) return false;
+    if (*value == "auto") options.interp_mode = CliInterpMode::Auto;
+    else if (*value == "lut") options.interp_mode = CliInterpMode::Lut;
+    else if (*value == "onthefly") options.interp_mode = CliInterpMode::OnTheFly;
+    else
+    {
+      error = "--interp must be auto, lut, or onthefly, got '" + *value + "'";
       return false;
     }
-    if (size % 2 == 0)
+    return true;
+  }
+  if (arg == "--uncertainty")
+  {
+    options.uncertainty_enabled = true;
+    return true;
+  }
+  if (arg == "--shape-order")
+  {
+    const string* value = requireValue("--shape-order");
+    if (value == nullptr) return false;
+    if (*value == "1") options.shape_order = 1;
+    else if (*value == "2") options.shape_order = 2;
+    else
     {
-      error = "--subset-size must be an odd subset SIZE in pixels; radius = (size - 1) / 2";
+      error = "--shape-order must be 1 or 2, got '" + *value + "'";
       return false;
     }
-    options.subset_size = size;
     return true;
   }
   if (arg == "--conv-threshold")
@@ -3777,6 +4794,36 @@ bool parseCommonOption(const vector<string>& args, size_t& i, CliOptions& option
     return parseIntStrict(*value, "--decode-threads", 1, numeric_limits<int>::max(),
                           options.decode_threads, error);
   }
+  if (arg == "--poi-fallback-backoff")
+  {
+    options.poi_fallback_backoff = true;
+    return true;
+  }
+  if (arg == "--no-poi-fallback-backoff")
+  {
+    options.poi_fallback_backoff = false;
+    return true;
+  }
+  if (arg == "--compute-roi")
+  {
+    const string* value = requireValue("--compute-roi");
+    if (value == nullptr) return false;
+    return opencorr_domain::parseComputeRoiStrict(*value, options.domain_spec.compute_roi, error);
+  }
+  if (arg == "--mask")
+  {
+    const string* value = requireValue("--mask");
+    if (value == nullptr) return false;
+    if (value->empty()) { error = "--mask must not be empty"; return false; }
+    options.domain_spec.mask_path = *value;
+    return true;
+  }
+  if (arg == "--mask-policy")
+  {
+    const string* value = requireValue("--mask-policy");
+    if (value == nullptr) return false;
+    return opencorr_domain::parseMaskPolicyStrict(*value, options.domain_spec.mask_policy, error);
+  }
   if (arg == "--output-roi")
   {
     const string* value = requireValue("--output-roi");
@@ -3884,7 +4931,7 @@ int runSingleFrame(const vector<string>& args)
     {
       ErrorLine() << parse_error;
       printUsage(cerr, false);
-      return 1;
+      return isDomainParseError(parse_error) ? 2 : 1;
     }
     if (!args[i].empty() && args[i][0] == '-')
     {
@@ -3895,17 +4942,17 @@ int runSingleFrame(const vector<string>& args)
     positionals.push_back(args[i]);
   }
 
-  if (options.subset_size > 0 && positionals.size() == 5)
+  if (options.explicit_subset_spec && positionals.size() == 5)
   {
-    ErrorLine() << "--subset-size conflicts with the positional subset_radius; pass exactly one";
+    ErrorLine() << "--subset-size/--subset-radius conflicts with the positional subset_radius; pass exactly one";
     printUsage(cerr, false);
     return 1;
   }
-  if (positionals.size() != (options.subset_size > 0 ? 4u : 5u))
+  if (positionals.size() != (options.explicit_subset_spec ? 4u : 5u))
   {
     ErrorLine() << "single-frame mode takes "
-                << (options.subset_size > 0
-                        ? "<ref_image> <tar_image> <grid_space> <output_path> with --subset-size"
+                << (options.explicit_subset_spec
+                        ? "<ref_image> <tar_image> <grid_space> <output_path> with --subset-size/--subset-radius"
                         : "<ref_image> <tar_image> <subset_radius> <grid_space> <output_path>")
                 << ", got " << positionals.size() << " positional argument(s)";
     printUsage(cerr, false);
@@ -3914,19 +4961,23 @@ int runSingleFrame(const vector<string>& args)
 
   string ref_path = positionals[0];
   string tar_path = positionals[1];
-  int subset_radius = 0;
+  int subset_radius_x = 0;
+  int subset_radius_y = 0;
   int grid_space = 0;
   size_t positional = 2;
   bool parsed = true;
-  if (options.subset_size > 0)
+  if (options.explicit_subset_spec)
   {
-    subset_radius = (options.subset_size - 1) / 2;
+    subset_radius_x = options.subset_radius_x;
+    subset_radius_y = options.subset_radius_y;
   }
   else
   {
     parsed = parseIntStrict(positionals[positional++], "subset_radius", 1,
-                            numeric_limits<int>::max(), subset_radius, parse_error);
+                            numeric_limits<int>::max(), subset_radius_x, parse_error);
+    subset_radius_y = subset_radius_x;
   }
+  const int subset_radius = subset_radius_x;
   if (parsed)
   {
     parsed = parseIntStrict(positionals[positional++], "grid_space", 1,
@@ -3947,6 +4998,15 @@ int runSingleFrame(const vector<string>& args)
     printUsage(cerr, false);
     return 1;
   }
+  if (!validateM4Options(options, parse_error)
+      || !opencorr_domain::validateOutputRoiWithinComputeRoi(
+          options.domain_spec.compute_roi, options.output_filter.roi_enabled,
+          options.output_filter.roi_x1, options.output_filter.roi_y1,
+          options.output_filter.roi_x2, options.output_filter.roi_y2, parse_error))
+  {
+    ErrorLine() << parse_error;
+    return 2;
+  }
 
   opencorr_cli_io::setDefaultDurability(options.durability);
   {
@@ -3959,11 +5019,25 @@ int runSingleFrame(const vector<string>& args)
   Image2D tar_img = loadConfiguredImage(tar_path, options.input_options);
   InputDepthAudit input_audit = auditReferenceDepth(ref_path, ref_img, options);
   auditTargetDepth(input_audit, fs::path(tar_path).filename().string(), tar_path, tar_img.load_info);
-  vector<POI2D> poi_template = buildPoiQueue(ref_img, subset_radius, grid_space, options.line_ys);
+  opencorr_domain::DomainBuildResult domain_result;
+  string domain_error;
+  vector<string> domain_warnings;
+  if (!opencorr_domain::buildDomainPoiQueue(ref_img, subset_radius_x, subset_radius_y, grid_space, options.line_ys,
+                                            options.domain_spec, domain_result, domain_error,
+                                            &domain_warnings))
+  {
+    ErrorLine() << domain_error;
+    return 2;
+  }
+  for (const auto& w : domain_warnings)
+  {
+    WarningLine() << w;
+  }
+  vector<POI2D> poi_template = std::move(domain_result.pois);
   if (poi_template.empty())
   {
     ErrorLine() << "no POIs generated";
-    return 1;
+    return options.domain_spec.active() ? 2 : 1;
   }
 
   omp_set_num_threads(options.num_threads);
@@ -3995,71 +5069,161 @@ int runSingleFrame(const vector<string>& args)
 
   double total_start = omp_get_wtime();
 
-  FftccEngine fftcc(options.fftcc_backend, subset_radius, options.num_threads,
+  FftccEngine fftcc(options.fftcc_backend, subset_radius_x, subset_radius_y, options.num_threads,
                     options.gpu_device);
   fftcc.setImages(ref_img, tar_img);
   fftcc.prepareRef(poi_template);
 
-  ICGN2D1CudaMvp icgn(subset_radius, subset_radius, options.conv_threshold,
-                      options.max_iteration, options.gpu_device, options.dual_gpu);
-  icgn.setIterationKernelMode(options.kernel_mode);
-  icgn.setImages(ref_img, tar_img);
-  icgn.prepareRef(poi_template);
+  double fftcc_time = 0.0;
+  double icgn_time = 0.0;
+  vector<POI2D> poi_queue;
+  FrameProcessStats process_stats;
+  SharedUncertaintyVec frame_uncertainties;
+  ICGN2D1CudaMvpProfileStats icgn_profile_stats;
 
-	  double fftcc_time = 0.0;
-	  double icgn_time = 0.0;
-	  vector<POI2D> poi_queue;
-	  FrameProcessStats process_stats;
-	  if (!processFrame(ref_img, tar_img, poi_template, fftcc, icgn, poi_queue,
-	                    fftcc_time, icgn_time, nullptr, nullptr, nullptr, false,
-	                    options.poi_fallback, options.temporal_extrapolation,
-	                    static_cast<float>(subset_radius),
-	                    numeric_limits<float>::infinity(), &process_stats))
-	  {
-	    return 1;
+  if (options.shape_order == 2)
+  {
+    poi_queue = poi_template;
+    double t_f0 = omp_get_wtime();
+    fftcc.prepareTar();
+    fftcc.compute(poi_queue);
+    fftcc_time = omp_get_wtime() - t_f0;
+    double t_i0 = omp_get_wtime();
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_ICGN2D2_CUDA)
+    opencorr_gpu::ICGN2D2Cuda icgn2(subset_radius_x, subset_radius_y, options.conv_threshold,
+                                    options.max_iteration, options.gpu_device);
+    icgn2.setInterpMode(static_cast<opencorr_gpu::InterpMode>(options.interp_mode));
+    icgn2.setImages(ref_img, tar_img);
+    icgn2.prepareRef(poi_template);
+    icgn2.prepareTar();
+    icgn2.compute(poi_queue);
+#else
+    ICGN2D2 icgn2(subset_radius_x, subset_radius_y, options.conv_threshold,
+                  options.max_iteration, options.num_threads);
+    icgn2.setImages(ref_img, tar_img);
+    icgn2.prepare();
+    icgn2.compute(poi_queue);
+#endif
+    icgn_time = omp_get_wtime() - t_i0;
+    size_t bad_count = 0;
+    for (const auto& poi : poi_queue)
+    {
+      if (!std::isfinite(poi.result.zncc) || (poi.result.zncc != -3.0f && poi.result.zncc < kSkipFftccZnccThreshold))
+        ++bad_count;
+    }
+    process_stats.bad_ratio = poi_queue.empty() ? 0.0f
+        : static_cast<float>(bad_count) / static_cast<float>(poi_queue.size());
   }
-	  fs::path final_output_path = makeSingleOutputPath(output_path, options.output_format);
-	  FrameQaRecord qa = computeFrameQa(poi_queue, process_stats.bad_ratio, false, 0.0f,
-	                                    false, 0.0f, false, false, process_stats);
-	  vector<DiagnosticsFrameRecord> diagnostics_frames;
-	  vector<OutputFrameRecord> raw_frames;
-	  if (options.output_format == OutputFormat::Csv)
-	  {
-	    if (!writeCsv(final_output_path.string(), poi_queue, options.output_filter))
-	    {
+  else
+  {
+    ICGN2D1CudaMvp icgn(subset_radius_x, subset_radius_y, options.conv_threshold,
+                        options.max_iteration, options.gpu_device, options.dual_gpu);
+    icgn.setIterationKernelMode(options.kernel_mode);
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
+    icgn.setInterpMode(static_cast<CudaInterpMode>(options.interp_mode));
+    icgn.setUncertaintyEnabled(options.uncertainty_enabled);
+#endif
+    icgn.setImages(ref_img, tar_img);
+    icgn.prepareRef(poi_template);
+    if (!processFrame(ref_img, tar_img, poi_template, fftcc, icgn, poi_queue,
+                      fftcc_time, icgn_time, nullptr, nullptr, nullptr, false,
+                      options.poi_fallback, options.temporal_extrapolation,
+                      static_cast<float>(max(subset_radius_x, subset_radius_y)),
+                      numeric_limits<float>::infinity(), &process_stats))
+    {
       return 1;
     }
-	  }
-	  else
-	  {
-	    AsyncRawBinaryWriter raw_writer;
-	    OutputFrameRecord frame;
-	    frame.tar_path = tar_path;
-	    frame.output_name = fs::path(output_path).filename().string();
-	    frame.file_name = final_output_path.filename().string();
-	    frame.qa = qa;
-	    double raw_wait_time = 0.0;
-	    double raw_enqueue_time = 0.0;
-	    if (!raw_writer.submit(final_output_path.string(), frame,
-	                           make_shared<vector<POI2D>>(poi_queue), options.output_filter,
-	                           raw_wait_time, raw_enqueue_time))
-	    {
-	      return 1;
-	    }
-	    if (!raw_writer.finish())
-	    {
-	      return 1;
-	    }
-	    raw_frames = raw_writer.completedFrames();
-	    fs::path manifest_path = final_output_path;
-	    manifest_path += ".manifest.json";
-	    if (!writeRawManifest(manifest_path, ref_path, "", final_output_path.parent_path().string(),
-	                          subset_radius, grid_space, options, raw_frames, input_audit))
-	    {
-	      return 1;
-	    }
-	  }
-	  if (options.diagnostics_enabled)
+    icgn_profile_stats = icgn.profileStats();
+    if (options.uncertainty_enabled)
+    {
+      auto uvec = make_shared<vector<UncertaintyQuad>>(poi_queue.size(),
+          UncertaintyQuad{numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN(),
+                          numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN()});
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
+      const auto& last_u = icgn.lastUncertainties();
+      for (size_t k = 0; k < min(last_u.size(), uvec->size()); ++k)
+      {
+        (*uvec)[k] = {last_u[k].sigma_u, last_u[k].sigma_v, last_u[k].sigma_uy, last_u[k].cov_u_uy};
+      }
+#endif
+      frame_uncertainties = std::move(uvec);
+    }
+  }
+  fs::path final_output_path = makeSingleOutputPath(output_path, options.output_format);
+  FrameQaRecord qa = computeFrameQa(poi_queue, process_stats.bad_ratio, false, 0.0f,
+                                    false, 0.0f, false, false, process_stats);
+  vector<DiagnosticsFrameRecord> diagnostics_frames;
+  vector<OutputFrameRecord> raw_frames;
+  if (options.output_format == OutputFormat::Csv)
+  {
+    if (!writeCsv(final_output_path.string(), poi_queue, options.output_filter,
+                  options.shape_order, frame_uncertainties.get()))
+    {
+      return 1;
+    }
+  }
+  else if (options.output_format == OutputFormat::RawPack)
+  {
+    const auto pack_grid = buildFilteredPackGrid(poi_template, options.output_filter);
+    AsyncRawPackWriter pack_writer(nullptr, 1);
+    pack_writer.open(final_output_path, 1U, pack_grid, "", false, activePackSchema(options));
+    OutputFrameRecord frame;
+    frame.tar_path = tar_path;
+    frame.output_name = fs::path(output_path).filename().string();
+    frame.file_name = final_output_path.filename().string();
+    frame.qa = qa;
+    double raw_wait_time = 0.0;
+    double raw_enqueue_time = 0.0;
+    if (!pack_writer.submit(0U, "frame/" + frame.output_name, frame,
+                            make_shared<vector<POI2D>>(poi_queue), options.output_filter,
+                            raw_wait_time, raw_enqueue_time, frame_uncertainties))
+    {
+      return 1;
+    }
+    if (!pack_writer.finish())
+    {
+      return 1;
+    }
+    raw_frames = pack_writer.completedFrames();
+    fs::path manifest_path = final_output_path;
+    manifest_path += ".manifest.json";
+    if (!writeRawPackManifest(manifest_path, ref_path, "", final_output_path.parent_path().string(),
+                              final_output_path.filename().string(), pack_writer.header(),
+                              subset_radius, grid_space, options, domain_result, raw_frames, input_audit))
+    {
+      return 1;
+    }
+  }
+  else
+  {
+    AsyncRawBinaryWriter raw_writer;
+    OutputFrameRecord frame;
+    frame.tar_path = tar_path;
+    frame.output_name = fs::path(output_path).filename().string();
+    frame.file_name = final_output_path.filename().string();
+    frame.qa = qa;
+    double raw_wait_time = 0.0;
+    double raw_enqueue_time = 0.0;
+    if (!raw_writer.submit(final_output_path.string(), frame,
+                           make_shared<vector<POI2D>>(poi_queue), options.output_filter,
+                           raw_wait_time, raw_enqueue_time))
+    {
+      return 1;
+    }
+    if (!raw_writer.finish())
+    {
+      return 1;
+    }
+    raw_frames = raw_writer.completedFrames();
+    fs::path manifest_path = final_output_path;
+    manifest_path += ".manifest.json";
+    if (!writeRawManifest(manifest_path, ref_path, "", final_output_path.parent_path().string(),
+                          subset_radius, grid_space, options, raw_frames, input_audit, &domain_result))
+    {
+      return 1;
+    }
+  }
+  if (options.diagnostics_enabled)
 	  {
 	    fs::path diagnostics_dir = options.diagnostics_dir.empty()
 	                                 ? defaultDiagnosticsDirForSingleFrame(final_output_path)
@@ -4082,7 +5246,7 @@ int runSingleFrame(const vector<string>& args)
 
   cerr << "FFTCC: " << fftcc_time << " sec" << endl;
   cerr << icgnExecutionLabel() << " MVP: " << icgn_time << " sec" << endl;
-  printPrepareTarStats(icgn.profileStats());
+  printPrepareTarStats(icgn_profile_stats);
   cerr << "Results saved to " << final_output_path.string() << endl;
   cerr << "Total time: " << (total_end - total_start) << " sec" << endl;
   g_report.setFrames(1, 1, 0);
@@ -4107,7 +5271,7 @@ void validateOutputName(const string& name)
 }
 
 Json runContract(const fs::path& executable, const string& ref_path,
-                 const vector<MultiFrameEntry>& entries, int radius, int step,
+                 const vector<MultiFrameEntry>& entries, int radius_x, int radius_y, int step,
                  const CliOptions& options)
 {
   if (!options.diagnostics_dir.empty())
@@ -4124,7 +5288,7 @@ Json runContract(const fs::path& executable, const string& ref_path,
   // engine block but are not part of the contract: changing one of them is not
   // a different run. opencorr_cli_io::kUncomparedLegacyOptions keeps contracts
   // that still list them resumable.
-  config["options"] = {{"radius", radius}, {"step", step}, {"dual_gpu", options.dual_gpu},
+  config["options"] = {{"radius", radius_x}, {"step", step}, {"dual_gpu", options.dual_gpu},
       {"kernel", iterationKernelModeName(options.kernel_mode)},
       {"fftcc", fftccBackendName(options.fftcc_backend)}, {"max_iteration", options.max_iteration},
       {"convergence", options.conv_threshold}, {"skip_fftcc", options.skip_fftcc},
@@ -4139,14 +5303,51 @@ Json runContract(const fs::path& executable, const string& ref_path,
       {"output_step", options.output_filter.step}, {"diagnostics", options.diagnostics_enabled},
       {"diagnostics_dir", options.diagnostics_dir.empty() ? "default"
           : fs::weakly_canonical(fs::absolute(options.diagnostics_dir)).string()}};
+  if (radius_y != radius_x)
+  {
+    config["options"]["radius_y"] = radius_y;
+  }
+  if (options.interp_mode != CliInterpMode::Auto)
+  {
+    config["options"]["interp"] = cliInterpModeName(options.interp_mode);
+  }
+  if (options.uncertainty_enabled)
+  {
+    config["options"]["uncertainty"] = true;
+  }
+  if (options.shape_order != 1)
+  {
+    config["options"]["shape_order"] = options.shape_order;
+  }
+  if (options.poi_fallback_backoff)
+  {
+    config["options"]["poi_fallback_backoff"] = true;
+  }
+  if (options.domain_spec.compute_roi.enabled)
+  {
+    config["options"]["compute_roi_enabled"] = true;
+    config["options"]["compute_roi"] = {options.domain_spec.compute_roi.x0,
+                                        options.domain_spec.compute_roi.x1,
+                                        options.domain_spec.compute_roi.y0,
+                                        options.domain_spec.compute_roi.y1};
+  }
+  if (!options.domain_spec.mask_path.empty())
+  {
+    config["options"]["mask_policy"] = opencorr_domain::maskPolicyName(options.domain_spec.mask_policy);
+    config["options"]["mask"] = inputIdentity(options.domain_spec.mask_path);
+  }
   config["targets"] = Json::array();
   std::map<string, Json> fingerprints;
   std::set<string> names;
   for (const auto& entry : entries)
   {
     validateOutputName(entry.output_name);
-    const string output = makeOutputPath("", entry.output_name, options.output_format).string();
-    if (!names.insert(output).second) throw runtime_error("duplicate output filename: " + output);
+    const bool is_pack = (options.output_format == OutputFormat::RawPack);
+    const string output = is_pack
+        ? string(opencorr_pack::kPackDefaultFileName)
+        : makeOutputPath("", entry.output_name, options.output_format).string();
+    const string uniq = is_pack ? entry.output_name : output;
+    if (!names.insert(uniq).second) throw runtime_error("duplicate output filename: " + uniq);
     const string path = fs::canonical(entry.tar_path).string();
     auto found = fingerprints.find(path);
     if (found == fingerprints.end()) found = fingerprints.emplace(path, inputIdentity(path)).first;
@@ -4224,7 +5425,7 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
       {
         ErrorLine() << parse_error;
         printUsage(cerr, false);
-        return 1;
+        return isDomainParseError(parse_error) ? 2 : 1;
       }
       else
       {
@@ -4233,18 +5434,18 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     }
   }
 
-  if (options.subset_size > 0 && positionals.size() == 2)
+  if (options.explicit_subset_spec && positionals.size() == 2)
   {
-    ErrorLine() << "--subset-size conflicts with the positional subset_radius; pass exactly one";
+    ErrorLine() << "--subset-size/--subset-radius conflicts with the positional subset_radius; pass exactly one";
     printUsage(cerr, false);
     return 1;
   }
   if (ref_path.empty() || tar_list_path.empty() || output_dir.empty()
-      || positionals.size() != (options.subset_size > 0 ? 1u : 2u))
+      || positionals.size() != (options.explicit_subset_spec ? 1u : 2u))
   {
     ErrorLine() << "multi-frame mode needs --ref, --tar-list and --output-dir, each with a value, and "
-                << (options.subset_size > 0 ? "<grid_space> with --subset-size"
-                                            : "<subset_radius> <grid_space>")
+                << (options.explicit_subset_spec ? "<grid_space> with --subset-size/--subset-radius"
+                                                 : "<subset_radius> <grid_space>")
                 << " (missing:" << (ref_path.empty() ? " --ref" : "")
                 << (tar_list_path.empty() ? " --tar-list" : "")
                 << (output_dir.empty() ? " --output-dir" : "")
@@ -4260,6 +5461,15 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     printUsage(cerr, false);
     return 1;
   }
+  if (!validateM4Options(options, parse_error)
+      || !opencorr_domain::validateOutputRoiWithinComputeRoi(
+          options.domain_spec.compute_roi, options.output_filter.roi_enabled,
+          options.output_filter.roi_x1, options.output_filter.roi_y1,
+          options.output_filter.roi_x2, options.output_filter.roi_y2, parse_error))
+  {
+    ErrorLine() << parse_error;
+    return 2;
+  }
 
   opencorr_cli_io::setDefaultDurability(options.durability);
   g_report.setOutput(output_dir, fs::path(), outputFormatName(options.output_format));
@@ -4267,19 +5477,23 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
   requireUtf8("target list path", tar_list_path);
   requireUtf8("output directory", fs::weakly_canonical(fs::absolute(output_dir)).string());
 
-  int subset_radius = 0;
+  int subset_radius_x = 0;
+  int subset_radius_y = 0;
   int grid_space = 0;
   size_t positional = 0;
   bool parsed = true;
-  if (options.subset_size > 0)
+  if (options.explicit_subset_spec)
   {
-    subset_radius = (options.subset_size - 1) / 2;
+    subset_radius_x = options.subset_radius_x;
+    subset_radius_y = options.subset_radius_y;
   }
   else
   {
     parsed = parseIntStrict(positionals[positional++], "subset_radius", 1,
-                            numeric_limits<int>::max(), subset_radius, parse_error);
+                            numeric_limits<int>::max(), subset_radius_x, parse_error);
+    subset_radius_y = subset_radius_x;
   }
+  const int subset_radius = subset_radius_x;
   if (parsed)
   {
     parsed = parseIntStrict(positionals[positional], "grid_space", 1,
@@ -4307,61 +5521,95 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
 
   Image2D ref_img = loadConfiguredImage(ref_path, options.input_options);
   InputDepthAudit input_audit = auditReferenceDepth(ref_path, ref_img, options);
-  vector<POI2D> poi_template = buildPoiQueue(ref_img, subset_radius, grid_space, options.line_ys);
+  opencorr_domain::DomainBuildResult domain_result;
+  string domain_error;
+  vector<string> domain_warnings;
+  if (!opencorr_domain::buildDomainPoiQueue(ref_img, subset_radius_x, subset_radius_y, grid_space, options.line_ys,
+                                            options.domain_spec, domain_result, domain_error,
+                                            &domain_warnings))
+  {
+    ErrorLine() << domain_error;
+    return 2;
+  }
+  for (const auto& w : domain_warnings)
+  {
+    WarningLine() << w;
+  }
+  vector<POI2D> poi_template = std::move(domain_result.pois);
   if (poi_template.empty())
   {
     ErrorLine() << "no POIs generated";
-    return 1;
+    return options.domain_spec.active() ? 2 : 1;
   }
 
   double total_start = omp_get_wtime();
   fs::path diagnostics_dir;
   if (options.diagnostics_enabled)
     diagnostics_dir = options.diagnostics_dir.empty() ? fs::path(output_dir) / "diagnostics" : fs::path(options.diagnostics_dir);
-  const size_t output_rows = static_cast<size_t>(std::count_if(poi_template.begin(), poi_template.end(),
-      [&](const auto& poi) { return options.output_filter.keep(static_cast<int>(poi.x), static_cast<int>(poi.y)); }));
+  const auto pack_grid = buildFilteredPackGrid(poi_template, options.output_filter);
+  const size_t output_rows = pack_grid.size();
+  const bool is_raw_pack = (options.output_format == OutputFormat::RawPack);
   vector<opencorr_cli_io::OutputSpec> output_specs;
   for (const auto& entry : entries)
   {
     const auto path = makeOutputPath(output_dir, entry.output_name, options.output_format);
-    output_specs.push_back({"frame/" + path.filename().string(), path, output_rows,
-                           options.output_format == OutputFormat::RawBinary ? kRawBinaryRecordBytes : 0});
+    if (!is_raw_pack)
+    {
+      output_specs.push_back({"frame/" + path.filename().string(), path, output_rows,
+                             options.output_format == OutputFormat::RawBinary ? kRawBinaryRecordBytes : 0});
+    }
     if (options.diagnostics_enabled)
     {
       const auto diagnostic = diagnosticsPathForFrame(diagnostics_dir, path);
       output_specs.push_back({"diagnostics/" + diagnostic.filename().string(), diagnostic, poi_template.size(), 0});
     }
   }
+  std::optional<opencorr_cli_io::PackContainerSpec> pack_spec;
   vector<fs::path> metadata_paths;
   vector<OutputFrameRecord> prior_frames;
   if (options.output_format == OutputFormat::RawBinary)
   {
     metadata_paths.push_back(fs::path(output_dir) / "manifest.opencorr-raw.json");
-
+  }
+  const opencorr_pack::PackSchema pack_schema = activePackSchema(options);
+  if (is_raw_pack)
+  {
+    pack_spec = opencorr_cli_io::PackContainerSpec{
+        fs::path(output_dir) / opencorr_pack::kPackDefaultFileName,
+        static_cast<uint32_t>(entries.size()),
+        output_rows,
+        opencorr_pack::packSchemaRecordBytes(pack_schema),
+        static_cast<uint32_t>(pack_schema)};
+    metadata_paths.push_back(fs::path(output_dir) / "manifest.opencorr-raw-pack.json");
   }
   if (options.diagnostics_enabled) metadata_paths.push_back(diagnostics_dir / "manifest.opencorr-diagnostics.json");
-  const Json contract = runContract(executable, ref_path, entries, subset_radius, grid_space, options);
+  const Json contract = runContract(executable, ref_path, entries, subset_radius_x, subset_radius_y, grid_space, options);
   OutputSession output_session(output_dir, contract,
                                std::move(output_specs), metadata_paths, tar_list_path,
-                               options.durability, options.repair);
+                               options.durability, options.repair, pack_spec);
   if (output_session.repairedFiles())
   {
     cerr << "Repair: quarantined " << output_session.repairedFiles() << " damaged file(s) in "
          << output_session.quarantineDirectory().string()
          << "; they are regenerated by replay" << endl;
   }
-  if (options.output_format == OutputFormat::RawBinary)
+  if (options.output_format == OutputFormat::RawBinary || is_raw_pack)
   {
+    const fs::path manifest_path = fs::path(output_dir)
+        / (is_raw_pack ? "manifest.opencorr-raw-pack.json" : "manifest.opencorr-raw.json");
     string manifest_error;
-    if (!readRawManifestFrames(fs::path(output_dir) / "manifest.opencorr-raw.json", prior_frames, manifest_error))
+    if (!readRawManifestFrames(manifest_path, prior_frames, manifest_error))
       throw runtime_error("invalid existing raw manifest: " + manifest_error);
     if (prior_frames.size() > entries.size()) throw runtime_error("existing manifest is not a prefix of this run");
     for (size_t i = 0; i < prior_frames.size(); ++i)
     {
       const auto& frame = prior_frames[i];
       const fs::path expected_tar(contract.at("targets")[i].at("input").at("path").get<string>());
+      const string expected_file = is_raw_pack
+          ? string(opencorr_pack::kPackDefaultFileName)
+          : makeOutputPath("", entries[i].output_name, options.output_format).string();
       if (frame.output_name != entries[i].output_name
-          || frame.file_name != makeOutputPath("", entries[i].output_name, options.output_format).string()
+          || frame.file_name != expected_file
           || !rawManifestTarMatches(frame.tar_path, expected_tar)
           || frame.rows != output_rows)
         throw runtime_error("existing raw manifest does not describe the requested frames");
@@ -4387,7 +5635,8 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
   output_session.cleanupResidue();
   if (output_session.complete())
   {
-    if (options.output_format == OutputFormat::RawBinary && prior_frames.size() != entries.size())
+    if ((options.output_format == OutputFormat::RawBinary || is_raw_pack)
+        && prior_frames.size() != entries.size())
       throw runtime_error("completed manifest has missing frames");
     printInputModeSummary(options);
     printLoadedImageSummary("Reference input", ref_img.load_info);
@@ -4444,33 +5693,124 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
   cerr << "Temporal u/v extrapolation seed: "
        << (options.temporal_extrapolation ? "enabled" : "disabled")
        << " (opt-in; invalid history falls back to previous-frame seed)" << endl;
+  if (options.domain_spec.active())
+  {
+    cerr << "Compute domain: mode=" << domain_result.mode
+         << ", total_grid_pois=" << domain_result.total_grid_pois
+         << ", active=" << domain_result.domain_active_pois
+         << ", excluded=" << domain_result.domain_excluded_pois << endl;
+  }
+  if (options.poi_fallback_backoff)
+  {
+    cerr << "POI-level fallback backoff: enabled (grace=3, cooldown=4->8->16)" << endl;
+  }
   cerr << "Total POIs: " << poi_template.size() << endl;
 
 
-  FftccEngine fftcc(options.fftcc_backend, subset_radius, options.num_threads,
-                    options.gpu_device);
-  fftcc.setImages(ref_img, ref_img);
-  fftcc.prepareRef(poi_template);
-
-  ICGN2D1CudaMvp icgn(subset_radius, subset_radius, options.conv_threshold,
-                      options.max_iteration, options.gpu_device, options.dual_gpu);
-  icgn.setIterationKernelMode(options.kernel_mode);
-  icgn.setRefImage(ref_img);
-  icgn.prepareRef(poi_template);
-
-  unique_ptr<ICGN2D1CudaMvp> poi_fallback_icgn;
-  if (options.poi_fallback)
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_DEVICE_SEQUENCE_LOOP)
+  const bool use_device_sequence_loop =
+      (options.shape_order == 1)
+      && !options.dual_gpu
+      && options.fftcc_backend == FftccBackend::Gpu
+      && !options.diagnostics_enabled
+      && output_rows > 0
+#if !defined(OPENCORR_HAS_M3_CUDA1)
+      && !options.uncertainty_enabled
+#endif
+      && (options.output_format == OutputFormat::RawBinary || options.output_format == OutputFormat::RawPack)
+      && (std::getenv("OPENCORR_DISABLE_DEVICE_SEQUENCE_LOOP") == nullptr);
+  unique_ptr<DeviceSequenceRunner> device_runner;
+  if (use_device_sequence_loop)
   {
-    poi_fallback_icgn = make_unique<ICGN2D1CudaMvp>(subset_radius, subset_radius,
-                                                    options.conv_threshold,
-                                                    options.max_iteration,
-                                                    options.gpu_device,
-                                                    options.dual_gpu);
-    // The POI-fallback instance iterates with the same kernel as the main
-    // instance so repaired POIs share the frame's numerics baseline.
-    poi_fallback_icgn->setIterationKernelMode(options.kernel_mode);
-    poi_fallback_icgn->setRefImage(ref_img);
-    poi_fallback_icgn->prepareRef(poi_template);
+    DeviceSequenceOptions dopt;
+    dopt.subset_radius_x = subset_radius_x;
+    dopt.subset_radius_y = subset_radius_y;
+    dopt.conv_criterion = options.conv_threshold;
+    dopt.max_iteration = options.max_iteration;
+    dopt.device_id = options.gpu_device;
+    dopt.kernel_mode = options.kernel_mode;
+    dopt.skip_fftcc = options.skip_fftcc;
+    dopt.enable_poi_fallback = options.poi_fallback;
+    dopt.enable_poi_fallback_backoff = options.poi_fallback_backoff;
+    dopt.enable_temporal_extrapolation = options.temporal_extrapolation;
+    dopt.temporal_seed_max_delta = static_cast<float>(max(subset_radius_x, subset_radius_y));
+#if defined(OPENCORR_HAS_M3_CUDA1)
+    dopt.interp_mode = static_cast<CudaInterpMode>(options.interp_mode);
+    dopt.enable_uncertainty = options.uncertainty_enabled;
+#endif
+    dopt.fallback_zncc_threshold = kSkipFftccZnccThreshold;
+    dopt.frame_fallback_bad_ratio_margin = kSkipFftccBadRatioMargin;
+    vector<int> output_indices;
+    if (options.output_filter.active())
+    {
+      output_indices.reserve(output_rows);
+      for (size_t k = 0; k < poi_template.size(); ++k)
+      {
+        if (options.output_filter.keep(static_cast<int>(poi_template[k].x),
+                                       static_cast<int>(poi_template[k].y)))
+        {
+          output_indices.push_back(static_cast<int>(k));
+        }
+      }
+    }
+    device_runner = make_unique<DeviceSequenceRunner>(ref_img, poi_template, dopt, output_indices);
+    cerr << "Device-resident multi-frame loop: enabled (single d_tar, zero-copy pinned D2H)" << endl;
+  }
+#else
+  const bool use_device_sequence_loop = false;
+#endif
+
+  unique_ptr<FftccEngine> fftcc_ptr;
+  unique_ptr<ICGN2D1CudaMvp> icgn_ptr;
+  unique_ptr<ICGN2D1CudaMvp> poi_fallback_icgn;
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_ICGN2D2_CUDA)
+  unique_ptr<opencorr_gpu::ICGN2D2Cuda> icgn2_cuda_ptr;
+#endif
+  if (!use_device_sequence_loop)
+  {
+    fftcc_ptr = make_unique<FftccEngine>(options.fftcc_backend, subset_radius_x, subset_radius_y,
+                                         options.num_threads, options.gpu_device);
+    fftcc_ptr->setImages(ref_img, ref_img);
+    fftcc_ptr->prepareRef(poi_template);
+
+    if (options.shape_order == 2)
+    {
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_ICGN2D2_CUDA)
+      icgn2_cuda_ptr = make_unique<opencorr_gpu::ICGN2D2Cuda>(
+          subset_radius_x, subset_radius_y, options.conv_threshold, options.max_iteration, options.gpu_device);
+      icgn2_cuda_ptr->setInterpMode(static_cast<opencorr_gpu::InterpMode>(options.interp_mode));
+      icgn2_cuda_ptr->setRefImage(ref_img);
+      icgn2_cuda_ptr->prepareRef(poi_template);
+#endif
+    }
+    else
+    {
+      icgn_ptr = make_unique<ICGN2D1CudaMvp>(subset_radius_x, subset_radius_y, options.conv_threshold,
+                                             options.max_iteration, options.gpu_device, options.dual_gpu);
+      icgn_ptr->setIterationKernelMode(options.kernel_mode);
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
+      icgn_ptr->setInterpMode(static_cast<CudaInterpMode>(options.interp_mode));
+      icgn_ptr->setUncertaintyEnabled(options.uncertainty_enabled);
+#endif
+      icgn_ptr->setRefImage(ref_img);
+      icgn_ptr->prepareRef(poi_template);
+
+      if (options.poi_fallback)
+      {
+        poi_fallback_icgn = make_unique<ICGN2D1CudaMvp>(subset_radius_x, subset_radius_y,
+                                                        options.conv_threshold,
+                                                        options.max_iteration,
+                                                        options.gpu_device,
+                                                        options.dual_gpu);
+        poi_fallback_icgn->setIterationKernelMode(options.kernel_mode);
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
+        poi_fallback_icgn->setInterpMode(static_cast<CudaInterpMode>(options.interp_mode));
+        poi_fallback_icgn->setUncertaintyEnabled(options.uncertainty_enabled);
+#endif
+        poi_fallback_icgn->setRefImage(ref_img);
+        poi_fallback_icgn->prepareRef(poi_template);
+      }
+    }
   }
   PoiFallbackTimingStats total_poi_fallback_timing;
 
@@ -4512,7 +5852,18 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
 	  AsyncCsvWriter csv_writer(&output_session);
       unique_ptr<AsyncCsvWriter> diagnostics_writer;
       if (options.diagnostics_enabled) diagnostics_writer = make_unique<AsyncCsvWriter>(&output_session, true);
-	  AsyncRawBinaryWriter raw_writer(&output_session);
+  AsyncRawBinaryWriter raw_writer(&output_session);
+  unique_ptr<AsyncRawPackWriter> pack_writer;
+  if (is_raw_pack)
+  {
+    pack_writer = make_unique<AsyncRawPackWriter>(&output_session, 2);
+    pack_writer->open(fs::path(output_dir) / opencorr_pack::kPackDefaultFileName,
+                      static_cast<uint32_t>(entries.size()),
+                      pack_grid,
+                      output_session.contractDigest(),
+                      output_session.hasPriorRun(),
+                      pack_schema);
+  }
 	  if (options.preload_enabled)
 	  {
 	    preloader = make_unique<ImagePreloader>(options.input_options, options.decode_threads);
@@ -4598,6 +5949,183 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
       }
     }
 
+    #if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_DEVICE_SEQUENCE_LOOP)
+    if (use_device_sequence_loop)
+    {
+      double fftcc_time = 0.0;
+      double icgn_time = 0.0;
+      double raw_wait_time = 0.0;
+      double raw_enqueue_time = 0.0;
+      const bool attempted_skip_fftcc = options.skip_fftcc && baseline_bad_ratio_ready && (i > 0);
+      float fallback_threshold = baseline_bad_ratio_ready
+                                 ? baseline_bad_ratio + kSkipFftccBadRatioMargin
+                                 : numeric_limits<float>::infinity();
+#if defined(OPENCORR_HAS_M3_CUDA1)
+      const DevicePackFormat pack_fmt = is_raw_pack
+          ? (options.uncertainty_enabled ? DevicePackFormat::RawPack44 : DevicePackFormat::RawPack28)
+          : DevicePackFormat::Raw36;
+#else
+      const DevicePackFormat pack_fmt = is_raw_pack ? DevicePackFormat::RawPack28 : DevicePackFormat::Raw36;
+#endif
+      const size_t expected_bytes = output_rows * DeviceSequenceRunner::recordBytes(pack_fmt);
+      void* slot_ptr = nullptr;
+      int slot_idx = is_raw_pack
+          ? pack_writer->acquirePrepackedSlot(expected_bytes, slot_ptr, raw_wait_time)
+          : raw_writer.acquirePrepackedPayload(expected_bytes, slot_ptr, raw_wait_time);
+      if (slot_idx < 0) return 1;
+      struct PrepackedSlotGuard
+      {
+        bool is_pack = false;
+        AsyncRawPackWriter* pack_w = nullptr;
+        AsyncRawBinaryWriter* raw_w = nullptr;
+        int idx = -1;
+        ~PrepackedSlotGuard()
+        {
+          if (idx < 0) return;
+          if (is_pack) pack_w->releasePrepackedSlot(idx);
+          else raw_w->releasePrepackedPayload(idx);
+        }
+        void dismiss() noexcept { idx = -1; }
+      } slot_guard{is_raw_pack, pack_writer.get(), &raw_writer, slot_idx};
+
+      DeviceStepResult step = device_runner->stepFrame(
+          tar_img, !attempted_skip_fftcc, fallback_threshold, pack_fmt, slot_ptr, expected_bytes);
+      fftcc_time = step.timings.fftcc_sec;
+      icgn_time = step.timings.icgn_sec;
+      total_seed += step.timings.seed_sec;
+      total_scan += step.timings.scan_sec;
+      const bool fallback_used = (step.summary.used_frame_fallback != 0);
+      const float bad_ratio = step.bad_ratio;
+
+      if (options.skip_fftcc && !baseline_bad_ratio_ready && !attempted_skip_fftcc)
+      {
+        baseline_bad_ratio = bad_ratio;
+        baseline_bad_ratio_ready = true;
+        fallback_threshold = baseline_bad_ratio + kSkipFftccBadRatioMargin;
+        if (!options.quiet)
+        {
+          cerr << "  [BASELINE] skip-FFTCC guard baseline_bad_ratio=" << baseline_bad_ratio
+               << ", margin=" << kSkipFftccBadRatioMargin
+               << ", fallback_threshold=" << fallback_threshold
+               << ", source=" << entry.output_name << endl;
+        }
+      }
+      const bool fallback_threshold_ready = options.skip_fftcc && baseline_bad_ratio_ready;
+      FrameQaRecord qa;
+      qa.has_bad_ratio = true;
+      qa.bad_ratio = bad_ratio;
+      qa.has_baseline_bad_ratio = baseline_bad_ratio_ready;
+      qa.baseline_bad_ratio = baseline_bad_ratio;
+      qa.has_fallback_threshold = fallback_threshold_ready;
+      qa.fallback_threshold = fallback_threshold;
+      qa.has_fallback_used = true;
+      qa.fallback_used = fallback_used;
+      qa.has_skip_fftcc_used = true;
+      qa.skip_fftcc_used = attempted_skip_fftcc;
+      qa.has_valid_ratio = true;
+      qa.valid_ratio = step.valid_ratio;
+      qa.has_iteration_mean = true;
+      qa.iteration_mean = (step.summary.finite_iter_count > 0) ? static_cast<float>(step.iteration_mean) : 0.0f;
+      qa.has_iteration_max = true;
+      qa.iteration_max = (step.summary.finite_iter_count > 0) ? step.iteration_max : 0;
+      qa.has_poi_fallback_count = true;
+      qa.poi_fallback_count = static_cast<int>(step.summary.candidate_count);
+      qa.has_poi_fallback_recovered = true;
+      qa.poi_fallback_recovered = static_cast<int>(step.summary.recovered_count);
+      qa.has_temporal_seed_used = true;
+      qa.temporal_seed_used = (step.summary.temporal_seed_count > 0);
+      qa.has_temporal_seed_count = true;
+      qa.temporal_seed_count = static_cast<int>(step.summary.temporal_seed_count);
+
+      if (attempted_skip_fftcc) ++skip_fftcc_frames;
+      if (fallback_used)
+      {
+        ++fallback_frames;
+        if (!options.quiet) cerr << "  [FALLBACK] " << entry.output_name
+             << " reason=bad_ratio > baseline + margin"
+             << " bad_ratio=" << step.frame_fallback_trigger_bad_ratio
+             << ", baseline_bad_ratio=" << baseline_bad_ratio
+             << ", margin=" << kSkipFftccBadRatioMargin
+             << ", fallback_threshold=" << fallback_threshold
+             << ", post_fallback_bad_ratio=" << bad_ratio
+             << ", re-ran FFTCC + ICGN" << endl;
+      }
+      if (step.summary.used_poi_fallback != 0)
+      {
+        ++poi_fallback_frames;
+        poi_fallback_pois += static_cast<int>(step.summary.candidate_count);
+        poi_fallback_recovered += static_cast<int>(step.summary.recovered_count);
+        if (!options.quiet) cerr << "  [POI-FALLBACK] " << entry.output_name
+             << " count=" << step.summary.candidate_count
+             << ", recovered=" << step.summary.recovered_count
+             << ", pre_bad_ratio=" << step.pre_repair_bad_ratio
+             << ", post_bad_ratio=" << bad_ratio
+             << ", frame_threshold=" << fallback_threshold << endl;
+      }
+      if (step.summary.temporal_seed_count > 0)
+      {
+        ++temporal_seed_frames;
+        temporal_seed_pois += static_cast<int>(step.summary.temporal_seed_count);
+      }
+
+      OutputFrameRecord frame;
+      frame.tar_path = entry.tar_path;
+      frame.output_name = entry.output_name;
+      frame.file_name = is_raw_pack ? string(opencorr_pack::kPackDefaultFileName)
+                                    : output_path.filename().string();
+      frame.qa = qa;
+      slot_guard.dismiss();
+      bool submitted = is_raw_pack
+          ? pack_writer->submitPrepackedSlot(slot_idx, static_cast<uint32_t>(i),
+                                             "frame/" + entry.output_name,
+                                             std::move(frame), output_rows, step.output_bytes,
+                                             raw_enqueue_time)
+          : raw_writer.submitPrepackedPayload(slot_idx, output_path.string(),
+                                              std::move(frame), output_rows, step.output_bytes,
+                                              raw_enqueue_time);
+      if (!submitted) return 1;
+
+      total_fftcc += fftcc_time;
+      total_icgn += icgn_time;
+      total_image_wait += image_wait_time;
+      total_raw_wait += raw_wait_time;
+      total_raw_enqueue += raw_enqueue_time;
+      ++processed;
+      g_report.frameProcessed();
+      if (!options.quiet)
+      {
+        cerr << "[" << (processed + skipped) << "/" << entries.size() << "] "
+             << "load-visible " << image_wait_time << " sec"
+             << " (preload I/O " << preload_io_time << " sec), "
+             << "FFTCC " << fftcc_time << " sec, " << icgnExecutionLabel() << " " << icgn_time
+             << " sec, bad_ratio=" << bad_ratio;
+        if (options.skip_fftcc && baseline_bad_ratio_ready)
+        {
+          cerr << ", baseline_bad_ratio=" << baseline_bad_ratio
+               << ", fallback_threshold=" << fallback_threshold;
+        }
+        else if (options.skip_fftcc)
+        {
+          cerr << ", baseline_bad_ratio=pending, fallback_threshold=pending";
+        }
+        cerr
+             << ", valid_ratio=" << qa.valid_ratio
+             << ", iteration_mean=" << qa.iteration_mean
+             << ", iteration_max=" << qa.iteration_max
+             << ", poi_fallback_count=" << step.summary.candidate_count
+             << ", poi_fallback_recovered=" << step.summary.recovered_count
+             << ", temporal_seed_count=" << step.summary.temporal_seed_count
+             << ", CSV-wait 0 sec, CSV-enqueue 0 sec"
+             << ", raw-wait " << raw_wait_time
+             << " sec, raw-enqueue " << raw_enqueue_time
+             << " sec, skip-fftcc=" << (attempted_skip_fftcc ? "yes" : "no")
+             << ", fallback " << (fallback_used ? "yes" : "no")
+             << " -> " << (is_raw_pack ? (fs::path(output_dir) / opencorr_pack::kPackDefaultFileName).string()
+                                       : output_path.string()) << endl;
+      }
+      continue;
+    }
+#endif
     double fftcc_time = 0.0;
     double icgn_time = 0.0;
 	    bool attempted_skip_fftcc = options.skip_fftcc
@@ -4607,19 +6135,76 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
 	    float fallback_threshold = baseline_bad_ratio_ready
 	                               ? baseline_bad_ratio + kSkipFftccBadRatioMargin
 	                               : numeric_limits<float>::infinity();
-	    if (!processFrame(ref_img, tar_img, poi_template, fftcc, icgn, *poi_queue,
-	                      fftcc_time, icgn_time,
-	                      attempted_skip_fftcc ? prev_results.get() : nullptr,
-	                      (attempted_skip_fftcc && prev_prev_results)
-	                        ? prev_prev_results.get() : nullptr,
-	                      poi_fallback_icgn.get(),
-	                      attempted_skip_fftcc, options.poi_fallback,
-	                      options.temporal_extrapolation,
-	                      static_cast<float>(subset_radius),
-	                      fallback_threshold, &process_stats, &frame_scratch))
-	    {
-	      return 1;
-	    }
+    SharedUncertaintyVec frame_uncertainties;
+    if (options.shape_order == 2)
+    {
+      *poi_queue = poi_template;
+      const bool warm = options.skip_fftcc && prev_results && (prev_results->size() == poi_queue->size());
+      if (warm)
+      {
+        attempted_skip_fftcc = true;
+        for (size_t k = 0; k < poi_queue->size(); ++k)
+          (*poi_queue)[k].deformation = (*prev_results)[k].deformation;
+      }
+      else
+      {
+        double t_f0 = omp_get_wtime();
+        fftcc_ptr->setTarImage(tar_img);
+        fftcc_ptr->prepareTar();
+        fftcc_ptr->compute(*poi_queue);
+        fftcc_time = omp_get_wtime() - t_f0;
+      }
+      double t_i0 = omp_get_wtime();
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_ICGN2D2_CUDA)
+      icgn2_cuda_ptr->setTarImage(tar_img);
+      icgn2_cuda_ptr->prepareTar();
+      icgn2_cuda_ptr->compute(*poi_queue);
+#else
+      ICGN2D2 icgn2(subset_radius_x, subset_radius_y, options.conv_threshold,
+                    options.max_iteration, options.num_threads);
+      icgn2.setImages(ref_img, tar_img);
+      icgn2.prepare();
+      icgn2.compute(*poi_queue);
+#endif
+      icgn_time = omp_get_wtime() - t_i0;
+      size_t bad_cnt = 0;
+      for (const auto& poi : *poi_queue)
+      {
+        if (!std::isfinite(poi.result.zncc) || (poi.result.zncc != -3.0f && poi.result.zncc < kSkipFftccZnccThreshold))
+          ++bad_cnt;
+      }
+      process_stats.bad_ratio = poi_queue->empty() ? 0.0f
+          : static_cast<float>(bad_cnt) / static_cast<float>(poi_queue->size());
+    }
+    else
+    {
+      if (!processFrame(ref_img, tar_img, poi_template, *fftcc_ptr, *icgn_ptr, *poi_queue,
+                        fftcc_time, icgn_time,
+                        attempted_skip_fftcc ? prev_results.get() : nullptr,
+                        (attempted_skip_fftcc && prev_prev_results)
+                          ? prev_prev_results.get() : nullptr,
+                        poi_fallback_icgn.get(),
+                        attempted_skip_fftcc, options.poi_fallback,
+                        options.temporal_extrapolation,
+                        static_cast<float>(max(subset_radius_x, subset_radius_y)),
+                        fallback_threshold, &process_stats, &frame_scratch,
+                        options.poi_fallback_backoff))
+      {
+        return 1;
+      }
+      if (options.uncertainty_enabled)
+      {
+        auto uvec = make_shared<vector<UncertaintyQuad>>(poi_queue->size(),
+            UncertaintyQuad{numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN(),
+                            numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN()});
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
+        const auto& last_u = icgn_ptr->lastUncertainties();
+        for (size_t k = 0; k < min(last_u.size(), uvec->size()); ++k)
+          (*uvec)[k] = {last_u[k].sigma_u, last_u[k].sigma_v, last_u[k].sigma_uy, last_u[k].cov_u_uy};
+#endif
+        frame_uncertainties = std::move(uvec);
+      }
+    }
 	    accumulatePoiFallbackTiming(total_poi_fallback_timing,
 	                                process_stats.poi_fallback_timing);
 	    total_seed += process_stats.seed_sec;
@@ -4690,7 +6275,21 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     if (options.output_format == OutputFormat::Csv)
     {
       if (!csv_writer.submit(output_path.string(), poi_queue, options.output_filter,
-                             csv_wait_time, csv_enqueue_time))
+                             csv_wait_time, csv_enqueue_time, options.shape_order, frame_uncertainties))
+      {
+        return 1;
+      }
+    }
+    else if (is_raw_pack)
+    {
+      OutputFrameRecord frame;
+      frame.tar_path = entry.tar_path;
+      frame.output_name = entry.output_name;
+      frame.file_name = opencorr_pack::kPackDefaultFileName;
+      frame.qa = qa;
+      if (!pack_writer->submit(static_cast<uint32_t>(i), "frame/" + entry.output_name,
+                               frame, poi_queue, options.output_filter,
+                               raw_wait_time, raw_enqueue_time, frame_uncertainties))
       {
         return 1;
       }
@@ -4786,6 +6385,14 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     }
     output_frames = raw_writer.completedFrames();
   }
+  else if (is_raw_pack)
+  {
+    if (!pack_writer->finish(options.durability == opencorr_cli_io::Durability::Fsync))
+    {
+      return 1;
+    }
+    output_frames = pack_writer->completedFrames();
+  }
   if (options.diagnostics_enabled)
   {
     if (!writeDiagnosticsManifest(diagnostics_dir / "manifest.opencorr-diagnostics.json",
@@ -4798,7 +6405,17 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
   {
     fs::path manifest_path = fs::path(output_dir) / "manifest.opencorr-raw.json";
     if (!writeRawManifest(manifest_path, ref_path, tar_list_path, output_dir,
-                          subset_radius, grid_space, options, output_frames, input_audit))
+                          subset_radius, grid_space, options, output_frames, input_audit, &domain_result))
+    {
+      return 1;
+    }
+  }
+  else if (is_raw_pack)
+  {
+    fs::path manifest_path = fs::path(output_dir) / "manifest.opencorr-raw-pack.json";
+    if (!writeRawPackManifest(manifest_path, ref_path, tar_list_path, output_dir,
+                              opencorr_pack::kPackDefaultFileName, pack_writer->header(),
+                              subset_radius, grid_space, options, domain_result, output_frames, input_audit))
     {
       return 1;
     }
@@ -4837,8 +6454,10 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
   cerr << "Accumulated visible raw enqueue: " << total_raw_enqueue << " sec" << endl;
   cerr << "Accumulated background CSV format: " << csv_writer.totalFormatTime() << " sec" << endl;
   cerr << "Accumulated async CSV write: " << csv_writer.totalWriteTime() << " sec" << endl;
-  cerr << "Accumulated raw binary format: " << raw_writer.totalFormatTime() << " sec" << endl;
-  cerr << "Accumulated raw binary write: " << raw_writer.totalWriteTime() << " sec" << endl;
+  cerr << "Accumulated raw binary format: "
+       << (is_raw_pack ? pack_writer->totalFormatTime() : raw_writer.totalFormatTime()) << " sec" << endl;
+  cerr << "Accumulated raw binary write: "
+       << (is_raw_pack ? pack_writer->totalWriteTime() : raw_writer.totalWriteTime()) << " sec" << endl;
   {
     const auto publish_profile = opencorr_cli_io::publishProfile();
     cerr << "Accumulated publish resolve: " << publish_profile.resolve << " sec" << endl;
@@ -4850,7 +6469,12 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     cerr << "Published payloads: " << publish_profile.frames << endl;
   }
   printPoiFallbackTiming(total_poi_fallback_timing);
-  printPrepareTarStats(icgn.profileStats());
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_DEVICE_SEQUENCE_LOOP)
+  if (use_device_sequence_loop) printPrepareTarStats(device_runner->icgnProfileStats());
+  else if (icgn_ptr) printPrepareTarStats(icgn_ptr->profileStats());
+#else
+  if (icgn_ptr) printPrepareTarStats(icgn_ptr->profileStats());
+#endif
   cerr << "Total wall time: " << (total_end - total_start) << " sec" << endl;
   g_report.setFrames(entries.size(), static_cast<size_t>(processed), static_cast<size_t>(skipped));
   g_report.setTotals({{"skip_fftcc_frames", skip_fftcc_frames},
@@ -4930,11 +6554,13 @@ opencorr_cli_io::AuditLayout auditLayoutFromContract(const Json& contract, const
   opencorr_cli_io::AuditLayout layout;
   const Json& options = contract.at("options");
   const string format = options.at("format").get<string>();
-  if (format != "csv" && format != "raw")
+  if (format != "csv" && format != "raw" && format != "raw-pack")
   {
     throw runtime_error("unknown output format in contract: " + format);
   }
-  const OutputFormat output_format = format == "raw" ? OutputFormat::RawBinary : OutputFormat::Csv;
+  const OutputFormat output_format = format == "raw"
+      ? OutputFormat::RawBinary
+      : (format == "raw-pack" ? OutputFormat::RawPack : OutputFormat::Csv);
   const bool diagnostics = options.value("diagnostics", false);
   fs::path diagnostics_dir;
   if (diagnostics)
@@ -4942,22 +6568,47 @@ opencorr_cli_io::AuditLayout auditLayoutFromContract(const Json& contract, const
     const string recorded = options.value("diagnostics_dir", string("default"));
     diagnostics_dir = recorded == "default" ? root / "diagnostics" : fs::path(recorded);
   }
+  if (output_format == OutputFormat::RawPack)
+  {
+    const int c_order = options.value("shape_order", 1);
+    const bool c_uncert = options.value("uncertainty", false);
+    const opencorr_pack::PackSchema c_schema = (c_order == 2)
+        ? opencorr_pack::PackSchema::SecondOrder52
+        : (c_uncert ? opencorr_pack::PackSchema::FirstOrderUncert44
+                    : opencorr_pack::PackSchema::FirstOrder28);
+    layout.pack_container = opencorr_cli_io::PackContainerSpec{
+        root / opencorr_pack::kPackDefaultFileName,
+        static_cast<uint32_t>(contract.at("targets").size()),
+        0,
+        opencorr_pack::packSchemaRecordBytes(c_schema),
+        static_cast<uint32_t>(c_schema)};
+  }
   for (const auto& target : contract.at("targets"))
   {
     const string file = target.at("file").get<string>();
     validateOutputName(file);
     const fs::path path = root / file;
-    layout.outputs.push_back({"frame/" + file, path,
-                              output_format == OutputFormat::RawBinary ? kRawBinaryRecordBytes : 0, true});
+    if (output_format != OutputFormat::RawPack)
+    {
+      layout.outputs.push_back({"frame/" + file, path,
+                                output_format == OutputFormat::RawBinary ? kRawBinaryRecordBytes : 0, true});
+    }
     if (diagnostics)
     {
-      const fs::path diagnostic = diagnosticsPathForFrame(diagnostics_dir, path);
+      const fs::path diag_base = (output_format == OutputFormat::RawPack)
+          ? makeOutputPath(root.string(), target.at("output_name").get<string>(), output_format)
+          : path;
+      const fs::path diagnostic = diagnosticsPathForFrame(diagnostics_dir, diag_base);
       layout.outputs.push_back({"diagnostics/" + diagnostic.filename().string(), diagnostic, 0, false});
     }
   }
   if (output_format == OutputFormat::RawBinary)
   {
     layout.metadata.push_back(root / "manifest.opencorr-raw.json");
+  }
+  else if (output_format == OutputFormat::RawPack)
+  {
+    layout.metadata.push_back(root / "manifest.opencorr-raw-pack.json");
   }
   if (diagnostics)
   {
@@ -5000,14 +6651,19 @@ int runVerifyOnly(const vector<string>& args)
     // The raw manifest must describe exactly the frames the contract lists: a
     // reader takes the frame list from the manifest, not from the ledger.
     const string status = report.at("status").get<string>();
+    const string fmt = contract.is_object() && contract.contains("options")
+        ? contract.at("options").value("format", string{})
+        : string{};
     if ((status == "complete" || status == "inputs_changed")
-        && contract.at("options").at("format") == "raw")
+        && (fmt == "raw" || fmt == "raw-pack"))
     {
+      const bool is_pack = (fmt == "raw-pack");
       const fs::path root(report.at("output_dir").get<string>());
       vector<OutputFrameRecord> frames;
       string manifest_error;
       string problem;
-      if (!readRawManifestFrames(root / "manifest.opencorr-raw.json", frames, manifest_error))
+      const fs::path manifest_file = root / (is_pack ? "manifest.opencorr-raw-pack.json" : "manifest.opencorr-raw.json");
+      if (!readRawManifestFrames(manifest_file, frames, manifest_error))
       {
         problem = "raw manifest layout is invalid: " + manifest_error;
       }
@@ -5021,14 +6677,27 @@ int runVerifyOnly(const vector<string>& args)
         for (size_t i = 0; i < frames.size() && problem.empty(); ++i)
         {
           const auto& target = contract.at("targets")[i];
-          std::error_code size_error;
-          const auto size = fs::file_size(root / frames[i].file_name, size_error);
-          if (frames[i].file_name != target.at("file").get<string>()
-              || frames[i].output_name != target.at("output_name").get<string>()
-              || size_error || size != frames[i].bytes)
+          if (is_pack)
           {
-            problem = "raw manifest entry " + to_string(i + 1) + " does not describe frame file "
-                      + target.at("file").get<string>();
+            if (frames[i].file_name != opencorr_pack::kPackDefaultFileName
+                || frames[i].output_name != target.at("output_name").get<string>()
+                || frames[i].frame_index != i)
+            {
+              problem = "raw-pack manifest entry " + to_string(i + 1)
+                        + " does not describe frame " + target.at("output_name").get<string>();
+            }
+          }
+          else
+          {
+            std::error_code size_error;
+            const auto size = fs::file_size(root / frames[i].file_name, size_error);
+            if (frames[i].file_name != target.at("file").get<string>()
+                || frames[i].output_name != target.at("output_name").get<string>()
+                || size_error || size != frames[i].bytes)
+            {
+              problem = "raw manifest entry " + to_string(i + 1) + " does not describe frame file "
+                        + target.at("file").get<string>();
+            }
           }
         }
       }
@@ -5111,7 +6780,9 @@ constexpr const char* kOptionsWithValue[] = {
     "--ref", "--tar-list", "--output-dir",
     "--gpu-device", "--max-iter", "--subset-size", "--conv-threshold", "--kernel", "--fftcc",
     "--threads", "--line", "--durability", "--output-format", "--input-depth", "--input-align",
-    "--input-normalize", "--diagnostics-dir", "--decode-threads", "--output-roi", "--output-step"};
+    "--input-normalize", "--diagnostics-dir", "--decode-threads", "--output-roi", "--output-step",
+    "--subset-radius", "--interp", "--shape-order",
+    "--compute-roi", "--mask", "--mask-policy"};
 
 bool helpRequested(const vector<string>& args)
 {

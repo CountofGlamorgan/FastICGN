@@ -7,49 +7,99 @@
  */
 
 /*
- * OpenCorr CLI wrapper — general-purpose command-line DIC tool
+ * OpenCorr CPU reference CLI wrapper — supports square & rectangular subsets and 1st/2nd order ICGN.
  * Usage: opencorr_cli <ref_image> <tar_image> <subset_radius> <grid_space> <output_csv>
- *        [--roi x,y,w,h] [--line y1,y2] [--threads N]
- *
- * Performs FFTCC + ICGN1 (default) on a ref/tar image pair.
- * If --line y1,y2 is given, POIs are placed along two horizontal lines.
- * Otherwise, a grid of POIs covers the entire image (or ROI if specified).
- * Output: CSV with columns x,y,u,v,zncc per POI.
+ *        [--subset-size S|WxH] [--subset-radius R|Rx,Ry] [--shape-order 1|2] [--line y1,y2] [--threads N]
  */
 
+#include <cstdlib>
 #include <fstream>
-#include <sstream>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
-#include <cstdlib>
 #include <omp.h>
 
 #include "opencorr.h"
+#if defined(OPENCORR_HAS_FFTCC2D_RECT_CPU)
+#include "fftcc2d_rect_cpu.h"
+#endif
 
 using namespace opencorr;
 using namespace std;
 
+namespace {
+
+bool parsePositiveInt(const string& s, int& out) {
+  if (s.empty()) return false;
+  char* end = nullptr;
+  long v = strtol(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != '\0' || v < 1 || v > numeric_limits<int>::max()) return false;
+  out = static_cast<int>(v);
+  return true;
+}
+
+bool parseSubsetRadiusSpec(const string& s, int& rx, int& ry) {
+  auto comma = s.find(',');
+  if (comma == string::npos) {
+    if (!parsePositiveInt(s, rx)) return false;
+    ry = rx;
+    return true;
+  }
+  if (s.find(',', comma + 1) != string::npos) return false;
+  return parsePositiveInt(s.substr(0, comma), rx) && parsePositiveInt(s.substr(comma + 1), ry);
+}
+
+bool parseSubsetSizeSpec(const string& s, int& rx, int& ry) {
+  auto sep = s.find_first_of("xX");
+  int w = 0, h = 0;
+  if (sep == string::npos) {
+    if (!parsePositiveInt(s, w) || w < 3 || (w % 2) == 0) return false;
+    h = w;
+  } else {
+    if (s.find_first_of("xX", sep + 1) != string::npos) return false;
+    if (!parsePositiveInt(s.substr(0, sep), w) || !parsePositiveInt(s.substr(sep + 1), h)) return false;
+    if (w < 3 || (w % 2) == 0 || h < 3 || (h % 2) == 0) return false;
+  }
+  rx = (w - 1) / 2;
+  ry = (h - 1) / 2;
+  return true;
+}
+
+void printCpuUsage() {
+  cerr << "Usage: opencorr_cli <ref_image> <tar_image> <subset_radius> <grid_space> <output_csv>" << endl;
+  cerr << "       [--subset-size S|WxH] [--subset-radius R|Rx,Ry] [--shape-order 1|2]" << endl;
+  cerr << "       [--line y1,y2] [--threads N]" << endl;
+}
+
+} // namespace
+
 int main(int argc, char* argv[])
 {
     if (argc < 6) {
-        cerr << "Usage: opencorr_cli <ref_image> <tar_image> <subset_radius> <grid_space> <output_csv>" << endl;
-        cerr << "       [--line y1,y2] [--threads N]" << endl;
-        cerr << endl;
-        cerr << "  subset_radius: half of (subset_size - 1), e.g. 8 for subset_size=17" << endl;
-        cerr << "  grid_space: step size in pixels between POIs" << endl;
+        printCpuUsage();
         return 1;
     }
 
     string ref_path = argv[1];
     string tar_path = argv[2];
-    int subset_radius = atoi(argv[3]);
+    int subset_rx = 0;
+    int subset_ry = 0;
+    if (!parseSubsetRadiusSpec(argv[3], subset_rx, subset_ry)) {
+        cerr << "Error: invalid subset_radius '" << argv[3] << "'" << endl;
+        return 1;
+    }
     int grid_space = atoi(argv[4]);
     string output_path = argv[5];
+    if (grid_space < 1) {
+        cerr << "Error: grid_space must be >= 1" << endl;
+        return 1;
+    }
 
-    // Parse optional arguments
     int num_threads = omp_get_num_procs() - 1;
     if (num_threads < 1) num_threads = 1;
+    int shape_order = 1;
     vector<int> line_ys;
 
     for (int i = 6; i < argc; i++) {
@@ -71,51 +121,70 @@ int main(int argc, char* argv[])
                 return 1;
             }
             num_threads = atoi(argv[++i]);
+        } else if (arg == "--subset-size") {
+            if (i + 1 >= argc || !parseSubsetSizeSpec(argv[++i], subset_rx, subset_ry)) {
+                cerr << "Error: --subset-size expects odd integer S or WxH (>= 3)" << endl;
+                return 2;
+            }
+        } else if (arg == "--subset-radius") {
+            if (i + 1 >= argc || !parseSubsetRadiusSpec(argv[++i], subset_rx, subset_ry)) {
+                cerr << "Error: --subset-radius expects integer R or Rx,Ry (>= 1)" << endl;
+                return 2;
+            }
+        } else if (arg == "--shape-order") {
+            if (i + 1 >= argc) {
+                cerr << "Error: --shape-order requires 1 or 2" << endl;
+                return 2;
+            }
+            string val = argv[++i];
+            if (val == "1") shape_order = 1;
+            else if (val == "2") shape_order = 2;
+            else {
+                cerr << "Error: --shape-order must be 1 or 2, got '" << val << "'" << endl;
+                return 2;
+            }
         } else {
             cerr << "Error: unrecognized option '" << arg << "'." << endl;
             cerr << "Hint: opencorr_cli_cpu is the 8-bit upstream reference CLI; "
                  << "use opencorr_cli_cuda_mvp (CUDA or cpu-only build) for high-bit-depth "
                  << "(--input-depth/--input-align) and extended options." << endl;
-            cerr << "Usage: opencorr_cli <ref_image> <tar_image> <subset_radius> <grid_space> <output_csv>" << endl;
-            cerr << "       [--line y1,y2] [--threads N]" << endl;
+            printCpuUsage();
             return 1;
         }
     }
 
-    // Load images
     Image2D ref_img(ref_path);
     Image2D tar_img(tar_path);
     int img_w = ref_img.width;
     int img_h = ref_img.height;
 
     cerr << "Image size: " << img_w << " x " << img_h << endl;
-    cerr << "Subset radius: " << subset_radius << ", grid space: " << grid_space << endl;
+    cerr << "Subset radius: " << subset_rx << " x " << subset_ry << ", grid space: " << grid_space
+         << ", shape order: " << shape_order << endl;
     cerr << "Threads: " << num_threads << endl;
 
     omp_set_num_threads(num_threads);
 
-    // Generate POIs
     vector<POI2D> poi_queue;
-    int margin = subset_radius + 1;
+    int margin_x = subset_rx + 1;
+    int margin_y = subset_ry + 1;
 
     if (!line_ys.empty()) {
-        // Place POIs along specified horizontal lines
         for (int y : line_ys) {
-            if (y < margin || y >= img_h - margin) {
+            if (y < margin_y || y >= img_h - margin_y) {
                 cerr << "Warning: line y=" << y << " too close to edge, skipping" << endl;
                 continue;
             }
-            for (int x = margin; x < img_w - margin; x += grid_space) {
+            for (int x = margin_x; x < img_w - margin_x; x += grid_space) {
                 Point2D pt((float)x, (float)y);
                 POI2D poi(pt);
                 poi_queue.push_back(poi);
             }
-            cerr << "Line y=" << y << ": added POIs from x=" << margin << " to x=" << (img_w - margin - 1) << endl;
+            cerr << "Line y=" << y << ": added POIs from x=" << margin_x << " to x=" << (img_w - margin_x - 1) << endl;
         }
     } else {
-        // Grid over entire image
-        for (int y = margin; y < img_h - margin; y += grid_space) {
-            for (int x = margin; x < img_w - margin; x += grid_space) {
+        for (int y = margin_y; y < img_h - margin_y; y += grid_space) {
+            for (int x = margin_x; x < img_w - margin_x; x += grid_space) {
                 Point2D pt((float)x, (float)y);
                 POI2D poi(pt);
                 poi_queue.push_back(poi);
@@ -130,54 +199,71 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    // FFTCC for initial guess
     double t0 = omp_get_wtime();
-    FFTCC2D* fftcc = new FFTCC2D(subset_radius, subset_radius, num_threads);
-    fftcc->setImages(ref_img, tar_img);
-    fftcc->compute(poi_queue);
+    if (subset_rx != subset_ry) {
+#if defined(OPENCORR_HAS_FFTCC2D_RECT_CPU)
+        FFTCC2DRectCpu fftcc_rect(subset_rx, subset_ry, num_threads);
+        fftcc_rect.setImages(ref_img, tar_img);
+        fftcc_rect.compute(poi_queue);
+#else
+        cerr << "Error: rectangular subset CPU FFTCC requires FFTCC2DRectCpu (merge M3 cuda1 branch)" << endl;
+        return 2;
+#endif
+    } else {
+        FFTCC2D fftcc(subset_rx, subset_ry, num_threads);
+        fftcc.setImages(ref_img, tar_img);
+        fftcc.compute(poi_queue);
+    }
     double t1 = omp_get_wtime();
     cerr << "FFTCC: " << (t1 - t0) << " sec" << endl;
 
-    // ICGN1 for sub-pixel refinement
     int max_iteration = 10;
     float max_deformation_norm = 0.001f;
-    ICGN2D1* icgn = new ICGN2D1(subset_radius, subset_radius, max_deformation_norm, max_iteration, num_threads);
-    icgn->setImages(ref_img, tar_img);
-    icgn->prepare();
-    icgn->compute(poi_queue);
+    if (shape_order == 2) {
+        ICGN2D2 icgn2(subset_rx, subset_ry, max_deformation_norm, max_iteration, num_threads);
+        icgn2.setImages(ref_img, tar_img);
+        icgn2.prepare();
+        icgn2.compute(poi_queue);
+    } else {
+        ICGN2D1 icgn1(subset_rx, subset_ry, max_deformation_norm, max_iteration, num_threads);
+        icgn1.setImages(ref_img, tar_img);
+        icgn1.prepare();
+        icgn1.compute(poi_queue);
+    }
     double t2 = omp_get_wtime();
-    cerr << "ICGN1: " << (t2 - t1) << " sec" << endl;
+    cerr << "ICGN" << shape_order << ": " << (t2 - t1) << " sec" << endl;
 
-    // Output results as CSV
     ofstream out(output_path);
     if (!out.is_open()) {
         cerr << "Error: cannot open output file " << output_path << endl;
-        delete fftcc;
-        delete icgn;
         return 1;
     }
 
-    out << "x,y,u,v,zncc" << endl;
-    for (const auto& poi : poi_queue) {
-        out << poi.x << "," << poi.y << ","
-            << poi.deformation.u << "," << poi.deformation.v << ","
-            << poi.result.zncc << endl;
-        if (!out) break;
+    if (shape_order == 2) {
+        out << "x,y,u,ux,uy,uxx,uxy,uyy,v,vx,vy,vxx,vxy,vyy,zncc" << endl;
+        for (const auto& poi : poi_queue) {
+            out << poi.x << "," << poi.y;
+            for (int k = 0; k < 12; ++k) out << "," << poi.deformation.p[k];
+            out << "," << poi.result.zncc << endl;
+            if (!out) break;
+        }
+    } else {
+        out << "x,y,u,v,zncc" << endl;
+        for (const auto& poi : poi_queue) {
+            out << poi.x << "," << poi.y << ","
+                << poi.deformation.u << "," << poi.deformation.v << ","
+                << poi.result.zncc << endl;
+            if (!out) break;
+        }
     }
     out.flush();
     out.close();
     if (!out.good()) {
         cerr << "Error: failed to write output file " << output_path << endl;
-        delete fftcc;
-        delete icgn;
         return 1;
     }
 
     cerr << "Results saved to " << output_path << endl;
     cerr << "Total time: " << (t2 - t0) << " sec" << endl;
-
-    delete fftcc;
-    delete icgn;
-
     return 0;
 }

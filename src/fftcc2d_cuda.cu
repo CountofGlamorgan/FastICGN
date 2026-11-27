@@ -90,6 +90,8 @@ struct CudaBuffers
   std::size_t ref_capacity_pixels = 0;
   float* d_tar = nullptr;
   std::size_t tar_capacity_pixels = 0;
+  const float* d_tar_borrowed = nullptr;
+  bool tar_is_borrowed = false;
 
   // Prepared-reference cache (persistent between prepareRef calls).
   cufftComplex* d_ref_freq = nullptr;
@@ -454,6 +456,36 @@ __global__ void fftccArgmaxKernel(const float* __restrict__ zncc_map,
   }
 }
 
+__global__ void fftccBuildGeomFromDeviceKernel(const float* __restrict__ poi_xy,
+                                               const int* __restrict__ indices,
+                                               int chunk_start, int chunk_count,
+                                               FftccPoiGeom* __restrict__ geom_out)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= chunk_count)
+  {
+    return;
+  }
+  const int idx = (indices != nullptr) ? indices[chunk_start + i] : (chunk_start + i);
+  geom_out[i] = FftccPoiGeom{poi_xy[static_cast<std::size_t>(idx) * 2],
+                             poi_xy[static_cast<std::size_t>(idx) * 2 + 1],
+                             0.f, 0.f};
+}
+
+__global__ void fftccWriteUvSeedsKernel(const FftccPoiOut* __restrict__ out,
+                                        int chunk_count,
+                                        float* __restrict__ uv_out)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= chunk_count)
+  {
+    return;
+  }
+  const FftccPoiOut r = out[i];
+  uv_out[static_cast<std::size_t>(i) * 2] = (r.computed != 0) ? r.u : 0.f;
+  uv_out[static_cast<std::size_t>(i) * 2 + 1] = (r.computed != 0) ? r.v : 0.f;
+}
+
 int fftBatchFor(int count)
 {
   if (count <= 0)
@@ -569,7 +601,7 @@ void ensureChunkScratch(CudaBuffers& buffers, int subset_width, int subset_heigh
     buffers.subset_width = subset_width;
     buffers.subset_height = subset_height;
     buffers.subset_size = subset_width * subset_height;
-    buffers.freq_len = subset_width * (subset_height / 2 + 1);
+    buffers.freq_len = subset_height * (subset_width / 2 + 1);
   }
 
   const std::size_t per_poi = 2 * sizeof(float) * buffers.subset_size
@@ -679,6 +711,8 @@ void releaseBuffers(CudaBuffers& buffers)
     cudaFreeHost(buffers.h_out);
     buffers.h_out = nullptr;
   }
+  buffers.d_tar_borrowed = nullptr;
+  buffers.tar_is_borrowed = false;
   buffers.ref_capacity_pixels = 0;
   buffers.tar_capacity_pixels = 0;
   buffers.prepared_capacity = 0;
@@ -693,54 +727,54 @@ void releaseBuffers(CudaBuffers& buffers)
 // otherwise slot = slot_base + b (identity over the prepared cache, or 0-based
 // over the chunk-local scratch spectra of the uncached path).
 void runComputeChunk(CudaBuffers& buffers, int count, bool use_cache,
-                     const int* slots_dev, int slot_base)
+                     const int* slots_dev, int slot_base, cudaStream_t stream = nullptr)
 {
   const int batch = fftBatchFor(count);
-  // Kernels cover exactly the real POIs; only the batched FFTs run on the
-  // padded batch.  Padded slots hold stale scratch that never leaves the
-  // device (batched transforms are independent across batch elements).
   const int extract_blocks = (count + kArgmaxWarpsPerBlock - 1) / kArgmaxWarpsPerBlock;
+  const float* active_tar = buffers.tar_is_borrowed ? buffers.d_tar_borrowed : buffers.d_tar;
+
+  cufftHandle r2c_plan = getPlan(buffers, batch, true);
+  checkCufft(cufftSetStream(r2c_plan, stream), "cufftSetStream R2C");
 
   if (!use_cache)
   {
-    fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize>>>(
+    fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize, 0, stream>>>(
         buffers.d_ref, buffers.ref_width, buffers.ref_width, buffers.ref_height,
         buffers.d_geom, count, buffers.subset_width / 2, buffers.subset_height / 2,
         buffers.subset_width, buffers.subset_height, 0, buffers.d_subset_a,
         buffers.d_norm_a, buffers.d_valid_a);
     checkCuda(cudaGetLastError(), "launch fftcc ref extract");
-    checkCufft(cufftExecR2C(getPlan(buffers, batch, true), buffers.d_subset_a, buffers.d_freq_a),
+    checkCufft(cufftExecR2C(r2c_plan, buffers.d_subset_a, buffers.d_freq_a),
                "cufftExecR2C ref");
   }
 
-  fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize>>>(
-      buffers.d_tar, buffers.tar_width, buffers.ref_width, buffers.ref_height,
+  fftccExtractSubsetKernel<<<extract_blocks, kArgmaxWarpBlockSize, 0, stream>>>(
+      active_tar, buffers.tar_width, buffers.ref_width, buffers.ref_height,
       buffers.d_geom, count, buffers.subset_width / 2, buffers.subset_height / 2,
       buffers.subset_width, buffers.subset_height, 1, buffers.d_subset_b,
       buffers.d_norm_b, buffers.d_valid_b);
   checkCuda(cudaGetLastError(), "launch fftcc tar extract");
-  checkCufft(cufftExecR2C(getPlan(buffers, batch, true), buffers.d_subset_b, buffers.d_freq_b),
+  checkCufft(cufftExecR2C(r2c_plan, buffers.d_subset_b, buffers.d_freq_b),
              "cufftExecR2C tar");
 
   const cufftComplex* ref_freq = use_cache ? buffers.d_ref_freq : buffers.d_freq_a;
-  fftccConjMultiplyKernel<<<count, kThreadsPerBlock>>>(ref_freq, slots_dev, slot_base,
-                                                       buffers.freq_len, buffers.d_freq_b);
+  fftccConjMultiplyKernel<<<count, kThreadsPerBlock, 0, stream>>>(
+      ref_freq, slots_dev, slot_base, buffers.freq_len, buffers.d_freq_b);
   checkCuda(cudaGetLastError(), "launch fftcc conj multiply");
 
-  // d_subset_a is free scratch at this point (its FFT was already taken, or
-  // the cached path never fills it); reuse it for the C2R output.
-  checkCufft(cufftExecC2R(getPlan(buffers, batch, false), buffers.d_freq_b, buffers.d_subset_a),
+  cufftHandle c2r_plan = getPlan(buffers, batch, false);
+  checkCufft(cufftSetStream(c2r_plan, stream), "cufftSetStream C2R");
+  checkCufft(cufftExecC2R(c2r_plan, buffers.d_freq_b, buffers.d_subset_a),
              "cufftExecC2R zncc");
 
   const int argmax_blocks = (count + kArgmaxWarpsPerBlock - 1) / kArgmaxWarpsPerBlock;
-  fftccArgmaxKernel<<<argmax_blocks, kArgmaxWarpBlockSize>>>(
+  fftccArgmaxKernel<<<argmax_blocks, kArgmaxWarpBlockSize, 0, stream>>>(
       buffers.d_subset_a, buffers.d_geom, count, buffers.subset_width / 2,
       buffers.subset_height / 2, buffers.subset_width, buffers.subset_height,
       use_cache ? buffers.d_ref_norm : buffers.d_norm_a,
       use_cache ? buffers.d_ref_valid : buffers.d_valid_a, slots_dev, slot_base,
       buffers.d_norm_b, buffers.d_valid_b, buffers.d_out);
   checkCuda(cudaGetLastError(), "launch fftcc argmax");
-
 }
 
 } // namespace
@@ -795,10 +829,50 @@ void fftcc2dCudaPrepareTar(FFTCC2DCuda::Impl& impl)
   }
   checkCuda(cudaSetDevice(impl.device_id), "cudaSetDevice");
   CudaBuffers* buffers = cudaBuffers(impl);
+  buffers->d_tar_borrowed = nullptr;
+  buffers->tar_is_borrowed = false;
   uploadImage(*buffers, *impl.tar_img, buffers->d_tar, buffers->tar_capacity_pixels);
   buffers->tar_width = impl.tar_img->width;
   buffers->tar_height = impl.tar_img->height;
   impl.tar_ready = true;
+}
+
+void fftcc2dCudaSetTarDeviceView(FFTCC2DCuda::Impl& impl, const float* d_tar, int width, int height)
+{
+  if (d_tar == nullptr || width <= 0 || height <= 0)
+  {
+    throw std::invalid_argument("FFTCC2DCuda::setTarDeviceView: invalid device image view");
+  }
+  checkCuda(cudaSetDevice(impl.device_id), "cudaSetDevice");
+  CudaBuffers* buffers = cudaBuffers(impl);
+  buffers->d_tar_borrowed = d_tar;
+  buffers->tar_is_borrowed = true;
+  buffers->tar_width = width;
+  buffers->tar_height = height;
+  impl.tar_img = nullptr;
+  impl.tar_ready = true;
+}
+
+void fftcc2dCudaDetachTarDeviceView(FFTCC2DCuda::Impl& impl)
+{
+  CudaBuffers* buffers = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(registryMutex());
+    auto& registry = bufferRegistry();
+    for (auto& entry : registry)
+    {
+      if (entry.impl == &impl)
+      {
+        buffers = entry.buffers;
+        break;
+      }
+    }
+  }
+  if (buffers != nullptr)
+  {
+    buffers->d_tar_borrowed = nullptr;
+    buffers->tar_is_borrowed = false;
+  }
 }
 
 void fftcc2dCudaPrepareRef(FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& poi_queue)
@@ -867,7 +941,9 @@ void fftcc2dCudaPrepareRef(FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& po
 
     cufftComplex* cache_out = buffers->d_ref_freq
                               + chunk_start * static_cast<std::size_t>(buffers->freq_len);
-    checkCufft(cufftExecR2C(getPlan(*buffers, batch, true), buffers->d_subset_a, cache_out),
+    cufftHandle prep_plan = getPlan(*buffers, batch, true);
+    checkCufft(cufftSetStream(prep_plan, nullptr), "cufftSetStream prepareRef");
+    checkCufft(cufftExecR2C(prep_plan, buffers->d_subset_a, cache_out),
                "cufftExecR2C prepareRef");
     checkCuda(cudaMemcpy(buffers->d_ref_norm + chunk_start, buffers->d_norm_a,
                          sizeof(float) * chunk_count, cudaMemcpyDeviceToDevice),
@@ -970,6 +1046,52 @@ void fftcc2dCudaCompute(FFTCC2DCuda::Impl& impl, std::vector<POI2D>& poi_queue, 
     }
   }
   checkCuda(cudaDeviceSynchronize(), "sync fftcc compute");
+}
+
+void fftcc2dCudaComputeDeviceSeeds(FFTCC2DCuda::Impl& impl, const float* d_poi_xy, int total_pois,
+                                   const int* d_indices, int count, float* d_out_uv,
+                                   void* cuda_stream)
+{
+  if (count <= 0)
+  {
+    return;
+  }
+  checkCuda(cudaSetDevice(impl.device_id), "cudaSetDevice");
+  CudaBuffers* buffers = cudaBuffers(impl);
+  if (!impl.ref_ready || !impl.tar_ready)
+  {
+    throw std::runtime_error("FFTCC2DCuda::computeDeviceSeeds: images must be prepared before compute");
+  }
+  if (buffers->prepared_count != static_cast<std::size_t>(total_pois) || buffers->prepared_count == 0)
+  {
+    throw std::runtime_error("FFTCC2DCuda::computeDeviceSeeds: prepared reference count mismatch");
+  }
+  if (buffers->tar_width != buffers->ref_width || buffers->tar_height != buffers->ref_height)
+  {
+    throw std::invalid_argument("FFTCC2DCuda::computeDeviceSeeds: reference and target sizes must match");
+  }
+
+  const int subset_width = 2 * impl.subset_radius_x;
+  const int subset_height = 2 * impl.subset_radius_y;
+  ensureChunkScratch(*buffers, subset_width, subset_height, static_cast<std::size_t>(count));
+
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+  for (int chunk_start = 0; chunk_start < count; chunk_start += buffers->chunk_capacity)
+  {
+    const int chunk_count = std::min(buffers->chunk_capacity, count - chunk_start);
+    const int blocks = (chunk_count + kThreadsPerBlock - 1) / kThreadsPerBlock;
+    fftccBuildGeomFromDeviceKernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+        d_poi_xy, d_indices, chunk_start, chunk_count, buffers->d_geom);
+    checkCuda(cudaGetLastError(), "launch fftccBuildGeomFromDeviceKernel");
+
+    const int* slots_dev = (d_indices != nullptr) ? (d_indices + chunk_start) : nullptr;
+    const int slot_base = (d_indices != nullptr) ? 0 : chunk_start;
+    runComputeChunk(*buffers, chunk_count, /*use_cache=*/true, slots_dev, slot_base, stream);
+
+    fftccWriteUvSeedsKernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+        buffers->d_out, chunk_count, d_out_uv + static_cast<std::size_t>(chunk_start) * 2);
+    checkCuda(cudaGetLastError(), "launch fftccWriteUvSeedsKernel");
+  }
 }
 
 } // namespace opencorr
