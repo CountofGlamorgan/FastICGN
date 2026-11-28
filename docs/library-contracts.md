@@ -47,7 +47,7 @@ Embedding one of those classes means building against this repository's
 | --- | --- |
 | Coordinates / displacement | POI x/y and u/v are pixels. FFTCC extraction uses integer-truncated coordinates; callers supply finite, int-representable values. |
 | Subset dimensions | FFTCC radius r means an even 2r by 2r FFT window; ICGN uses 2r+1. CLI radius is distinct from pipeline subset size. |
-| FFTCC geometry | Only equal positive x/y radii, up to 23170 (signed indexing bound), are accepted. The bound is not a memory-capacity promise. Both rectangular orientations throw `std::invalid_argument` before FFT buffer allocation/launches. Rectangular transforms remain unsupported, and the packed GPU geometry behind that rejection is itself square-only (see below). |
+| FFTCC geometry | `FFTCC2DCuda` accepts any positive `(rx, ry)` radii up to 23170 (signed indexing bound; R2C spectrum length `sh * (sw / 2 + 1)` with `n = {sh, sw}`). The vendored CPU `FFTCC2D` (`oc_fftcc`) accepts equal positive square radii only (`rx == ry`, fixed at construction; for rectangular CPU FFTCC the CLI uses internal `FFTCC2DRectCpu`). |
 | CPU geometry lifetime | `FFTCC2D` allocation is fixed at construction. Changing inherited/public radius fields is detected before prepare/compute; construct a new engine instead. |
 | Images | Images must outlive all calls; setters notify content changes, even at the same address. Direct writes without a setter are unsupported. Reference and target must have the same width and height: the CLI refuses a mismatched frame, and `FFTCC2DCuda::compute` (both overloads) throws `std::invalid_argument` naming both sizes before any kernel runs, leaving the queue untouched. Its target extraction is bounds-checked against the reference size, so a smaller target would otherwise be read out of bounds. The vendored CPU `FFTCC2D` keeps upstream's behaviour and does not check. |
 | Reference layout | `prepareRef(queue)` retains the integer coordinate layout. A reference setter invalidates spectra. Matching unindexed or valid indexed calls lazily rebuild it. A mismatched unindexed call stays uncached without rebuilding the retained layout. |
@@ -60,20 +60,7 @@ Embedding one of those classes means building against this repository's
 | `-3` is terminal | A POI already carrying `zncc = -3` is excluded from the frame `bad_ratio`, is not a POI-level fallback candidate, and a fallback pass that ends in `-3` does not replace the primary result. The one exception is the CLI's whole-frame fallback, which replaces a `-3` left by the seeded attempt when its from-scratch pass resolves that POI as good (finite `zncc >= 0.8`); see [`docs/output-format.md`](output-format.md#whole-frame-fallback). `-3` also has a CUDA-only cause (the reference-side precompute gate, which includes a singular-Hessian test the CPU backend does not have), so the two backends' `-3` totals are not comparable. See [`docs/output-format.md`](output-format.md). |
 | Exceptions | Host API guards throw standard exceptions as specified above. Older vendored CPU methods still include string exceptions (e.g. missing reference in prepareRef); applications using those interfaces must handle both. Errors in an OpenMP worker are not a supported exception transport. |
 
-Rejecting rectangles at the constructor is a guard over an implementation that
-is square-only in two independent places, so the guard is load-bearing and not
-merely a scope decision. `ensureChunkScratch` in `src/fftcc2d_cuda.cu` sizes the
-R2C spectra as `freq_len = subset_width * (subset_height / 2 + 1)`, while the
-cuFFT plan in the same file is built with `n = {height, width}` and therefore
-needs `subset_height * (subset_width / 2 + 1)`. The two expressions agree only
-when width equals height; a rectangular subset would under-allocate `d_freq_a`,
-`d_freq_b` and `d_ref_freq` and let cuFFT write past the end of a device buffer.
-Separately, upstream FFTW calls `fftwf_plan_dft_r2c_2d(width, height, ...)`,
-which reinterprets the packed subset with swapped dimensions, so the non-square
-behavior of the CUDA class has never been cross-validated against the CPU path.
-Opening a rectangular path means correcting `freq_len` together with the
-`d_ref_freq` stride and the per-slot offsets that index it, not just relaxing
-the guard.
+In `FFTCC2DCuda`, R2C spectra are sized as `freq_len = subset_height * (subset_width / 2 + 1)` to match the row-major cuFFT 2D plan `n = {subset_height, subset_width}`, supporting both square and rectangular subsets (`rx != ry`) with validated CPU/GPU numerical equivalence (`smoke/m3_spline_uncert_rect_probe.cpp`). The vendored upstream `FFTCC2D` (`src/oc_fftcc.*`) retains its square-only constructor guard because upstream calls `fftwf_plan_dft_r2c_2d(width, height, ...)` with swapped dimensions; rectangular CPU FFTCC in the CLI is handled by first-party `src/fftcc2d_rect_cpu.*` instead so vendored `src/oc_*` files stay unmodified.
 
 The CPU adoption change does not share interpolation memory or remove its first
 copy per target. It therefore does not lower the two-table peak memory of the
@@ -87,6 +74,4 @@ CUDA builds and the production binary are unaffected.
 
 Changing CPU-only wrapper/FFTCC class layout requires recompiling C++ clients
 against the matching headers/library. Do not mix object files from old builds.
-The CLI still uses square subsets and one fixed reference layout. Existing
-square-output SHA-256 gates must remain unchanged; rejecting rectangles is not
-a claim that a corrected rectangular numerical implementation has shipped.
+Default square-subset SHA-256 production anchors remain unchanged.

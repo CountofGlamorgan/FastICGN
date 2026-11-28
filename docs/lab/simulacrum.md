@@ -13,24 +13,24 @@
 
 - **源码仓库**：`/home/chonglang/opencorr-gpu-mvp-src`（git，`master`）。
 - **生产目录**：`/home/chonglang/opencorr-gpu-mvp-build/`
-  - `opencorr_cli_cuda_mvp`：生产 binary，不在 git 工作树里。2026-10-03 22:56 上产
-    （master `638ad18`，整帧 fallback 逐点合并），2026-10-04 实测 `--version` 为
-    `git_hash=638ad1845d01`、`build_date=2026-10-03T14:54:01Z`，sha256
-    `547434faaa00e569f81a555e6e291b9d8f98ddae85a9a622ba6c16c1c1af73b0`。产出它的耐久构建树是
-    `/home/chonglang/opencorr-gpu-mvp-build-20261003-fallback/`。
+  - `opencorr_cli_cuda_mvp`：生产 binary，不在 git 工作树里。2026-11-27 22:55 上产
+    （master `209f0f7`，完整 2.0 引擎），`--version` 为 `git_hash=209f0f7935f4`、
+    `version=1.0.0`、`build_date=2026-11-27T14:53:16Z`，sha256
+    `8f02a12468da1ca02561764df42d22a0d3ea1c40f216cfdaa0023fd750e5c161`；同目录一并安装有
+    C99/DLPack 零拷贝流式库 `libfasticgn_capi.so`（sha256 `7281691c…`）与 `image_input_depth_probe`。
+    产出它的耐久构建树是 `/home/chonglang/opencorr-gpu-mvp-build-20261127-v2/`。
   - 上一版的回滚备份是同目录的
-    `opencorr_cli_cuda_mvp.pre-fallback-merge-20261003T225622+0800-1ca731b37472.bak`
-    （`git_hash=1ca731b37472`，sha256 `862dc198…`）。
+    `opencorr_cli_cuda_mvp.pre-v2-20261127T225502+0800-c47d3b5c768f.bak`
+    （`git_hash=c47d3b5c768f`，sha256 `22575d52…`）。
   - 同目录的其他 `*.bak`、`opencorr_cli_cuda_mvp_v1`…`_v11_hibit`、`*_working` 等是历史
-    binary，只用于回滚和对照。除 `*.pre-stage2c-*`、`*.pre-stage2d-*`、`*.pre-stage2e-*`、
-    `*.pre-fallback-merge-*` 四个备份外，它们都早于输出 ledger（`.opencorr-state/`），不认它，
+    binary，只用于回滚和对照。早于 2B（2026-09-17）的历史备份不认输出 ledger（`.opencorr-state/`），
     **不得**用来续跑已有输出目录。
-  - `run_dic.sh`、`dic_pipeline.py`、`DIC_PIPELINE_GUIDE.md`、`AGENTS.md` 是指向源码
+  - `run_dic.sh`、`dic_pipeline.py`、`mcp_server.py`、`DIC_PIPELINE_GUIDE.md`、`AGENTS.md` 是指向源码
     仓库 master 工作树的 symlink：**master 上 `pipeline/` 的任何改动立即进生产**，
     开发一律在分支 / worktree 上做。
-  - `.venv/`：生产 Python 3.12 venv（2026-10-03：numpy 2.4.4、Pillow 12.2.0、
-    fastmcp 3.4.4）。只读使用，不要往里装包——`pipeline/requirements.txt` 写的是
-    `Pillow<12`，照装会把 Pillow 降级。
+  - `.venv/`：生产 Python 3.12 venv（numpy 2.4.4、Pillow 12.2.0、fastmcp 3.4.4，并通过
+    `fasticgn.pth` 挂载 `python/fasticgn` 流式包与 `pipeline`）。只读使用，不要往里装包——
+    `pipeline/requirements.txt` 写的是 `Pillow<12`，照装会把 Pillow 降级。
 - **`~/.config/fasticgn/config.toml`**（2026-09-23 写入）：
   `[paths] gpu_bin = "/home/chonglang/opencorr-gpu-mvp-build/opencorr_cli_cuda_mvp"`。
   它让本机上的 pipeline 和 MCP 默认用生产 binary（dry-run 的
@@ -319,10 +319,11 @@ ledger（`frame_dir_has_ledger`）只是 warning；路径是个文件、没有 l
   MCP 更新之后（合并、换分支），已经开着的会话会"说"新接口、"跑"旧代码：比如 `dic_describe` 说有
   `wait: false` 和 `dic_job_cancel`，它自己却回 `unknown_params` / 没有这个工具（拒绝是干净的，不会跑错东西）。
   合并或升级 MCP 之后，让已开着的会话（包括 LabAgent）重连一次。
-- 9 个工具：`dic_describe`、`dic_get_pitfalls`、`dic_probe_images`、`dic_plan`、
-  `dic_run_event`、`dic_run_campaign`、`dic_aggregate_cod`、`dic_query_manifest`，以及
-  `dic_job_cancel`（第 9 个，2026-10-05 起，取消作业；前 8 个的顺序和默认行为不变）。
-  运行工具先走同一份 dry-run 校验，再返回 pipeline 的 `--json-summary` 摘要（另加 `ok`、
+- 11 个工具（契约修订 4）：`dic_describe`、`dic_get_pitfalls`、`dic_probe_images`、`dic_plan`、
+  `dic_run_event`、`dic_run_campaign`、`dic_aggregate_cod`、`dic_query_manifest`、
+  `dic_job_cancel`（取消异步作业），以及 2026-11-27 新增的全场位移运行 `dic_run_fullfield`
+  （支持 `raw-pack`/`raw`/`csv`）和免重跑 GPU 直接从 `frames.ocraw` 切取水平或倾斜断层剖面并传播解析误差的
+  `dic_extract_profile`。运行工具先走同一份 dry-run 校验，再返回摘要（另加 `ok`、
   `call_id` 和 `mcp` 块）。`gpu_bin` 固定为本机解析到的 binary（即上面 config 指向的生产
   binary），agent 不能改写。
 - **一律 `--strict`**（server 固定，不是参数）：`dic_plan` 与 `dic_run_*` 都带 `--strict` 调

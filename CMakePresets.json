@@ -39,7 +39,7 @@
       "name": "cuda-tests",
       "inherits": "cuda-release",
       "displayName": "CUDA Release + regression tests",
-      "description": "cuda-release plus the ctest suite (library_boundaries, output_integrity, cli_interface, parity_unit, version_metadata, oob_rejection, frame_fallback, cache_lifecycle, registry_threads, subpixel_accuracy, zero_texture; 11 tests). Needs a CUDA device to run the tests.",
+      "description": "cuda-release plus the 16-test ctest suite (library_boundaries, output_integrity, cli_interface, parity_unit, version_metadata, oob_rejection, frame_fallback, cache_lifecycle, registry_threads, device_sequence_loop, m3_spline_uncert_rect, icgn2d2_parity, subpixel_accuracy, c_api_dlpack, zero_texture, v2_domain_and_raw_pack). Needs a CUDA device to run the tests.",
       "cacheVariables": {
         "OPENCORR_GPU_MVP_BUILD_TESTS": "ON"
       }

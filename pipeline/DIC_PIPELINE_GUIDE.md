@@ -42,8 +42,8 @@ Python 依赖：`pipeline/requirements.txt`（numpy、Pillow），MCP 另加
 
 - **脚本真身（git 管理，2026-07-10 起）**: `simulacrum:/home/chonglang/opencorr-gpu-mvp-src/pipeline/dic_pipeline.py`；build 目录内是指向它的 symlink——**改脚本请改 git 仓库并 commit**
 - **Wrapper**: `/home/chonglang/opencorr-gpu-mvp-build/run_dic.sh`（推荐，自动激活 venv）
-- **GPU binary**: `/home/chonglang/opencorr-gpu-mvp-build/opencorr_cli_cuda_mvp`。当前版本以 `--version` 为准（2026-10-04 实测 `git_hash=638ad1845d01`、`build_date=2026-10-03T14:54:01Z`）；同目录的 `opencorr_cli_cuda_mvp_v11_hibit` 等是历史 binary，不是生产入口。本机 `~/.config/fasticgn/config.toml` 把 pipeline 和 MCP 的默认 binary 指向它，所以下文"路径解析"第 5 级的 deprecation 提示在本机不会出现
-- **Python venv**: `/home/chonglang/opencorr-gpu-mvp-build/.venv/`（numpy 等依赖）
+- **GPU binary 与 C-API 库**: `/home/chonglang/opencorr-gpu-mvp-build/opencorr_cli_cuda_mvp`（及同目录 `libfasticgn_capi.so`、`image_input_depth_probe`）。当前版本以 `--version` 为准（2026-11-27 上产 `git_hash=209f0f7935f4`、`version=1.0.0`）；同目录的 `opencorr_cli_cuda_mvp_v11_hibit` 等是历史 binary，不是生产入口。本机 `~/.config/fasticgn/config.toml` 把 pipeline 和 MCP 的默认 binary 指向它，所以下文"路径解析"第 5 级的 deprecation 提示在本机不会出现
+- **Python venv**: `/home/chonglang/opencorr-gpu-mvp-build/.venv/`（含 numpy、Pillow、fastmcp，并已通过 `fasticgn.pth` 挂载零拷贝流式包 `python/fasticgn`）
 - **服务器**: Simulacrum（2× RTX 6000 Ada, CUDA 13.2）
 
 > ⚠️ **v5_csv_opt 及更早 binary 已弃用**：v5 在低 SNR / 较大位移数据上 60–90% POI 落 `zncc=-5` 失败（`final_conv` 是 per-thread 寄存器，非 tid 0 线程在 iter 1 后误 break）。v9 已修复但只有 5 列输出——默认的 naive 聚合（2026-10-05 起）不需要 `uy`，5 列可以直接聚合，summary 记 `cod_mode: "naive"`；**显式 `--cod-method fillboundary` 喂 5 列会直接报错** `cod_uy_column_missing`（2026-09-17 起；此前是补零静默退化成 naive）。COD 要 fill-boundary 口径必须用 9 列 binary（v10 及之后）。
