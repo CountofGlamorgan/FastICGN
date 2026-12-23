@@ -851,6 +851,57 @@ class CliInterfaceTests(unittest.TestCase):
         self.assertEqual((report['inputs']['status'], report['inputs']['missing']), ('missing', [str(path)]))
         self.assertEqual(len(report['warnings']), 1)
 
+    def test_verify_only_compares_the_mask(self):
+        # code-review-2026-12-22 R14: the mask decides which POIs exist, and an edited
+        # one went unnoticed because only the reference and the targets were compared.
+        mask = self.inputs / 'mask.pgm'
+        write_pgm(mask, WIDTH, HEIGHT, bytes([255]) * (WIDTH * HEIGHT // 2) + bytes(WIDTH * HEIGHT // 2))
+        out = self.root / 'out'
+        self.run_cli(out, 'raw-pack', extra=['--mask', mask])
+        inputs = self.verify(out, 'complete')['inputs']
+        self.assertEqual((inputs['status'], inputs['checked']), ('match', 6))
+        write_pgm(mask, WIDTH, HEIGHT, bytes([255]) * (WIDTH * HEIGHT))
+        report = self.verify(out, 'inputs_changed')
+        self.assertEqual((report['inputs']['status'], report['inputs']['changed'], report['frames_verified']),
+                         ('changed', [str(mask)], 4))
+        mask.unlink()
+        report = self.verify(out, 'complete')
+        self.assertEqual((report['inputs']['status'], report['inputs']['missing']), ('missing', [str(mask)]))
+        self.assertEqual(len(report['warnings']), 1)
+
+    def test_a_target_of_another_size_is_refused(self):
+        # code-review-2026-12-22 R09: shape order 2 solved such a frame with the size of
+        # the reference and published the result. Both orders, all formats (so the device
+        # and the host loop), as a single frame, as the first frame and as a later one.
+        def sized(name, width, height):
+            path = self.inputs / name
+            write_pgm(path, width, height, make_base(width, height, 20261005))
+            return path
+        odd = {0: sized('small.pgm', WIDTH - 32, HEIGHT - 16), 2: sized('large.pgm', WIDTH + 32, HEIGHT + 16)}
+        message = 'Error: reference and target image sizes must match'
+
+        def refused(run):
+            self.assertEqual(run.returncode, 1, run.stderr[-2000:])
+            self.assertIn(message, run.stderr)
+            self.assertIn('image sizes must match', self.status(run)['error'])
+
+        for order in ('1', '2'):
+            for target in odd.values():
+                with self.subTest(order=order, single=target.name):
+                    single = self.root / f'single-{order}-{target.stem}.csv'
+                    refused(self.call([self.reference, target, '7', '5', single, '--shape-order', order]))
+                    self.assertFalse(single.exists())
+            for fmt in ('csv', 'raw-pack', *(['raw'] if order == '1' else [])):
+                for position, target in odd.items():
+                    with self.subTest(order=order, fmt=fmt, position=position):
+                        listing = self.root / f'sizes-{position}.txt'
+                        self.write_listing([target if i == position else path for i, path in enumerate(self.targets)],
+                                           listing)
+                        out = self.root / f'out-{order}-{fmt}-{position}'
+                        refused(self.run_cli(out, fmt, extra=['--shape-order', order], success=False, listing=listing))
+                        report = self.verify(out, 'incomplete')
+                        self.assertEqual((report['frames_expected'], report['frames_verified']), (4, position))
+
     def test_verify_only_refuses_what_is_not_a_finished_run_directory(self):
         empty = self.root / 'empty'
         empty.mkdir()
@@ -1080,6 +1131,22 @@ class CliInterfaceTests(unittest.TestCase):
                 run = subprocess.run(base + extra, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(run.returncode, 0, run.stderr)
                 self.assertIn(expected, run.stderr)
+                self.assertFalse(out_csv.exists())
+
+    def test_cpu_ref_cli_refuses_a_target_of_another_size(self):
+        # code-review-2026-12-22 R09
+        if not args.cpu_ref_binary:
+            self.skipTest('opencorr_cli_cpu not built in this configuration')
+        small = self.inputs / 'small.pgm'
+        write_pgm(small, WIDTH - 32, HEIGHT - 16, make_base(WIDTH - 32, HEIGHT - 16, 20261005))
+        for order in ('1', '2'):
+            with self.subTest(order=order):
+                out_csv = self.root / f'sizes-{order}.csv'
+                run = subprocess.run([str(args.cpu_ref_binary), str(self.reference), str(small), '7', '10',
+                                      str(out_csv), '--threads', '2', '--shape-order', order],
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn('reference and target image sizes must match', run.stderr)
                 self.assertFalse(out_csv.exists())
 
     def test_cpu_ref_cli_fails_nonzero_on_write_error(self):

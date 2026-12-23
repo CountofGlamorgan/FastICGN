@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
@@ -56,6 +57,61 @@ std::vector<uint8_t> makeSpeckleU8(int w, int h, float dx, float dy) {
 }
 
 #define CHECK(cond, msg) do { if (!(cond)) { std::cerr << "FAIL: " << msg << " (err=" << fasticgn_last_error() << ")" << std::endl; return 1; } } while (0)
+
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+// A device target must give the records of the same host target, byte for byte
+// (code-review-2026-12-22 R10), for a first frame, a warm one, the first one after
+// a reset, and with skip_fftcc off, where every frame needs FFTCC seeds. A first
+// frame on the device after host frames must not see the host target.
+int checkDeviceTargets(fasticgn_ref_handle ref, int order, int width,
+                       const std::vector<std::vector<uint8_t>>& targets) {
+  std::vector<float*> on_device;
+  for (const auto& target : targets) {
+    const std::vector<float> pixels(target.begin(), target.end());
+    float* d = nullptr;
+    CHECK(cudaMalloc(&d, pixels.size() * sizeof(float)) == cudaSuccess, "cudaMalloc target");
+    CHECK(cudaMemcpy(d, pixels.data(), pixels.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D target");
+    on_device.push_back(d);
+  }
+  for (int skip_fftcc : {1, 0}) {
+    FastIcgnRunnerConfig cfg{};
+    cfg.conv_threshold = 0.001f;
+    cfg.max_iteration = 20;
+    cfg.skip_fftcc = skip_fftcc;
+    cfg.poi_fallback_mode = FASTICGN_FALLBACK_ALWAYS;
+    fasticgn_runner_handle host = nullptr, device = nullptr, mixed = nullptr;
+    CHECK(fasticgn_runner_create(ref, &cfg, &host) == 0, "runner_create host");
+    CHECK(fasticgn_runner_create(ref, &cfg, &device) == 0, "runner_create device");
+    CHECK(fasticgn_runner_create(ref, &cfg, &mixed) == 0, "runner_create mixed");
+    const int frames[] = {0, 1, -1, 1, 0};  // -1: reset
+    int step = 0;
+    for (int frame : frames) {
+      const std::string where = "order " + std::to_string(order) + " skip_fftcc=" + std::to_string(skip_fftcc)
+                                + " step " + std::to_string(step);
+      if (frame < 0) {
+        for (auto runner : {host, device, mixed}) CHECK(fasticgn_runner_reset(runner) == 0, "reset");
+        ++step;
+        continue;
+      }
+      FastIcgnStepInfo a{}, b{}, c{};
+      CHECK(fasticgn_runner_step_host(host, targets[frame].data(), width, FASTICGN_DTYPE_UINT8, 0, &a) == 0, "host target, " + where);
+      CHECK(a.valid_count == static_cast<uint32_t>(a.poi_count), "host target valid, " + where);
+      CHECK(fasticgn_runner_step_device_f32(device, on_device[frame], 0, &b) == 0, "device target, " + where);
+      const int rc = (step % 2 == 0)
+          ? fasticgn_runner_step_host(mixed, targets[frame].data(), width, FASTICGN_DTYPE_UINT8, 0, &c)
+          : fasticgn_runner_step_device_f32(mixed, on_device[frame], 0, &c);
+      CHECK(rc == 0, "alternating targets, " + where);
+      const size_t bytes = static_cast<size_t>(a.poi_count) * a.num_channels * sizeof(float);
+      CHECK(std::memcmp(a.host_pinned_f32, b.host_pinned_f32, bytes) == 0, "device == host, " + where);
+      CHECK(std::memcmp(a.host_pinned_f32, c.host_pinned_f32, bytes) == 0, "alternating == host, " + where);
+      ++step;
+    }
+    for (auto runner : {host, device, mixed}) fasticgn_runner_destroy(runner);
+  }
+  for (float* d : on_device) cudaFree(d);
+  return 0;
+}
+#endif
 
 } // namespace
 
@@ -164,18 +220,45 @@ int main() {
 
   fasticgn_runner_destroy(runner);
 
-  // 2. First-order schema 1 (FirstOrderUncert44)
+  // 2. First-order schema 1 (FirstOrderUncert44): only a CUDA build computes it
   scfg.enable_uncertainty = 1;
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
   CHECK(fasticgn_runner_create(ref, &scfg, &runner) == 0, "runner_create uncert44");
-  CHECK(fasticgn_runner_step_host(runner, tar1_u8.data(), W, FASTICGN_DTYPE_UINT8, 0, &info) == 0, "step uncert44");
-  CHECK(info.num_channels == 11 && info.schema_id == FASTICGN_SCHEMA_FIRST_UNCERT44, "uncert44 schema");
+  for (const auto& target : {tar1_u8, tar2_u8}) {
+    CHECK(fasticgn_runner_step_host(runner, target.data(), W, FASTICGN_DTYPE_UINT8, 0, &info) == 0, "step uncert44");
+    CHECK(info.num_channels == 11 && info.schema_id == FASTICGN_SCHEMA_FIRST_UNCERT44, "uncert44 schema");
+    CHECK(info.valid_count == static_cast<uint32_t>(info.poi_count), "uncert44 valid");
+    for (int i = 0; i < info.poi_count; ++i) {
+      const float* record = info.host_pinned_f32 + i * 11;
+      CHECK(record[7] > 0.0f && record[8] > 0.0f && record[9] > 0.0f && std::isfinite(record[7] + record[8] + record[9] + record[10]),
+            "uncert44 finite where zncc is valid, POI " << i);
+    }
+  }
   fasticgn_runner_destroy(runner);
+#else
+  fasticgn_runner_handle refused = nullptr;
+  CHECK(fasticgn_runner_create(ref, &scfg, &refused) != 0 && refused == nullptr, "CPU-only uncertainty runner must be refused");
+  CHECK(std::strstr(fasticgn_last_error(), "requires a CUDA build") != nullptr, "CPU-only uncertainty error");
+  scfg.enable_uncertainty = 0;
+  CHECK(fasticgn_runner_create(ref, &scfg, &runner) == 0, "runner_create device_only");
+  CHECK(fasticgn_runner_step_host(runner, tar1_u8.data(), W, FASTICGN_DTYPE_UINT8, 1, &info) != 0, "CPU-only device_only=1 must be refused");
+  CHECK(std::strstr(fasticgn_last_error(), "requires a CUDA build") != nullptr, "CPU-only device_only error");
+  CHECK(fasticgn_runner_step_host(runner, tar1_u8.data(), W, FASTICGN_DTYPE_UINT8, 0, &info) == 0, "step after a refused one");
+  fasticgn_runner_destroy(runner);
+#endif
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  if (checkDeviceTargets(ref, 1, W, {tar1_u8, tar2_u8}) != 0) return 1;
+#endif
   fasticgn_ref_destroy(ref);
 
   // 3. Second-order schema 2 (SecondOrder52)
   rcfg.shape_order = 2;
   rcfg.mask_u8 = nullptr;
   CHECK(fasticgn_ref_create_host(ref_u8.data(), &rcfg, &ref) == 0, "ref_create 2nd order");
+  scfg.enable_uncertainty = 1;
+  runner = nullptr;
+  CHECK(fasticgn_runner_create(ref, &scfg, &runner) != 0 && runner == nullptr, "2nd-order uncertainty runner must be refused");
+  CHECK(std::strstr(fasticgn_last_error(), "shape_order 1") != nullptr, "2nd-order uncertainty error");
   scfg.enable_uncertainty = 0;
   CHECK(fasticgn_runner_create(ref, &scfg, &runner) == 0, "runner_create 2nd order");
   CHECK(fasticgn_runner_step_host(runner, tar1_u8.data(), W, FASTICGN_DTYPE_UINT8, 0, &info) == 0, "step 2nd order");
@@ -190,6 +273,9 @@ int main() {
   mean_v /= info.poi_count;
   CHECK(std::fabs(mean_u - 0.65) < 0.02 && std::fabs(mean_v - (-0.35)) < 0.02, "second52 accuracy");
   fasticgn_runner_destroy(runner);
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  if (checkDeviceTargets(ref, 2, W, {tar1_u8, tar2_u8}) != 0) return 1;
+#endif
   fasticgn_ref_destroy(ref);
 
   std::cout << "ALL C API & DLPACK PROBE TESTS PASSED (n_pois=" << n_pois << ")" << std::endl;

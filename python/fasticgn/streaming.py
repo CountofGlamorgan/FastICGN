@@ -527,6 +527,11 @@ class SequenceRunner:
                 ctypes.byref(info),
             )
             check_status(self._lib, rc, "fasticgn_runner_step_host")
+        if device_view and not info.device_f32:
+            raise FastIcgnError(
+                "device_view=True needs a CUDA build of the FastICGN library; "
+                "this one returned no device buffer"
+            )
         return StepOutput(info, self._ref.grid_xy, device_only=device_view, owner_runner=self)
 
     def close(self) -> None:

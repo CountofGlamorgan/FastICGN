@@ -173,9 +173,9 @@ IMAGE_NAME_RULE = (
     "C001H001S0001000123.jpg; the lowest frame number is the reference"
 )
 COD_ONLY_NOTE = (
-    "MCP runs COD mode only. Full-field displacement output, --output-format raw, "
-    "--image-pattern and --image-order are available from the pipeline CLI "
-    "(pipeline/dic_pipeline.py) but not through MCP."
+    "this tool runs COD mode only. For full-field displacement output (output_format "
+    "raw-pack, raw or csv) call dic_run_fullfield; --image-pattern and --image-order are "
+    "available only from the pipeline CLI (pipeline/dic_pipeline.py)."
 )
 
 PIPELINE_PARAM_KEYS = {
@@ -590,6 +590,26 @@ def _validate_frame_files(directory: Path) -> int:
         if not resolved.is_file() or not _is_relative_to(resolved, directory):
             raise InterfaceError("read_path_denied", f"frame CSV escapes frames_dir {directory}: {resolved}", field="frames_dir")
         count += 1
+    return count
+
+
+def _frames_on_disk(output: Path) -> int:
+    """The target frames a stopped run left in ``output``, for ``partial.frame_files``.
+
+    They are in ``_frames_<event>/`` (COD mode) or ``<event>/`` (full-field mode): one file
+    per frame, or a raw-pack container with room for every frame, whose commit log names
+    the written ones. The job runner's ``count_frames`` counts progress by the same rule.
+    """
+    count = 0
+    for directory in output.iterdir():
+        with contextlib.suppress(OSError):  # a file, or a directory that is gone by now
+            count += sum(1 for entry in directory.iterdir() if re.match(r"frame_\d+\.(csv|bin)$", entry.name))
+        committed = set()
+        with contextlib.suppress(OSError):
+            for line in (directory / ".opencorr-state" / "pack_commits.jsonl").read_bytes().splitlines():
+                with contextlib.suppress(ValueError, TypeError, KeyError):  # half a line of a killed run
+                    committed.add(int(json.loads(line)["frame_index"]))
+        count += len(committed)
     return count
 
 
@@ -2210,7 +2230,7 @@ import fcntl, json, re, subprocess, sys, tempfile, time
 spec = json.loads(sys.argv[1])
 record_path = spec["record"]
 child = None
-FRAME_RE = re.compile(r"^frame_[0-9]+[.]csv$")
+FRAME_RE = re.compile(r"^frame_[0-9]+[.](?:csv|bin)$")
 
 
 def utc():
@@ -2333,11 +2353,27 @@ def event_path(kind, name):
 
 
 def count_frames(directory):
+    # The target frames written so far: the published frame files or, for a raw-pack
+    # container (one file with room for every frame from the start), the frames named
+    # in its commit log. A repeated line and one a killed run cut short add nothing.
+    if not directory:
+        return 0
     try:
         with os.scandir(directory) as entries:
-            return sum(1 for entry in entries if FRAME_RE.match(entry.name))
-    except (OSError, TypeError):
-        return 0
+            files = sum(1 for entry in entries if FRAME_RE.match(entry.name))
+    except OSError:
+        files = 0
+    committed = set()
+    try:
+        with open(os.path.join(directory, ".opencorr-state", "pack_commits.jsonl"), "rb") as log:
+            for line in log:
+                try:
+                    committed.add(int(json.loads(line)["frame_index"]))
+                except (ValueError, TypeError, KeyError):
+                    pass
+    except OSError:
+        pass
+    return max(files, len(committed))
 
 
 def present(path, directory=False):
@@ -2348,8 +2384,10 @@ def snapshot(started, ended=False):
     # Events run one after another in plan order. An event has started once
     # its frame directory, COD CSV or binary log exists; it is finished once
     # its COD CSV exists, a later event has started or the pipeline has ended.
-    # The frames of an event are the most frame files ever seen in its frame
-    # directory: completed COD runs normally remove their frame directory.
+    # The frames of an event are the most frames ever counted in its frame
+    # directory (count_frames): completed COD runs normally remove that directory.
+    # Only a COD CSV makes an event count in full, so a failed, cancelled or timed-out
+    # event, and a full-field one, count what was written.
     progress = {"updated_at": utc(), "elapsed_s": round(time.monotonic() - started, 1),
                 "events_total": len(plan_events), "events_done": 0,
                 "frames_total": sum(frames for _, frames in plan_events), "frames_done": 0,
@@ -3347,8 +3385,6 @@ def _finalize_run_result(summary: dict[str, Any], output: Path, record_path: Pat
         mcp["cod_definition"] = cod_definition
     if nulled:
         mcp["nulled_paths"] = nulled
-    if mcp_warnings:
-        mcp["warnings"] = mcp_warnings
     if failed:
         stdout_tail = _tail(output / JOB_STDOUT_NAME)
         stderr_tail = _tail(output / JOB_STDERR_NAME)
@@ -3370,6 +3406,8 @@ def _finalize_run_result(summary: dict[str, Any], output: Path, record_path: Pat
                 except Exception as exc:
                     mcp_warnings.append({"code": "fullfield_summary_failed", "severity": "warn", "detail": str(exc)})
         mcp["fullfield_summary"] = ff_summaries[0] if len(ff_summaries) == 1 else ff_summaries
+    if mcp_warnings:  # last: the full-field summary above can still add one
+        mcp["warnings"] = mcp_warnings
     summary["ok"] = bool(verdict in {"ok", "warn"} and not failed and cod_ok)
     summary["mcp"] = mcp
     return _shape_run_reply(summary, output, selection=_uses_event_selection(params))
@@ -3598,7 +3636,6 @@ def _run_pipeline_locked(params: dict[str, Any], output_handle=None,
                  "with a NEW output_dir",
         )
     if state in {"timed_out", "cancelled"}:
-        frames = sum(1 for _ in output.glob("_frames_*/frame_*"))
         code = "timeout" if state == "timed_out" else "job_cancelled"
         message = (
             f"pipeline exceeded timeout={params['timeout']}s and its process group was terminated"
@@ -3608,7 +3645,7 @@ def _run_pipeline_locked(params: dict[str, Any], output_handle=None,
             code, message, field="timeout" if state == "timed_out" else None,
             got=params["timeout"] if state == "timed_out" else None,
             retryable=True, output_dir=str(output), job_record=str(record_path),
-            partial={"frame_files": frames, "summary_json": summary_path.is_file()},
+            partial={"frame_files": _frames_on_disk(output), "summary_json": summary_path.is_file()},
             hint="this output_dir now holds partial output and cannot be reused: rerun with a NEW output_dir"
                  + (" and a larger timeout (dic_plan reports mcp.suggested_timeout_s)"
                     if state == "timed_out" else ""),
@@ -4501,8 +4538,18 @@ def _enclosing_run_dir(path: Path, job_root: Path) -> Path | None:
     return None
 
 
+def _is_frame_dir(directory: Path) -> bool:
+    """Whether the binary keeps frames of any format, or a run ledger, in ``directory``."""
+    return any(any(directory.glob(name)) for name in
+               ("frames.ocraw", ".opencorr-state", "frame_*.csv", "frame_*.bin"))
+
+
 def _check_aggregate_destination(destination: Path, overwrite: bool) -> Path | None:
-    """Apply the aggregation write rules; return the run directory to lock, if any."""
+    """Apply the CSV write rules (dic_aggregate_cod, dic_extract_profile); return the run directory to lock, if any.
+
+    A foreign file or directory anywhere below a frame directory is an "untracked entry"
+    to the binary, which then refuses to resume or verify that run.
+    """
 
     job_root = _ensure_job_root()
     if destination.suffix.lower() != ".csv":
@@ -4511,11 +4558,12 @@ def _check_aggregate_destination(destination: Path, overwrite: bool) -> Path | N
             field="output_path", got=str(destination), expected="<job root>/.../<name>.csv",
         )
     relative_parts = destination.relative_to(job_root).parts
-    if any(part.startswith("_frames_") for part in relative_parts[:-1]) or any(destination.parent.glob("frame_*.csv")):
+    enclosing = list(destination.parents)[:max(1, len(relative_parts) - 1)]  # up to, not including, the job root
+    if any(part.startswith("_frames_") for part in relative_parts[:-1]) or any(map(_is_frame_dir, enclosing)):
         raise InterfaceError(
             "aggregate_output_rejected",
             f"output_path is inside a frames directory: {destination}",
-            field="output_path", hint="write next to the run (e.g. <output_dir>/cod_<lines>.csv), never among frame CSVs",
+            field="output_path", hint="write next to the run (e.g. <output_dir>/cod_<lines>.csv), never among its frames",
         )
     if destination.name == "cod_result.csv" or _FRAME_CSV_RE.match(destination.name):
         raise InterfaceError(
@@ -4541,6 +4589,23 @@ def _check_aggregate_destination(destination: Path, overwrite: bool) -> Path | N
                 "output_exists", f"output_path exists and is not a file: {destination}", field="output_path",
             )
     return run_dir
+
+
+@contextlib.contextmanager
+def _locked_destination(destination: Path, source: Path, overwrite: bool, tool: str):
+    """Check a CSV destination and hold the runs it and ``source`` belong to while it is written."""
+
+    run_dir = _check_aggregate_destination(destination, overwrite)
+    job_root = _ensure_job_root()
+    source_run = _enclosing_run_dir(source, job_root) if _is_relative_to(source, job_root) else None
+    lock_targets = sorted({path for path in (run_dir, source_run) if path is not None}, key=str)
+    holder = {"tool": tool, "call_id": _current_call_id()}
+    with contextlib.ExitStack() as stack:
+        for target in lock_targets:
+            stack.enter_context(_output_lock(target, holder))
+        # The destination may have appeared while we were not holding the lock.
+        _check_aggregate_destination(destination, overwrite)
+        yield
 
 
 def _available_rows(source: Path) -> dict[str, Any]:
@@ -4602,16 +4667,7 @@ def dic_aggregate_cod(
                 "aggregation_failed", f"no frame_*.csv files found in {source}", field="frames_dir",
                 hint="frame CSVs are kept only by runs with keep_frames=true, in <output_dir>/_frames_<event>/",
             )
-        run_dir = _check_aggregate_destination(destination, overwrite)
-        job_root = _ensure_job_root()
-        source_run = _enclosing_run_dir(source, job_root) if _is_relative_to(source, job_root) else None
-        lock_targets = sorted({path for path in (run_dir, source_run) if path is not None}, key=str)
-        holder = {"tool": "dic_aggregate_cod", "call_id": _current_call_id()}
-        with contextlib.ExitStack() as stack:
-            for target in lock_targets:
-                stack.enter_context(_output_lock(target, holder))
-            # The destination may have appeared while we were not holding the lock.
-            _check_aggregate_destination(destination, overwrite)
+        with _locked_destination(destination, source, overwrite, "dic_aggregate_cod"):
             destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
                 cod_um, x_mm, frame_numbers, gauge_mm = pipeline.aggregate_cod(
@@ -4858,7 +4914,7 @@ def dic_job_cancel(
                 "job": {key: final[key] for key in (
                     "state", "tool", "gpu_device", "exit_code", "ended_at", "wall_s", "cancel_reason", "verdict",
                     "note") if key in final},
-                "partial": {"frame_files": sum(1 for _ in directory.glob("_frames_*/frame_*")),
+                "partial": {"frame_files": _frames_on_disk(directory),
                             "summary_json": (directory / "summary.json").is_file()},
                 "processes": {"runner_alive": live_runner() is not None, "job_group_alive": group_alive()},
                 "note": note,
@@ -5405,7 +5461,8 @@ ProfileBoolArg = _arg(
 )
 ProfileOutputPathArg = _arg(
     {"type": "string", "pattern": r"(?i)\.csv$"},
-    "Optional absolute .csv output path under the job root to write extracted profile rows.",
+    "Optional absolute .csv output path under the job root to write extracted profile rows: a new name, not "
+    "below a frame directory. overwrite=true replaces a file outside every run directory, never one inside.",
     optional=True,
 )
 
@@ -5511,6 +5568,18 @@ def dic_extract_profile(
             raise InterfaceError("invalid_value", "choose either line_y/interface_y or start/end, not both", field="start")
         if parsed_line_y is None and parsed_iface is None and parsed_start is None:
             raise InterfaceError("missing_parameter", "specify line_y, interface_y, or start+end", field="line_y")
+        if parsed_start is not None and method != "naive":
+            raise InterfaceError(
+                "invalid_value", f"method={method!r} applies only to horizontal lines (line_y or interface_y), "
+                "not to a start/end transect", field="method", got=method, expected="naive",
+                hint="omit method: a transect is always the direct difference of its two sides",
+            )
+        if parsed_start is not None and parsed_roi is not None:
+            raise InterfaceError(
+                "invalid_value", "roi_cols applies only to horizontal lines (line_y or interface_y), "
+                "not to a start/end transect", field="roi_cols", got=roi_cols,
+                hint="omit roi_cols and choose start and end to limit the transect",
+            )
 
         parsed_ns = _integer(n_samples, "n_samples", minimum=2, maximum=100000) if n_samples is not None else None
         parsed_mf = _integer(max_frames, "max_frames", minimum=1, maximum=100000) if max_frames is not None else None
@@ -5520,37 +5589,31 @@ def dic_extract_profile(
                 raise InterfaceError("invalid_value", "frame_indices must be a list of non-negative integers", field="frame_indices")
             parsed_fi = list(frame_indices)
 
-        dest: Path | None = None
-        if output_path is not None:
-            dest = _resolve_write_path(output_path, "output_path")
-            if dest.exists() and not ow:
-                raise InterfaceError(
-                    "output_exists",
-                    f"output_path already exists: {dest} (pass overwrite=true to replace)",
-                    field="output_path", got=str(dest),
+        # Only a call that writes takes locks: reading a running job's committed frames is fine.
+        dest = _resolve_write_path(output_path, "output_path") if output_path is not None else None
+        with (contextlib.nullcontext() if dest is None
+              else _locked_destination(dest, pack_path.parent, ow, "dic_extract_profile")):
+            try:
+                res = extract_profile(
+                    pack_path,
+                    line_ys=parsed_line_y,
+                    interface_y=parsed_iface,
+                    gauge=parsed_gauge,
+                    start=parsed_start,
+                    end=parsed_end,
+                    offset_px=off_val,
+                    n_samples=parsed_ns,
+                    spacing_px=sp_val,
+                    roi_cols=parsed_roi,
+                    cal=cal_val,
+                    cod_method=method,
+                    frame_indices=parsed_fi,
+                    max_frames=parsed_mf,
+                    include_uncertainty=inc_unc,
+                    output_path=dest,
                 )
-
-        try:
-            res = extract_profile(
-                pack_path,
-                line_ys=parsed_line_y,
-                interface_y=parsed_iface,
-                gauge=parsed_gauge,
-                start=parsed_start,
-                end=parsed_end,
-                offset_px=off_val,
-                n_samples=parsed_ns,
-                spacing_px=sp_val,
-                roi_cols=parsed_roi,
-                cal=cal_val,
-                cod_method=method,
-                frame_indices=parsed_fi,
-                max_frames=parsed_mf,
-                include_uncertainty=inc_unc,
-                output_path=dest,
-            )
-        except Exception as exc:
-            raise InterfaceError("profile_extraction_failed", str(exc), field="frames_dir") from exc
+            except Exception as exc:
+                raise InterfaceError("profile_extraction_failed", str(exc), field="frames_dir") from exc
 
         if res.get("rows", 0) == 0:
             raise InterfaceError(
@@ -5700,9 +5763,11 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "title": "Extract profile/transect from frames.ocraw",
         "description": "Extract a horizontal interface slip profile (line_y or interface_y+gauge) or an arbitrary "
                        "inclined fault transect (start, end, offset_px) directly from an existing frames.ocraw "
-                       "container in milliseconds without re-running the GPU. Automatically propagates analytic "
+                       "container in milliseconds without re-running the GPU. method='fillboundary' and roi_cols "
+                       "work with horizontal lines only; a transect refuses them. Automatically propagates analytic "
                        "slip uncertainty when schema 1 uncertainty fields are present, and optionally writes a "
-                       "sandboxed CSV.",
+                       "CSV under the job root, with the same rules as dic_aggregate_cod's output_path; without a "
+                       "valid row it returns no_profile_rows and writes nothing.",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
                         "openWorldHint": False},
     },

@@ -493,6 +493,21 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/test_v2_domain_and_raw_pack.py
         --binary $<TARGET_FILE:opencorr_cli_cuda_mvp>)
   endif()
+  # The CLI has two sequence loops, and the output format decides which one a
+  # CUDA build takes. A CUDA build compares them byte for byte; a CPU-only build
+  # has the host loop only and checks its --poi-fallback-backoff schedule.
+  set(OPENCORR_SEQUENCE_LOOP_PARITY_ARGS --backend cuda)
+  if(NOT OPENCORR_GPU_MVP_ENABLE_CUDA)
+    set(OPENCORR_SEQUENCE_LOOP_PARITY_ARGS --backend cpu
+      --scenario persistent --scenario flicker --mode backoff)
+  endif()
+  add_test(NAME sequence_loop_parity
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/run_sequence_loop_parity.py
+      --binary $<TARGET_FILE:opencorr_cli_cuda_mvp> ${OPENCORR_SEQUENCE_LOOP_PARITY_ARGS})
+  # Seeding and whole-frame fallback of --shape-order 2 sequences, in every build.
+  add_test(NAME second_order_sequence
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/run_second_order_sequence_gate.py
+      --binary $<TARGET_FILE:opencorr_cli_cuda_mvp>)
 
   # Labels for `ctest -L` / `-LE`, and timeouts.
   #   cpu | gpu   runs without a CUDA device | launches a CUDA binary, needs one
@@ -514,7 +529,7 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
   set_tests_properties(output_integrity PROPERTIES
     LABELS "${OPENCORR_TEST_DEVICE_LABEL};integrity" TIMEOUT 900)
   set_tests_properties(library_boundaries oob_rejection frame_fallback subpixel_accuracy
-    zero_texture
+    zero_texture sequence_loop_parity second_order_sequence
     PROPERTIES LABELS "${OPENCORR_TEST_DEVICE_LABEL};numeric" TIMEOUT 300)
   # cli_interface launches the CLI this configuration built. version_metadata
   # reads source files and runs no binary, so it is cpu in every build and

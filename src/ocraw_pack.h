@@ -110,6 +110,7 @@ struct PackVerifyResult {
   std::vector<uint32_t> missing_frames;
   std::vector<uint32_t> corrupt_frames;
   uint64_t verified_bytes = 0;
+  bool torn_tail = false; // the ledger ends in an unfinished record (see loadPackCommits)
   std::string error;
 };
 
@@ -127,10 +128,17 @@ PackHeader makePackHeader(uint32_t frame_count,
 // Computes XXH3-128 hex digest over a byte range in an open file descriptor via pread().
 std::string digestFdRange(int fd, uint64_t offset, uint64_t length);
 
-// Parses `.opencorr-state/pack_commits.jsonl` (tolerating trailing partial line only if allow_partial_tail=true).
+// Parses `.opencorr-state/pack_commits.jsonl`. A run killed while it appends a record can
+// leave a last line that has no newline and is not JSON. That frame was not committed: the
+// line is skipped and `torn_tail` set. Any other line that is not a record is an error.
 bool loadPackCommits(const fs::path& commits_path,
                      std::map<uint32_t, PackCommitRecord>& out,
+                     bool& torn_tail,
                      std::string& error);
+
+// Makes the next record appended through `fd` start on a line of its own: cuts a torn last
+// line off, or ends a last record that lacks only its newline. Returns the bytes cut.
+uint64_t closePackCommitsTail(int fd, const fs::path& commits_path);
 
 // Verifies a `frames.ocraw` container + `pack_commits.jsonl` against expected frame count and digests.
 // If `allow_prefix_frames` is true (resume/append), accepts header.frame_count <= expected_frames.

@@ -48,6 +48,7 @@ valid_mask = _io.valid_mask
 read_csv_frame = _io.read_csv_frame
 read_csv_frame_data = _io.read_csv_frame_data
 read_manifest = _io.read_manifest
+raw_pack_commit_status = _io.raw_pack_commit_status
 read_raw_frame = _io.read_raw_frame
 read_raw_pack_header = _io.read_raw_pack_header
 run_status = _io.run_status
@@ -82,6 +83,7 @@ __all__ = [
     "read_csv_frame",
     "read_csv_frame_data",
     "read_manifest",
+    "raw_pack_commit_status",
     "read_raw_frame",
     "read_raw_pack_header",
     "run_status",

@@ -9,6 +9,7 @@
   - --mask <path> & --mask-policy subset|center (O(1) integral image + sha256)
   - --output-format raw-pack (OCRP container, --verify-only, corruption, resume, append)
   - --poi-fallback-backoff CLI & contract handling
+  - --uncertainty: finite sigmas at every valid POI (CUDA), exit 2 without output (CPU-only)
   - Optional (when numpy is present): fasticgn_io.RawPackReader & dic_pipeline.py COD byte-identity
 """
 
@@ -377,6 +378,16 @@ class V2DomainAndRawPackTests(unittest.TestCase):
             self.assertEqual(rdr.frame_count, 3)
             self.assertEqual(len(rdr.frame_payload(0)), rdr.poi_count)
 
+        # The diagnostics files are named after the frames, not after the container.
+        out_diag = self.root / "np_pack_diagnostics"
+        res = run_cli([
+            "--multi-frame", "--ref", str(self.ref_path), "--tar-list", str(self.tar_list_3),
+            "--output-dir", str(out_diag), "--output-format", "raw-pack", "--diagnostics", "--quiet", "5", "4",
+        ])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rs = fasticgn_io.run_status(out_diag)
+        self.assertEqual((rs["verdict"], rs["problems"], rs["diagnostics"]["present"]), ("complete", [], 3))
+
         if not IS_CUDA:
             return
         img_dir = self.root / "event_imgs"
@@ -473,7 +484,52 @@ class V2DomainAndRawPackTests(unittest.TestCase):
         ])
         self.assertEqual(r_bad2.returncode, 2)
 
+    def test_uncertainty_is_refused_without_cuda(self) -> None:
+        # code-review-2026-12-22 R17: a CPU-only build used to exit 0 and write NaN sigmas.
+        if IS_CUDA:
+            self.skipTest("CPU-only builds")
+        sf_csv = self.root / "uncert_refused.csv"
+        out_u = self.root / "out_uncert_refused"
+        for cmd, output in (
+            ([str(self.ref_path), str(self.tar_paths[0]), "5", "4", str(sf_csv),
+              "--uncertainty", "--output-format", "csv"], sf_csv),
+            (["--multi-frame", "--ref", str(self.ref_path), "--tar-list", str(self.tar_list_3),
+              "--output-dir", str(out_u), "--output-format", "raw-pack", "--uncertainty", "5", "4"], out_u),
+        ):
+            refused = run_cli(cmd)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("--uncertainty requires a CUDA build", refused.stderr)
+            self.assertFalse(output.exists(), output)
+
+        # The other options of the test below do not need CUDA.
+        r_sf = run_cli([
+            str(self.ref_path), str(self.tar_paths[0]), "4", str(sf_csv),
+            "--subset-radius", "5,5", "--interp", "onthefly", "--output-format", "csv",
+        ])
+        self.assertEqual(r_sf.returncode, 0, r_sf.stderr)
+        self.assertEqual(sf_csv.read_text(encoding="utf-8").splitlines()[0], "x,y,u,v,zncc,uy,vy,ux,vx")
+        out_lut = self.root / "out_lut_pack"
+        r_mf = run_cli([
+            "--multi-frame", "--ref", str(self.ref_path), "--tar-list", str(self.tar_list_3),
+            "--output-dir", str(out_lut), "--output-format", "raw-pack",
+            "--subset-size", "11x11", "--interp", "lut", "--skip-fftcc", "--quiet", "4",
+        ])
+        self.assertEqual(r_mf.returncode, 0, r_mf.stderr)
+        contract = json.loads((out_lut / ".opencorr-state/contract.json").read_text(encoding="utf-8"))
+        self.assertEqual(contract["options"].get("interp"), "lut")
+
+    def check_sigmas(self, records: list[tuple[float, ...]]) -> None:
+        """records: (zncc, sigma_u, sigma_v, sigma_uy, cov_u_uy) per POI."""
+        valid = [r for r in records if math.isfinite(r[0]) and r[0] >= 0]
+        self.assertGreater(len(valid), len(records) // 2)
+        for zncc, sigma_u, sigma_v, sigma_uy, cov_u_uy in valid:
+            self.assertTrue(all(math.isfinite(s) and s > 0 for s in (sigma_u, sigma_v, sigma_uy)),
+                            (zncc, sigma_u, sigma_v, sigma_uy))
+            self.assertTrue(math.isfinite(cov_u_uy))
+
     def test_m4_uncertainty_interp_and_subset_radius(self) -> None:
+        if not IS_CUDA:
+            self.skipTest("--uncertainty requires a CUDA build")
         # Single-frame --uncertainty CSV (13 columns) + --interp onthefly + --subset-radius 5,5
         sf_csv = self.root / "uncert_single.csv"
         r_sf = run_cli([
@@ -484,6 +540,8 @@ class V2DomainAndRawPackTests(unittest.TestCase):
         lines = sf_csv.read_text(encoding="utf-8").strip().splitlines()
         self.assertEqual(lines[0], "x,y,u,v,zncc,uy,vy,ux,vx,sigma_u,sigma_v,sigma_uy,cov_u_uy")
         self.assertEqual(len(lines[1].split(",")), 13)
+        rows = [[float(v) for v in line.split(",")] for line in lines[1:]]
+        self.check_sigmas([(row[4], *row[9:13]) for row in rows])
 
         # Multi-frame --uncertainty raw-pack (schema=1, 44 B/POI) + --interp lut + --verify-only
         out_u = self.root / "out_uncert_pack"
@@ -499,6 +557,13 @@ class V2DomainAndRawPackTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", raw_hdr, 12)[0], 44)
         manifest = json.loads((out_u / "manifest.opencorr-raw-pack.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_id"], 1)
+        hdr = parse_ocraw_header(pack_file)
+        data = pack_file.read_bytes()
+        for frame in range(3):
+            start = int(hdr["data_offset"]) + frame * int(hdr["frame_stride"])
+            self.check_sigmas([
+                struct.unpack_from("<5f", data, start + poi * 44 + 24) for poi in range(int(hdr["poi_count"]))
+            ])
         self.assertEqual(manifest["schema"], "first-order-uncert-44")
         self.assertEqual(manifest["record_bytes"], 44)
         self.assertEqual(len(manifest["fields"]), 11)

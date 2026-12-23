@@ -567,7 +567,7 @@
           "complete": "every promised file is present and matches its ledger record, complete.json belongs to this contract and the manifests match it. Exit 0. inputs.status may still be missing (the images are no longer at the recorded paths and were not compared)",
           "incomplete": "nothing contradicts the ledger, but the run is not finished: payloads or a manifest are missing, complete.json is absent or belongs to another target list, or an append was cut off right after its first new output (appended_published is then not empty). Rerunning the interrupted command resumes it; for an append that is the command with the longer target list, unchanged and without --repair (the shorter list is no longer accepted)",
           "damaged": "something contradicts the ledger: a payload whose size or digest differs, a payload or a ledger record without its counterpart, a manifest that does not parse or no longer matches the completion record or the frame list, a damaged contract or completion record, or an entry of any type (file, symlink, directory) that carries the extension of the run's outputs in that directory and is not in the ledger. Rerunning the interrupted command with --repair regenerates tracked files; untracked_outputs have to be moved away by hand",
-          "inputs_changed": "the outputs are complete and match the ledger, but an input image no longer has the recorded content: the frames describe images that are no longer at those paths",
+          "inputs_changed": "the outputs are complete and match the ledger, but an input image (reference, target or mask) no longer has the recorded content: the frames describe images that are no longer at those paths",
           "locked": "another process holds the directory lock (a run is in progress); verify again when it has finished",
           "not_a_run": "no .opencorr-state/contract.json: not a ledgered multi-frame output directory (single-frame output and binaries older than the ledger write none), or not a directory",
           "not_found": "the path does not exist",
@@ -711,7 +711,7 @@
         "applies_to": [
           "multi_frame"
         ],
-        "semantics": "repair bad POIs only on the multi-frame skip-FFTCC path; accepted but has no effect in single-frame mode"
+        "semantics": "repair bad POIs only on the multi-frame skip-FFTCC path; accepted but has no effect in single-frame mode or with --shape-order 2, where a bad POI starts the next frame from FFTCC"
       },
       {
         "name": "--no-poi-fallback",
@@ -734,7 +734,7 @@
         "applies_to": [
           "multi_frame"
         ],
-        "semantics": "opt in to two-frame temporal displacement extrapolation; single-frame parsing accepts it but no temporal history exists"
+        "semantics": "opt in to two-frame temporal displacement extrapolation; single-frame parsing accepts it but no temporal history exists; with --shape-order 2 it has no effect and the binary warns"
       },
       {
         "name": "--no-temporal-extrapolation",
@@ -925,7 +925,7 @@
         "type": "boolean",
         "default": false,
         "unit": null,
-        "semantics": "Opt-in exponential backoff for persistent failed POIs under --poi-fallback: 3-frame grace window followed by 4->8->16 frame cooldowns; disabled by default to preserve legacy anchor bit-identity."
+        "semantics": "Opt-in exponential backoff for persistent failed POIs under --poi-fallback: 3-frame grace window followed by 4->8->16 frame cooldowns, counted in frames on which the POI is a fallback candidate; a good frame resets it. The schedule does not depend on the output format; disabled by default to preserve legacy anchor bit-identity. With --shape-order 2 it has no effect and the binary warns."
       },
       {
         "name": "--no-poi-fallback-backoff",
@@ -958,7 +958,7 @@
         "type": "boolean",
         "default": false,
         "unit": null,
-        "semantics": "Compute per-POI Cramér-Rao displacement uncertainty (sigma_u, sigma_v, sigma_uy, cov_u_uy) for first-order ICGN (shape-order 1 only). Writes 13-column CSV or 44-byte raw-pack Schema 1; combining with --shape-order 2 or --output-format raw exits 2."
+        "semantics": "Compute per-POI Cramér-Rao displacement uncertainty (sigma_u, sigma_v, sigma_uy, cov_u_uy) for first-order ICGN (shape-order 1 only), taken from the solve whose displacement the POI keeps, fallback repairs included. Writes 13-column CSV or 44-byte raw-pack Schema 1; combining with --shape-order 2 or --output-format raw exits 2, and so does any use in a CPU-only build, whose solver does not compute it."
       },
       {
         "name": "--shape-order",
@@ -969,7 +969,7 @@
           2
         ],
         "unit": null,
-        "semantics": "IC-GN warp shape-function order: 1 = 6-parameter affine ICGN2D1 (default); 2 = 12-parameter quadratic ICGN2D2 writing 15-column CSV or 52-byte raw-pack Schema 2 (combining with --output-format raw or --uncertainty exits 2)."
+        "semantics": "IC-GN warp shape-function order: 1 = 6-parameter affine ICGN2D1 (default); 2 = 12-parameter quadratic ICGN2D2 writing 15-column CSV or 52-byte raw-pack Schema 2 (combining with --output-format raw or --uncertainty exits 2). Multi-frame: a POI whose previous frame was good (finite zncc >= 0.8) starts from that deformation, every other POI from FFTCC, and the whole-frame fallback applies; there is no POI-level repair."
       }
     ],
     "process_output": {
@@ -1458,7 +1458,7 @@
         "subsets_with_saturation",
         "subsets_over_10pct"
       ],
-      "input_saturation_semantics": "added 2026-10-04: what input_8bit_max_255 is graded on, measured on the reference frame at effective depth 8 (null at other depths, when the reference cannot be read, or without --json-summary). basis is line_bands in COD mode and frame in full-field mode; value is the graded fraction (line_bands: the largest band_fraction, null when no line has a band; frame: the whole frame) and threshold the --saturation-warn-fraction it is compared with; frame_fraction = input_saturated_fraction; severity is the level input_8bit_max_255 gets (info when value <= threshold and the file is an 8-bit container, warn above it, when value is null, or whenever container_bit_depth > 8), null when no reference pixel is 255 and the warning is not raised. lines (COD mode, one entry per measurement line in L0, L1 order; empty in full-field mode): y is the line as passed to the binary; band_rows [y - r, y + r] and band_cols ([x0 - r, x1 + r] for --roi-cols x0,x1, else the binary's first and last POI column on the line +/- r), inclusive and clipped to the image, bound the band, the pixels of the line's subsets that enter the COD aggregation; band_fraction is the fraction of those pixels at 255; subsets is the number of those subsets (POI columns inside --roi-cols); subsets_with_saturation and subsets_over_10pct are the fractions of them holding at least one pixel at 255 and more than 10 % of their (2r + 1)^2 pixels at 255. A line the binary skips (inside its margin) or an --roi-cols without a POI column gives subsets 0 and nulls. r, the lines, the step and --roi-cols are the run's effective values (events[].geometry). The dry-run reports the same object per event (outputs.dry_run.input_saturation_semantics).",
+      "input_saturation_semantics": "added 2026-10-04: what input_8bit_max_255 is graded on, measured on the reference frame at effective depth 8 (null at other depths, when the reference cannot be read, or without --json-summary). basis is line_bands in COD mode and frame in full-field mode; value is the graded fraction (line_bands: the largest band_fraction, null when no line has a band; frame: the whole frame) and threshold the --saturation-warn-fraction it is compared with; frame_fraction = input_saturated_fraction; severity is the level input_8bit_max_255 gets (info when value <= threshold and the file is an 8-bit container, warn above it, when value is null, or whenever container_bit_depth > 8), null when no reference pixel is 255 and the warning is not raised. lines (COD mode, one entry per measurement line in L0, L1 order; empty in full-field mode): y is the line as passed to the binary; band_rows [y - r, y + r] and band_cols ([x0 - r, x1 + r] for --roi-cols x0,x1, else the binary's first and last POI column on the line +/- r), inclusive and clipped to the image, bound the band, the pixels of the line's subsets that enter the COD aggregation; band_fraction is the fraction of those pixels at 255; subsets is the number of those subsets (POI columns inside --roi-cols); subsets_with_saturation and subsets_over_10pct are the fractions of them holding at least one pixel at 255 and more than 10 % of their (2r + 1)^2 pixels at 255. A line the binary skips (inside its margin) or an --roi-cols without a POI column gives subsets 0 and nulls. r is the subset radius along the axis in question: for a rectangular WxH subset (W - 1) / 2 for columns and (H - 1) / 2 for rows, with W x H pixels per subset. r, the lines, the step and --roi-cols are the run's effective values (events[].geometry). The dry-run reports the same object per event (outputs.dry_run.input_saturation_semantics).",
       "target_frames_semantics": "target_frames_available: target images found after the reference; target_frames_selected: how many were run (smaller only with --max-frames)",
       "geometry_fields": [
         "subset_size",
@@ -1475,7 +1475,7 @@
         "interface_y_source",
         "interface_y_overrides"
       ],
-      "geometry_semantics": "the geometry actually used: subset_radius = (subset_size - 1) // 2; line_ys = [L0, L1] as passed to the binary (line_source interface_y or line_y), null in full-field mode; line_separation_px = |L1 - L0|; gauge_mm = line_separation_px * cal; extrapolation_target_y = (L0 + L1) / 2 and extrapolation_px = [y0 - L0, y0 - L1] for fillboundary, null for naive (the default since 2026-10-05); roi_cols = the parsed --roi-cols; interface_y = the interface row this event's lines come from (L0 = interface_y - gauge//2), interface_y_source = interface_y (the --interface-y default) or event_interface_y (an --event-interface-y option), interface_y_overrides = the matching --event-interface-y options as given ([] for the default); all three null with --line-y or in full-field mode (added 2026-10-05)",
+      "geometry_semantics": "the geometry actually used: subset_radius = (subset_size - 1) // 2, for a rectangular WxH subset the larger of the two (the binary's margin and the saturation bands use the radius along each axis); line_ys = [L0, L1] as passed to the binary (line_source interface_y or line_y), null in full-field mode; line_separation_px = |L1 - L0|; gauge_mm = line_separation_px * cal; extrapolation_target_y = (L0 + L1) / 2 and extrapolation_px = [y0 - L0, y0 - L1] for fillboundary, null for naive (the default since 2026-10-05); roi_cols = the parsed --roi-cols; interface_y = the interface row this event's lines come from (L0 = interface_y - gauge//2), interface_y_source = interface_y (the --interface-y default) or event_interface_y (an --event-interface-y option), interface_y_overrides = the matching --event-interface-y options as given ([] for the default); all three null with --line-y or in full-field mode (added 2026-10-05)",
       "cod_stats_fields": [
         "rows",
         "frames",
@@ -1586,7 +1586,7 @@
           "where": "event",
           "severity": "fail",
           "meaning": "a measurement line has no row in any frame CSV; the binary skipped it (see binary_warning)",
-          "action": "move the line out of the binary margin (subset radius + 2 px from the image edge)"
+          "action": "move the line out of the binary margin (vertical subset radius + 2 px from the top and bottom image edge)"
         },
         {
           "code": "pipeline_exception",
@@ -1687,6 +1687,20 @@
           "severity": "warn",
           "meaning": "some frame files could not be parsed and were left out of the statistics",
           "action": "inspect those files"
+        },
+        {
+          "code": "raw_pack_incomplete",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "frames.ocraw reserves the room of every planned frame, but not all of them are recorded as written (.opencorr-state/pack_commits.jsonl, or without it the raw-pack manifest); the statistics cover only the committed frames",
+          "action": "let the run finish or resume it; dic_extract_profile and the full-field summary report the same condition in their own warnings"
+        },
+        {
+          "code": "raw_pack_completeness_unknown",
+          "where": "event",
+          "severity": "warn",
+          "meaning": "frames.ocraw has neither a commit ledger nor a readable manifest next to it, so frames that were never written cannot be told apart from a measured zero displacement; every frame was read",
+          "action": "keep .opencorr-state/ and manifest.opencorr-raw-pack.json together with the container"
         },
         {
           "code": "preexisting_frame_csv_detected",
@@ -1860,7 +1874,7 @@
         "binary_stderr_log_exists",
         "ledger_targets"
       ],
-      "event_output_state_semantics": "binary_expectation, from file names only: fresh (no frame directory, an empty one, or only a tar_list.txt left by a failed run), resume_if_unchanged (a ledger contract exists and the planned targets start with its target list: the binary resumes or verifies it when binary, inputs and parameters are unchanged, and rejects the run otherwise), reject_targets_changed (the planned targets do not start with the ledger's list, for example --max-frames shortened it; ledger_targets is the recorded count), reject_untracked (entries without a ledger, which the binary rejects), fail_not_a_directory (a file occupies the frame directory path)",
+      "event_output_state_semantics": "binary_expectation, from file names only: fresh (no frame directory, an empty one, or only a tar_list.txt left by a failed run), resume_if_unchanged (a ledger contract exists and the planned targets start with its target list: the binary resumes or verifies it when binary, inputs and parameters are unchanged, and rejects the run otherwise), reject_targets_changed (the planned targets do not start with the ledger's list, for example --max-frames shortened it, or the frame format changed; targets are compared by the frame name the ledger records as output_name, because every raw-pack target names the one file frames.ocraw; ledger_targets is the recorded count), reject_untracked (entries without a ledger, which the binary rejects), fail_not_a_directory (a file occupies the frame directory path)",
       "first_frame_precision": "PNG container_bit_depth comes from IHDR (with a mode I -> 16 fallback for older Pillow versions that decode 16-bit grayscale PNG as int32; dtype and pillow_mode still describe the decoded array, and pixel values are not used to guess storage depth); a TIFF's comes from BitsPerSample when that is deeper than the decoded preview (genuine 32-bit integer TIFF remains 32). When Pillow drops the low bits of a 16-bit colour PNG or TIFF, pixel_min, pixel_max and low_4_bits_all_zero are null and input_depth 16 is recommended.",
       "first_frame_fields": [
         "path",
@@ -1901,6 +1915,7 @@
         "invalid_conv_threshold",
         "invalid_gpu_device",
         "invalid_input_alignment",
+        "unsupported_option_combination",
         "gpu_binary_missing",
         "gpu_binary_not_executable",
         "gpu_binary_unresolved",
@@ -1939,7 +1954,7 @@
         "event_interface_y_no_match",
         "event_interface_y_conflict"
       ],
-      "error_code_notes": "gpu_bin_legacy_lab_path and input_depth_truncates_container occur only with --strict (the second when the first frame's container is deeper than 8 bits and the effective --input-depth is 8; its message gives the probe's recommendation). line_y_not_distinct and the ordering/negativity part of roi_cols_out_of_bounds are checked once without reading images and therefore carry no event; the image-width part of roi_cols_out_of_bounds and the line bounds are per event. duplicate_frame_number covers duplicate target numbers only (the binary rejects the output names); a duplicate of the reference number is the warning duplicate_reference_frame_number, because that run succeeds. frame_dir_targets_changed: an existing ledger records a target list the planned one does not start with. The --events / --event-interface-y codes (invalid_events through event_interface_y_conflict) carry no event except event_interface_y_conflict; normal execution refuses them with exit 2 in every mode, unlike the other argument checks.",
+      "error_code_notes": "gpu_bin_legacy_lab_path and input_depth_truncates_container occur only with --strict (the second when the first frame's container is deeper than 8 bits and the effective --input-depth is 8; its message gives the probe's recommendation). line_y_not_distinct and the ordering/negativity part of roi_cols_out_of_bounds are checked once without reading images and therefore carry no event; the image-width part of roi_cols_out_of_bounds and the line bounds are per event. duplicate_frame_number covers duplicate target numbers only (the binary rejects the output names); a duplicate of the reference number is the warning duplicate_reference_frame_number, because that run succeeds. frame_dir_targets_changed: an existing ledger records a target list the planned one does not start with. The --events / --event-interface-y codes (invalid_events through event_interface_y_conflict) carry no event except event_interface_y_conflict; normal execution refuses them with exit 2 in every mode, unlike the other argument checks. unsupported_option_combination: --uncertainty with --shape-order 2 or with raw frames, or --shape-order 2 with raw frames (--output-format raw or --raw-format raw); the binary refuses these with exit 2, so without --strict the run starts with an argument_warning and fails with gpu_cli_failed.",
       "warning_codes": [
         "json_summary_ignored",
         "event_without_images",
@@ -1983,7 +1998,7 @@
         "peak_output_bytes",
         "retained_output_bytes"
       ],
-      "estimate_semantics": "runtime_s = start-up + frame rows x a per-row cost for the mode (cod, full_field_csv or full_field_raw; frame rows = target frames x POIs per frame), measured end to end (pipeline start-up, binary, frame parsing, aggregation and, when --json-summary is given, the summary statistics) on the date and binary in calibration; runtime_s_range multiplies it by calibration.range_factors to cover a cold page cache or a busy host. Use the upper end of runtime_s_range, not runtime_s, when you set a timeout. Byte estimates use the measured bytes per frame row of the frame format and per COD row.",
+      "estimate_semantics": "runtime_s = start-up + frame rows x a per-row cost for the mode (cod, full_field_csv or full_field_raw, which also stands for raw-pack; frame rows = target frames x POIs per frame), measured end to end (pipeline start-up, binary, frame parsing, aggregation and, when --json-summary is given, the summary statistics) on the date and binary in calibration; runtime_s_range multiplies it by calibration.range_factors to cover a cold page cache or a busy host. Use the upper end of runtime_s_range, not runtime_s, when you set a timeout. Byte estimates use the measured bytes per frame row of the frame format and per COD row.",
       "side_effect_contract": "No output directory, tar-list, summary file, or GPU process is created by the pipeline. stdout is the JSON result.",
       "exit_codes": {
         "valid": 0,
@@ -2104,7 +2119,7 @@
           "cancel_token"
         ],
         "read_only": false,
-        "returns": "ok, action ('cancelled': this call stopped the job; 'none': nothing was signalled because the job had already ended or ended by itself; 'settled': no process was left and the stale record was closed), state (the record's final state), job_id, output_dir, job_record, job (state, tool, gpu_device, exit_code, ended_at, wall_s, cancel_reason, verdict, note), progress, partial (frame_files, summary_json), processes (runner_alive, job_group_alive), note, and hint after 'cancelled'; rejections job_not_found, job_id_mismatch, job_not_owned, cancel_failed (jobs.cancel_outcomes)"
+        "returns": "ok, action ('cancelled': this call stopped the job; 'none': nothing was signalled because the job had already ended or ended by itself; 'settled': no process was left and the stale record was closed), state (the record's final state), job_id, output_dir, job_record, job (state, tool, gpu_device, exit_code, ended_at, wall_s, cancel_reason, verdict, note), progress, partial (frame_files: target frames written so far, for raw-pack those in its commit log; summary_json), processes (runner_alive, job_group_alive), note, and hint after 'cancelled'; rejections job_not_found, job_id_mismatch, job_not_owned, cancel_failed (jobs.cancel_outcomes)"
       },
       {
         "name": "dic_run_fullfield",
@@ -2112,7 +2127,7 @@
           "params"
         ],
         "read_only": false,
-        "returns": "summary of a guarded full-field run (ok, verdict, events, mcp.fullfield_summary with displacement/strain/uncertainty stats, job record); with wait=false returns the job handle"
+        "returns": "summary of a guarded full-field run (ok, verdict, events, mcp.fullfield_summary with displacement/strain/uncertainty stats and, for raw-pack, frames_committed, frames_total, frames_complete and warnings, job record); with wait=false returns the job handle"
       },
       {
         "name": "dic_extract_profile",
@@ -2136,7 +2151,7 @@
           "overwrite"
         ],
         "read_only": false,
-        "returns": "{ok, mode, schema_id, schema_name, frames, rows, has_uncertainty, slip_*_um, sigma_median_um, sigma_p95_um, output_path} extracted directly from frames.ocraw without the GPU"
+        "returns": "{ok, mode, schema_id, schema_name, frames, frames_committed, frames_total, frames_complete, warnings, rows, has_uncertainty, slip_*_um, sigma_median_um, sigma_p95_um, output_path} extracted directly from frames.ocraw without the GPU. Only committed frames are read: frames_total is the number the container has room for, frames_complete is false with a raw_pack_incomplete warning when some were never written, and null with raw_pack_completeness_unknown for a container without its ledger and manifest (frames_committed is then null too). A container without a committed frame, or a frame_indices entry that is not committed, is profile_extraction_failed. output_path follows mcp.aggregation.output_path (aggregate_output_rejected, output_exists, output_busy); without a valid row the code is no_profile_rows, nothing is written and an existing file is left unchanged. A transect also returns samples and samples_matched: a sample is matched only when the grid point nearest to each offset position lies on that side of the line, so on a grid coarse against offset_px samples are left out instead of giving a false zero slip. method='fillboundary' and roi_cols apply to horizontal lines only: with start/end they are refused as invalid_value (field method or roi_cols)"
       }
     ],
     "run_params": {
@@ -2199,7 +2214,7 @@
       ],
       "timeout_default_seconds": 600,
       "timeout_hint": "dic_plan reports mcp.suggested_timeout_s = 60 s + 0.04 s per target frame, capped at 3600 (a heuristic from the lab host, where 800-frame 8-bit events took 5-26 s end to end); estimates.runtime_s is GPU-only and optimistic",
-      "overwrite_semantics": "false rejects every existing output. true permits an existing empty run directory, but non-empty run directories remain rejected so stale frames are never mixed or deleted. dic_aggregate_cod may atomically replace its one explicit output_path when overwrite=true, never a file inside a run directory.",
+      "overwrite_semantics": "false rejects every existing output. true permits an existing empty run directory, but non-empty run directories remain rejected so stale frames are never mixed or deleted. dic_aggregate_cod and dic_extract_profile may atomically replace their one explicit output_path when overwrite=true, never a file inside a run directory, and only with a result that has rows.",
       "plan_mcp_block": [
         "fixed_gpu_binary",
         "gpu_binary_source",
@@ -2368,7 +2383,7 @@
       },
       "gpu_binary": "resolved once at server start from $FASTICGN_GPU_BIN, the optional config file, the repository build/ trees, then the deprecated lab path; fixed for the session and agents cannot override it.",
       "gpu_lock": "non-blocking per-device thread+file lock (flock) under <job_root>/.mcp-control. The job runner inherits the lock descriptor, so the lock lives exactly as long as the job, also after the MCP server exits; a concurrent MCP run returns gpu_busy with the holder (output_dir, start time, whether its server is still alive). A device held for a job whose record is already final is waited for in place, up to 1 s, before gpu_busy is returned: the lock is released some tens of milliseconds after the record says exited.",
-      "output_lock": "non-blocking canonical-output thread+file lock held from the state re-check through execution and the summary read, and inherited by the job runner like the GPU lock; dic_aggregate_cod takes the lock of the run directory it reads from or writes into",
+      "output_lock": "non-blocking canonical-output thread+file lock held from the state re-check through execution and the summary read, and inherited by the job runner like the GPU lock; dic_aggregate_cod, and dic_extract_profile when it is given an output_path, take the lock of the run directory they read from or write into",
       "lock_scope": "the locks only coordinate MCP jobs of servers that share one job root (they live in <job_root>/.mcp-control): a pipeline or binary started directly on the same GPU, or a server with another job root (for example another user's ~/dic_jobs), is not seen",
       "timeout_action": "the job runner terminates the pipeline's process group (SIGTERM, then SIGKILL after 5 seconds) and records timed_out; the server stops the runner itself if it has not exited 20 seconds after the timeout",
       "deletion_tools": false,
@@ -2391,7 +2406,7 @@
       "summary": "run tools block until the job ends by default (wait=true): unchanged. With wait=false (run_params.wait) the same job is started and the tool returns its handle at once; the job is watched through its job record and stopped with dic_job_cancel. Still one MCP job per GPU: a second job on a busy device is gpu_busy, whichever way the first was started.",
       "handle": "reply of a run tool called with wait=false: ok true, job_id (the call_id of that call), state (starting or running), output_dir, job_record, summary_json, cancel_token, call_id, and mcp {job (state, wait, tool, gpu_device, timeout_s, deadline_at), poll {tool, arguments, poll_after_s, read}, result {tool, arguments, when, read}, cancel {tool, arguments, note}, cod_definition, warnings (MCP warnings)}. The output_dir is the handle of a job; job_id names it in the audit log.",
       "poll": "dic_query_manifest(run_dir=output_dir, documents=['.mcp-job.json'], fields=['state', 'progress']): the call a wait=false reply gives in mcp.poll, with poll_after_s (5 s for one event, up to 30 s for a long campaign: a thirtieth of the plan's suggested timeout). The record holds both fields from the start, so such a poll is complete and takes about 0.7 KB; without fields the whole record comes back (about 3 KB). state starting or running: the job is going, and the runner rewrites progress every 3 s (progress_interval_s), also when nothing changed. Final states: exited (the whole record then has exit_code: 0 = every event ok, because runs are --strict, 3 = an event failed; and verdict, events_ok and events_failed copied from summary.json), timed_out, cancelled, spawn_failed, runner_lost, job_lost. The result of an exited job is summary.json, read with dic_query_manifest(run_dir=output_dir, documents=['summary.json']): the object a blocking call returns, without its ok, call_id and mcp additions (no brief, no compact events; the size limit is dic_query_manifest's max_bytes). The GPU lock of an exited job is released within about 0.1 s of the record being written; a run tool waits for it in place (guardrails.gpu_lock), so the next job can be submitted the moment the record says exited.",
-      "progress": "job_record.progress = {updated_at (UTC), elapsed_s, events_total, events_done, frames_total, frames_done, current_event, current_event_frames_done, current_event_frames_total}. The runner counts it from the files the pipeline leaves in output_dir, in plan order: an event has started once its frame directory, COD CSV or binary log exists, and is done once its COD CSV exists, a later event has started or the pipeline has ended. frames_done = the target frames of the finished events (for one that left no COD CSV: the frame files seen) plus the frame_<n>.csv files of the current event; totals come from the plan (max_frames applied). Before the runner has counted anything the record holds the plan's totals with events_done and frames_done 0. The record of a blocking run carries the same progress, so another session can watch it.",
+      "progress": "job_record.progress = {updated_at (UTC), elapsed_s, events_total, events_done, frames_total, frames_done, current_event, current_event_frames_done, current_event_frames_total}. The runner counts it from the files the pipeline leaves in output_dir, in plan order: an event has started once its frame directory, COD CSV or binary log exists, and is done once its COD CSV exists, a later event has started or the pipeline has ended. frames_done adds up the events: all target frames of one with a COD CSV, and for any other (the current one, a failed one, every full-field one) the frames written so far, which are its frame_<n>.csv or frame_<n>.bin files or, for raw-pack, the different frame_index values in .opencorr-state/pack_commits.jsonl. A failed, cancelled or timed-out job keeps the number it reached; totals come from the plan (max_frames applied). Before the runner has counted anything the record holds the plan's totals with events_done and frames_done 0. The record of a blocking run carries the same progress, so another session can watch it.",
       "cancel": "dic_job_cancel(output_dir[, job_id][, cancel_token]) sends SIGTERM to the process group of the job runner. The runner stops the pipeline's process group, which holds the binary (SIGTERM, SIGKILL after 5 s), records state cancelled with cancel_reason and exits, which releases the GPU and output locks; a blocking call that was waiting for the job returns job_cancelled. The tool waits for that, and for the job's GPU lock to be free (up to 3 s more; its note says so if it is not), and reports what happened, the final state, the partial output and whether any process is left. The runner is the one that watches the job at that moment: when it is gone (it was killed, or the one that was signalled died before it acted) the job's process group is stopped directly and the job is still recorded as cancelled, also while the server is replacing a lost runner. After 20 s the tool kills what is left itself and records cancelled. Before any signal the process is identified in /proc: its start time must be the one in the job record (runner_start_ticks, job_start_ticks) and its arguments must name the job record (runner) or output_dir (pipeline, binary) exactly, as that directory or a path inside it, so /jobs/run1 never matches a process of /jobs/run10 and a reused pid is not signalled.",
       "cancel_outcomes": {
         "action cancelled": "this call stopped the job; output_dir holds partial output and cannot be reused",
@@ -2485,8 +2500,8 @@
     "aggregation": {
       "coverage": "frames counts input frame files; frames_with_points and frames_without_points count the frames that do and do not contribute a finite COD value, with the meaning they have in cod_stats; frame_numbers_without_points lists the input frame numbers of the latter. Partial coverage adds the warning cod_frames_without_points. An unreadable frame CSV returns aggregation_failed with its filename before publication; no_cod_rows still applies when all readable frames lack points.",
       "line_y": "rows must be present in the frame CSVs; otherwise ok=false, code no_cod_rows, the rows of the first frame (up to 50) and nothing is written. The order is kept: a descending pair adds warning line_y_descending (the sign is flipped, not corrected).",
-      "output_path": "must end in .csv; must not be named cod_result.csv or frame_*.csv; must not be inside a frames directory (a _frames_* path component or a directory holding frame_*.csv); an existing file inside a run directory (a directory with summary.json or .mcp-job.json) is never replaced, even with overwrite=true",
-      "locks": "the output lock of the run directory that frames_dir or output_path belongs to is taken (output_busy while that run is executing)",
+      "output_path": "must end in .csv; must not be named cod_result.csv or frame_*.csv; must not be inside a frames directory, at any depth (a _frames_* path component, or a directory holding frame_*.csv, frame_*.bin, frames.ocraw or .opencorr-state); an existing file inside a run directory (a directory with summary.json or .mcp-job.json) is never replaced, even with overwrite=true. dic_extract_profile applies the same rules to its output_path (code aggregate_output_rejected)",
+      "locks": "the output lock of the run directory that frames_dir or output_path belongs to is taken (output_busy while that run is executing). dic_extract_profile takes the same locks when output_path is given; without it nothing is written and no lock is taken, so a running job's committed frames can be read",
       "frame_names": "every frame_*.csv in frames_dir must be frame_<digits>[_suffix].csv, else invalid_frame_name",
       "types": "cal is a JSON number; line_y and roi_cols accept the same forms as the run tools"
     },

@@ -353,9 +353,9 @@ ledger（`frame_dir_has_ledger`）只是 warning；路径是个文件、没有 l
   `section="mcp"` / `"outputs"` / `"exit_codes"` 取一整节，`section="all"`
   取整份契约（2026-10-05 实测 140 039 B，按 3.5–4 字节 / token 估算约 35k–40k token，超过 Claude Code
   默认的单次 MCP 输出上限 25k token）。
-- **只支持 COD 模式**：`dic_plan` / `dic_run_*` 必须给 `cal` 和 `interface_y` 或 `line_y`；
-  不能跑全场模式，不接受 `output_format`、`image_pattern`、`image_order`，只认
-  "文件名以 6 位帧号结尾" 的图像（被拒时报错会直说这两点）。全场或其他命名请用上面的 CLI。
+- **`dic_plan` / `dic_run_event` / `dic_run_campaign` 只跑 COD 模式**：必须给 `cal` 和 `interface_y`
+  或 `line_y`，不接受 `output_format`；全场用 `dic_run_fullfield`。所有运行工具都不接受
+  `image_pattern`、`image_order`，只认"文件名以 6 位帧号结尾" 的图像，其他命名请用上面的 CLI。
 - **campaign 筛选与逐事件界面行**（2026-10-05 起）：`dic_plan` / `dic_run_campaign` 接受
   `events`（字符串数组，每项一个事件名或 glob，等于 CLI 的 `--events`）和 `event_interface_y`
   （`[{"pattern": "event2[1-5]", "interface_y": 133}]`，每项等于一条 `--event-interface-y`，要同时给
@@ -404,7 +404,7 @@ ledger（`frame_dir_has_ledger`）只是 warning；路径是个文件、没有 l
     `state` 为 `starting` / `running` 表示还在跑；作业进程每 3 s 重写一次 `progress`（没变化也写，
     `updated_at` 就是心跳）：`events_done` / `events_total`、`frames_done` / `frames_total`、
     `current_event` 及其帧数、`elapsed_s`。进度是作业进程数输出目录里的文件得来的（事件的帧目录、
-    COD CSV、binary 日志；帧数是当前事件的 `frame_<n>.csv` 个数），不是 pipeline 报的：事件做聚合
+    COD CSV、binary 日志；帧数是当前事件已写出的帧：`frame_<n>.csv` / `.bin` 的个数，raw-pack 是提交记录 `pack_commits.jsonl` 里的帧数），不是 pipeline 报的：事件做聚合
     的那一小段进度不动。阻塞调用的作业记录里同样有 `progress`，别的会话可以看。
   - **结束**：`state` 变成 `exited` 就是 pipeline 结束了，`exit_code` 0 = 每个事件都 ok（`--strict`），
     3 = 有事件失败；记录里抄了摘要的 `verdict`、`events_ok`、`events_failed`。结果读

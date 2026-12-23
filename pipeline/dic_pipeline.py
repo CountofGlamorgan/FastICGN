@@ -206,6 +206,8 @@ WARNING_SEVERITY = {
     "zncc_median_unavailable": SEVERITY_WARN,
     "input_8bit_max_255": SEVERITY_WARN,
     "frame_csv_read_errors": SEVERITY_WARN,
+    "raw_pack_incomplete": SEVERITY_WARN,
+    "raw_pack_completeness_unknown": SEVERITY_WARN,
     "preexisting_frame_csv_detected": SEVERITY_WARN,
     "frame_count_differs_from_mode": SEVERITY_WARN,
     "effective_input_reference_unavailable": SEVERITY_WARN,
@@ -910,22 +912,28 @@ def event_selection_public(selection: dict | None, args: argparse.Namespace) -> 
     }
 
 
-# The binary's POI grid (opencorr_cli_cuda_mvp.cpp buildPoiQueue): no POI closer
-# than subset radius + 2 px to an image edge, x = margin, margin + step, ... on
-# every computed row; a --line row inside that margin is skipped with a warning.
+def subset_radii(subset_radius: int | tuple[int, int]) -> tuple[int, int]:
+    """(rx, ry) of a subset: a rectangular one is given as that pair, a square one as its radius."""
+    return subset_radius if isinstance(subset_radius, tuple) else (subset_radius, subset_radius)
+
+
+# The binary's POI grid (src/sequence_domain.cpp buildDomainPoiQueueFromMemoryMask):
+# no POI closer to an image edge than the subset radius along that axis + 2 px,
+# x = margin, margin + step, ... on every computed row; a --line row inside the
+# vertical margin is skipped with a warning.
 def binary_poi_margin(subset_radius: int) -> int:
     return subset_radius + 2
 
 
-def binary_poi_columns(width: int, subset_radius: int, step: int) -> list[int]:
+def binary_poi_columns(width: int, subset_radius: int | tuple[int, int], step: int) -> list[int]:
     """POI x coordinates the binary computes on each row (and on each --line row)."""
-    margin = binary_poi_margin(subset_radius)
+    margin = binary_poi_margin(subset_radii(subset_radius)[0])
     return list(range(margin, max(margin, width - margin), max(step, 1)))
 
 
-def binary_computes_line(y: int, height: int, subset_radius: int) -> bool:
+def binary_computes_line(y: int, height: int, subset_radius: int | tuple[int, int]) -> bool:
     """Whether the binary computes a --line row (False: skipped as too close to an edge)."""
-    margin = binary_poi_margin(subset_radius)
+    margin = binary_poi_margin(subset_radii(subset_radius)[1])
     return margin <= y < height - margin
 
 
@@ -1309,14 +1317,14 @@ def probe_binary_version(gpu_bin: str) -> tuple[dict, list[str]]:
     return binary, warnings
 
 
-def saturation_geometry(args: argparse.Namespace, subset_radius: int,
+def saturation_geometry(args: argparse.Namespace, subset_radius: int | tuple[int, int],
                         line_ys: tuple[int, int] | None,
                         roi_cols: tuple[int, int] | None) -> dict:
     """The geometry the saturation probe grades, from the run's own effective values.
 
     The dry-run and the run pass what they hand to the binary and to aggregate_cod:
-    ``line_ys`` from resolve_line_ys, ``subset_radius`` = (subset - 1) // 2,
-    ``roi_cols`` from parse_roi_cols. COD mode grades the measurement-line bands,
+    ``line_ys`` from resolve_line_ys, ``subset_radius`` = (subset - 1) // 2
+    ((rx, ry) for a rectangular subset), ``roi_cols`` from parse_roi_cols. COD mode grades the measurement-line bands,
     full-field mode the whole frame.
     """
     return {
@@ -1328,12 +1336,12 @@ def saturation_geometry(args: argparse.Namespace, subset_radius: int,
     }
 
 
-def line_band(y: int, width: int, height: int, subset_radius: int, step: int,
+def line_band(y: int, width: int, height: int, subset_radius: int | tuple[int, int], step: int,
               roi_cols: tuple[int, int] | None) -> dict | None:
     """The band of line y: the pixels of its subsets that enter the COD aggregation.
 
-    Rows [y - r, y + r]; columns [x0 - r, x1 + r] for --roi-cols x0,x1, otherwise the
-    binary's first and last POI x on the line +/- r; both clipped to the image.
+    Rows [y - ry, y + ry]; columns [x0 - rx, x1 + rx] for --roi-cols x0,x1, otherwise the
+    binary's first and last POI x on the line +/- rx; both clipped to the image.
     ``poi_columns`` are the centres of those subsets (the binary's POI columns that
     aggregate_cod keeps). None when no subset of the line enters the aggregation: the
     binary skips a line inside its margin, and --roi-cols may hold no POI column.
@@ -1343,17 +1351,17 @@ def line_band(y: int, width: int, height: int, subset_radius: int, step: int,
     columns = roi_poi_columns(binary_poi_columns(width, subset_radius, step), roi_cols)
     if not columns:
         return None
-    r = subset_radius
-    left, right = (roi_cols[0] - r, roi_cols[1] + r) if roi_cols is not None else (
-        columns[0] - r, columns[-1] + r)
+    rx, ry = subset_radii(subset_radius)
+    left, right = (roi_cols[0] - rx, roi_cols[1] + rx) if roi_cols is not None else (
+        columns[0] - rx, columns[-1] + rx)
     return {
-        "rows": [max(0, y - r), min(height - 1, y + r)],
+        "rows": [max(0, y - ry), min(height - 1, y + ry)],
         "cols": [max(0, left), min(width - 1, right)],
         "poi_columns": columns,
     }
 
 
-def measure_line_band(saturated, label: str, y: int, subset_radius: int, step: int,
+def measure_line_band(saturated, label: str, y: int, subset_radius: int | tuple[int, int], step: int,
                       roi_cols: tuple[int, int] | None) -> dict:
     """Saturation of one measurement line's band and of each of its subsets.
 
@@ -1374,12 +1382,12 @@ def measure_line_band(saturated, label: str, y: int, subset_radius: int, step: i
     (top, bottom), (left, right) = band["rows"], band["cols"]
     region = saturated[top:bottom + 1, left:right + 1]
     # Pixels at 255 per subset: per-column counts over the subset rows, summed over
-    # each centre's 2r + 1 columns (the binary margin keeps every subset inside).
-    r = subset_radius
-    cumulative = np.concatenate(([0], np.cumsum(np.count_nonzero(saturated[y - r:y + r + 1, :], axis=0))))
+    # each centre's 2 rx + 1 columns (the binary margin keeps every subset inside).
+    rx, ry = subset_radii(subset_radius)
+    cumulative = np.concatenate(([0], np.cumsum(np.count_nonzero(saturated[y - ry:y + ry + 1, :], axis=0))))
     centres = np.asarray(band["poi_columns"], dtype=np.int64)
-    per_subset = cumulative[centres + r + 1] - cumulative[centres - r]
-    area = (2 * r + 1) ** 2
+    per_subset = cumulative[centres + rx + 1] - cumulative[centres - rx]
+    area = (2 * rx + 1) * (2 * ry + 1)
     entry.update({
         "band_rows": [top, bottom],
         "band_cols": [left, right],
@@ -1661,7 +1669,12 @@ def collect_frame_stats(frame_dir: Path, output_format: str = "csv") -> dict:
 
 
 def collect_raw_frame_stats(frame_dir: Path) -> dict:
-    """raw (.bin) 或 raw-pack (frames.ocraw) 全场产物的同口径统计，走 fasticgn_io 的公开 reader。"""
+    """raw (.bin) 或 raw-pack (frames.ocraw) 全场产物的同口径统计，走 fasticgn_io 的公开 reader。
+
+    raw-pack 只统计已提交的帧（fasticgn_io.raw_pack_commit_status）：``frames`` 是实际读到的
+    帧数，另给 ``frames_committed`` / ``frames_total`` / ``frames_complete``；容器不完整或
+    无法确认时 ``warnings`` 里有一条，由 event_warnings 转成事件告警。
+    """
     import numpy as np
 
     import fasticgn_io
@@ -1673,10 +1686,13 @@ def collect_raw_frame_stats(frame_dir: Path) -> dict:
         total_count = 0
         valid_zncc: list = []
         read_errors = 0
+        commit_report: dict = {}
         try:
             with fasticgn_io.RawPackReader(pack_file) as reader:
-                n_frames = reader.frame_count
-                for idx in range(n_frames):
+                commit_report = reader.commit_report()
+                committed = reader.select_frames()
+                n_frames = len(committed)
+                for idx in committed:
                     payload = reader.frame_payload(idx)
                     rows = int(payload.shape[0])
                     row_counts.append(rows)
@@ -1698,6 +1714,7 @@ def collect_raw_frame_stats(frame_dir: Path) -> dict:
             "valid_ratio": (valid_count / total_count) if total_count else None,
             "zncc_median": zncc_median,
             "frame_read_errors": read_errors,
+            **commit_report,
         }
 
     frame_files = sorted(
@@ -1773,6 +1790,8 @@ def event_warnings(stats: dict, effective_depth: str, pixel_max: int | None,
         )
     if stats.get("frame_read_errors", 0):
         warnings.append(f"frame_csv_read_errors: {stats['frame_read_errors']}")
+    # raw_pack_incomplete / raw_pack_completeness_unknown (fasticgn_io.raw_pack_commit_status)
+    warnings.extend(f"{item['code']}: {item['message']}" for item in stats.get("warnings", ()))
     if stale_frames:
         warnings.append("preexisting_frame_csv_detected: output may include stale frames")
     return warnings
@@ -2108,7 +2127,7 @@ def make_event_result(event_name: str, output_csv: Path | None,
         "cod_mode": args.cod_method if cod else None,
         "field_dir": str(field_dir.resolve()) if field_dir is not None else None,
         "field_dir_exists": field_dir is not None and field_dir.is_dir(),
-        "output_format": getattr(args, "output_format", "csv"),
+        "output_format": effective_frame_format(args),
         "input_pixel_max": None,
         "input_reference": None,
         "warnings": [],
@@ -2286,6 +2305,17 @@ def validate_args(args: argparse.Namespace, strict: bool = False) -> dict:
             "invalid_conv_threshold",
             f"--conv-threshold must be finite and > 0; got {args.conv_threshold}",
         ))
+    # What the binary itself refuses (validateM4Options in opencorr_cli_cuda_mvp.cpp, exit 2).
+    uncertainty = bool(getattr(args, "uncertainty", False))
+    second_order = getattr(args, "shape_order", 1) == 2
+    raw_frames = effective_frame_format(args) == "raw"
+    for refused, message in (
+        (uncertainty and second_order, "--uncertainty works only with --shape-order 1"),
+        (uncertainty and raw_frames, "--uncertainty needs csv or raw-pack frames; a raw record has no room for it"),
+        (second_order and raw_frames, "--shape-order 2 needs csv or raw-pack frames; a raw record is first-order"),
+    ):
+        if refused:
+            errors.append(_issue("unsupported_option_combination", f"{message} (the binary refuses this and exits 2)"))
     if args.gpu_device < 0:
         errors.append(_issue("invalid_gpu_device", f"--gpu-device must be >= 0; got {args.gpu_device}"))
     if args.input_align is not None and args.input_depth != "12":
@@ -2363,8 +2393,8 @@ def describe_output_dir(path: Path) -> dict:
     }
 
 
-def ledger_target_files(frame_dir: Path) -> list[str] | None:
-    """Frame file names an existing ledger contract lists, in order (None if unreadable)."""
+def ledger_targets(frame_dir: Path) -> list[dict] | None:
+    """The targets an existing ledger contract lists, in order (None if unreadable)."""
     try:
         contract = json.loads((frame_dir / ".opencorr-state" / "contract.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -2372,16 +2402,43 @@ def ledger_target_files(frame_dir: Path) -> list[str] | None:
     targets = contract.get("targets") if isinstance(contract, dict) else None
     if not isinstance(targets, list):
         return None
-    names = [target.get("file") if isinstance(target, dict) else None for target in targets]
-    return names if all(isinstance(name, str) for name in names) else None
+    return targets if all(isinstance(target, dict) and isinstance(target.get("file"), str)
+                          for target in targets) else None
+
+
+def ledger_accepts_targets(recorded: list[dict], planned: list[str], frame_format: str | None) -> bool:
+    """Whether the planned targets are the recorded ones, or those with frames appended.
+
+    ``planned`` holds the names in the tar list (frame_NNNNNN.csv in every format), which
+    the contract keeps as ``output_name``. Its ``file`` is where the binary puts the frame:
+    that name, with .bin for raw, or for raw-pack the one container every target shares, so
+    there it tells the format but not the frame.
+    """
+    container = "frames.ocraw"
+    if len(planned) < len(recorded):
+        return False
+    for target, name in zip(recorded, planned):
+        stem = Path(name).stem
+        file = target["file"]
+        # A contract without output_name: the file still names the frame, except in raw-pack.
+        recorded_name = target.get("output_name") or (name if file == container else file)
+        if Path(recorded_name).stem != stem:
+            return False
+        if frame_format is not None:
+            if file != {"raw-pack": container, "raw": f"{stem}.bin"}.get(frame_format, name):
+                return False
+    return True
 
 
 def describe_event_output(frame_dir: Path, output_csv: Path | None, log_path: Path,
-                          planned_files: list[str] | None = None) -> dict:
+                          planned_files: list[str] | None = None,
+                          frame_format: str | None = None) -> dict:
     """事件输出位置的现状，以及 binary 面对它时会怎么做（只看文件名，不比内容摘要）。
 
-    有 ledger 时再比较目标文件名：binary 只接受与原列表相同、或在原列表末尾
+    有 ledger 时再比较目标帧：binary 只接受与原列表相同、或在原列表末尾
     追加的目标列表（review 2026-10-04 R16：--max-frames 缩短已有运行会被拒绝）。
+    ``planned_files`` 是 tar_list 里的输出名（各格式都是 frame_NNNNNN.csv），
+    ``frame_format`` 是实际的帧格式（换了格式 binary 同样拒绝；None = 不比格式）。
     """
     state = {
         "frame_dir": str(frame_dir.resolve()),
@@ -2412,10 +2469,10 @@ def describe_event_output(frame_dir: Path, output_csv: Path | None, log_path: Pa
     ]
     if state["ledger_contract"]:
         state["binary_expectation"] = "resume_if_unchanged"
-        recorded = ledger_target_files(frame_dir)
+        recorded = ledger_targets(frame_dir)
         if recorded is not None and planned_files is not None:
             state["ledger_targets"] = len(recorded)
-            if planned_files[:len(recorded)] != recorded:
+            if not ledger_accepts_targets(recorded, planned_files, frame_format):
                 state["binary_expectation"] = "reject_targets_changed"
     elif untracked:
         state["untracked_entries"] = len(untracked)
@@ -2469,7 +2526,7 @@ ESTIMATE_CALIBRATION = {
 def estimate_mode(cod_mode: bool, output_format: str) -> str:
     if cod_mode:
         return "cod"
-    return "full_field_raw" if output_format == "raw" else "full_field_csv"
+    return "full_field_csv" if output_format == "csv" else "full_field_raw"
 
 
 def build_estimates(mode: str, total_targets: int, total_rows: int,
@@ -2602,8 +2659,9 @@ def build_dry_run(args: argparse.Namespace) -> dict:
     total_rows = 0
     estimated_peak_bytes = 0
     estimated_retained_bytes = 0
+    frame_format = effective_frame_format(args)
     frame_row_bytes = ESTIMATE_CALIBRATION["bytes_per_frame_row"][
-        estimate_mode(cod_mode, args.output_format)
+        estimate_mode(cod_mode, frame_format)
     ]
 
     for event_name, image_dir, images in event_sources:
@@ -2659,22 +2717,22 @@ def build_dry_run(args: argparse.Namespace) -> dict:
         if probe is not None and planned_effective_depth(
                 args.input_depth, probe.get("container_bit_depth")) == "8":
             input_saturation = probe_input_saturation(
-                ref_path, "8", saturation_geometry(args, subset_radius, ev_line_ys, roi_cols),
+                ref_path, "8", saturation_geometry(args, subset_radii_pair, ev_line_ys, roi_cols),
                 getattr(args, "saturation_warn_fraction", DEFAULT_SATURATION_WARN_FRACTION),
             )["input_saturation"]
 
         if probe is not None:
             width, height = probe["width"], probe["height"]
-            margin = binary_poi_margin(subset_radius)
-            if width <= 2 * margin:
+            margin_x, margin_y = binary_poi_margin(_sub_rx), binary_poi_margin(_sub_ry)
+            if width <= 2 * margin_x:
                 errors.append(_issue(
                     "image_too_narrow_for_subset",
-                    f"image width {width} leaves no POI after binary margin {margin}", event_name,
+                    f"image width {width} leaves no POI after binary margin {margin_x}", event_name,
                 ))
-            if not cod_mode and height <= 2 * margin:
+            if not cod_mode and height <= 2 * margin_y:
                 errors.append(_issue(
                     "image_too_short_for_subset",
-                    f"image height {height} leaves no POI row after binary margin {margin}", event_name,
+                    f"image height {height} leaves no POI row after binary margin {margin_y}", event_name,
                 ))
             if interface is not None and not 0 <= interface["interface_y"] < height:
                 origin = (
@@ -2692,10 +2750,10 @@ def build_dry_run(args: argparse.Namespace) -> dict:
                         errors.append(_issue(
                             "line_y_out_of_bounds", f"{label}={y} is outside image height {height}", event_name,
                         ))
-                    elif not binary_computes_line(y, height, subset_radius):
+                    elif not binary_computes_line(y, height, subset_radii_pair):
                         errors.append(_issue(
                             "line_y_inside_binary_margin",
-                            f"{label}={y} violates binary margin {margin} for subset radius {subset_radius}",
+                            f"{label}={y} violates binary margin {margin_y} for subset radius {_sub_ry}",
                             event_name,
                         ))
             if roi_ordered and roi_cols[1] >= width:
@@ -2745,10 +2803,10 @@ def build_dry_run(args: argparse.Namespace) -> dict:
                         event_name, severity=SEVERITY_WARN,
                     ))
 
-            x_positions = binary_poi_columns(width, subset_radius, args.step)
+            x_positions = binary_poi_columns(width, subset_radii_pair, args.step)
             y_rows = (
                 len(ev_line_ys) if ev_line_ys is not None
-                else len(range(margin, max(margin, height - margin), max(args.step, 1)))
+                else len(range(margin_y, max(margin_y, height - margin_y), max(args.step, 1)))
             )
             poi_rows = len(x_positions) * y_rows
             cod_x_positions = roi_poi_columns(x_positions, roi_cols)
@@ -2780,9 +2838,8 @@ def build_dry_run(args: argparse.Namespace) -> dict:
         ) if (ev_line_ys is not None or not cod_mode) else None
         output_csv = event_output_csv(output_dir, event_name, args)
         log_path = event_binary_log(output_dir, event_name, args)
-        frame_suffix = ".bin" if args.output_format == "raw" else ".csv"
-        planned_files = [f"frame_{number:06d}{frame_suffix}" for number, _ in target_entries]
-        event_state = describe_event_output(frame_dir, output_csv, log_path, planned_files)
+        planned_files = [f"frame_{number:06d}.csv" for number, _ in target_entries]
+        event_state = describe_event_output(frame_dir, output_csv, log_path, planned_files, frame_format)
         if event_state["cod_csv_exists"]:
             warnings.append(_issue(
                 "cod_csv_exists",
@@ -2808,7 +2865,8 @@ def build_dry_run(args: argparse.Namespace) -> dict:
                 "frame_dir_targets_changed",
                 f"{frame_dir} holds an earlier run of {event_state.get('ledger_targets')} target "
                 f"frame(s), and the planned {len(planned_files)} target(s) do not start with that "
-                "list (for example --max-frames shortened it): the binary resumes only an identical "
+                "list (for example --max-frames shortened it, or the frame format changed): the "
+                "binary resumes only an identical "
                 "list or one with frames appended (resume rejected: targets changed/reordered). "
                 "Use a new --output-dir",
                 event_name,
@@ -2873,7 +2931,7 @@ def build_dry_run(args: argparse.Namespace) -> dict:
         },
         "events": event_plans,
         "estimates": build_estimates(
-            estimate_mode(cod_mode, args.output_format), total_targets, total_rows,
+            estimate_mode(cod_mode, frame_format), total_targets, total_rows,
             bool(args.json_summary), estimated_peak_bytes, estimated_retained_bytes,
         ),
         "known_limitations": [
@@ -2887,26 +2945,52 @@ def build_dry_run(args: argparse.Namespace) -> dict:
     }
 
 
+# Column order of a first-order frame CSV: 5 columns (old binaries), 9 (current), or 13
+# (--uncertainty). A second-order one (--shape-order 2) has 15 columns in another order,
+# x,y,u,ux,uy,uxx,uxy,uyy,v,vx,vy,vxx,vxy,vyy,zncc.
+FRAME_CSV_COLUMNS = ("x", "y", "u", "v", "zncc", "uy", "vy", "ux", "vx",
+                     "sigma_u", "sigma_v", "sigma_uy", "cov_u_uy")
+
+
 def _load_cod_frame(path: Path, validate_csv: bool):
+    """One frame CSV as float64 columns in FRAME_CSV_COLUMNS order, found by header name.
+
+    A first-order file already has that order and is returned as read. From any other one the
+    columns are picked by name: up to vx, up to cov_u_uy when the file has the uncertainties,
+    or only the first five when it has no uy (so fillboundary can still refuse it).
+    ``validate_csv`` reads strictly and returns only x, y, u, v, zncc and uy.
+    """
     import warnings
     import numpy as np
 
     if not validate_csv:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            header = handle.readline().strip()
+        if not header:
+            raise ValueError(f"{path} is empty (missing header)")
+        names = [name.strip() for name in header.split(",")]
+        if len(names) < 5:
+            raise ValueError("frame CSV has fewer than 5 columns")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             data = np.loadtxt(path, delimiter=",", skiprows=1, dtype=np.float64, ndmin=2)
         if data.size == 0:
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                header = handle.readline().strip()
-            if not header:
-                raise ValueError(f"{path} is empty (missing header)")
-            ncols = len(header.split(","))
-            if ncols < 5:
-                raise ValueError("frame CSV has fewer than 5 columns")
-            return np.empty((0, ncols), dtype=np.float64)
-        if data.shape[1] < 5:
-            raise ValueError("frame CSV has fewer than 5 columns")
-        return data
+            return np.empty((0, len(names)), dtype=np.float64)
+        if data.shape[1] != len(names):
+            raise ValueError(f"{path}: the header names {len(names)} columns, the rows have {data.shape[1]}")
+        if tuple(names) == FRAME_CSV_COLUMNS[:len(names)]:
+            return data
+        missing = [name for name in FRAME_CSV_COLUMNS[:5] if name not in names]
+        if missing:
+            raise ValueError(f"{path}: the frame CSV has no column {', '.join(missing)}")
+        width = 5 if "uy" not in names else 9
+        if width == 9 and all(name in names for name in FRAME_CSV_COLUMNS[9:]):
+            width = 13
+        columns = np.full((data.shape[0], width), np.nan, dtype=np.float64)
+        for index, name in enumerate(FRAME_CSV_COLUMNS[:width]):
+            if name in names:
+                columns[:, index] = data[:, names.index(name)]
+        return columns
 
     from fasticgn_io import read_csv_frame_data
 
@@ -3664,7 +3748,7 @@ def process_single_event(event_name: str, image_dir: Path, output_dir: Path,
         threshold = getattr(args, "saturation_warn_fraction", DEFAULT_SATURATION_WARN_FRACTION)
         saturation = probe_input_saturation(
             ref_path, effective_depth,
-            saturation_geometry(args, subset_radius, line_ys, roi_cols), threshold,
+            saturation_geometry(args, (_ps_rx, _ps_ry), line_ys, roi_cols), threshold,
         )
         report = saturation["input_saturation"]
         result["input_pixel_max"] = saturation["pixel_max"]
@@ -4161,7 +4245,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  逐事件界面行 {override['argument']}: Y={override['interface_y']}, "
                   f"测线 L0=Y{o_l0}, L1=Y{o_l1} → {', '.join(override['events'] or [])}")
     else:
-        print(f"  全场输出: --output-format {args.output_format}（不做 COD 聚合）")
+        print(f"  全场输出: --output-format {effective_frame_format(args)}（不做 COD 聚合）")
     print(f"  binary: {args.gpu_bin} (source={args.gpu_bin_source})")
     if source_note:
         print(f"  ℹ️ {source_note}")

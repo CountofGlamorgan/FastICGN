@@ -76,6 +76,14 @@ extern "C" int rename(const char* from, const char* to) {
 extern "C" ssize_t write(int fd, const void* bytes, size_t count) {
   static auto real = reinterpret_cast<ssize_t(*)(int,const void*,size_t)>(dlsym(RTLD_NEXT, "write"));
   static thread_local int failed_fd = -1;
+  // Dies halfway through the pack_commits.jsonl record that names the target.
+  if (mode("crash-mid-ledger")) {
+    const char* target = std::getenv("OPENCORR_TEST_IO_TARGET");
+    if (target && memmem(bytes, count, "\"frame_index\"", 13) && memmem(bytes, count, target, std::strlen(target))) {
+      real(fd, bytes, count / 2);
+      _exit(86);
+    }
+  }
   if (mode("short-write")) {
     if (failed_fd == fd) { errno = ENOSPC; return -1; }
     if (count > 16384) { failed_fd = fd; return real(fd, bytes, count / 2); }

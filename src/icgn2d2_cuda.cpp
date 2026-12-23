@@ -268,6 +268,8 @@ void ICGN2D2Cuda::compute(std::vector<opencorr::POI2D>& poi_queue)
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   icgn2d2CudaCompute(*impl_->backend, poi_queue);
 #else
+  // First: a changed OpenMP thread count rebuilds the solver and clears both flags.
+  impl_->ensureCpuFallback();
   if (!impl_->ref_ready)
   {
     prepareRef();

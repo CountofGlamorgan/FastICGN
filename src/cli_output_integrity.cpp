@@ -782,6 +782,9 @@ void OutputSession::begin() {
     const auto commits_path = p.packCommitsPath();
     p.pack_commits_fd.value = ::open(commits_path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0666);
     if (p.pack_commits_fd.value < 0) fail("open pack commits ledger", commits_path);
+    if (const uint64_t cut = opencorr_pack::closePackCommitsTail(p.pack_commits_fd.value, commits_path))
+      std::cerr << "Cut an unfinished record (" << cut << " bytes) off the end of " << commits_path.string()
+                << "; its frame is written again" << std::endl;
   }
   p.begun = true;
 }
@@ -1136,6 +1139,9 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
                          + (verified.error.empty() ? "frame digest mismatch" : verified.error));
       damaged = true;
     } else {
+      if (verified.torn_tail)
+        warnings.push_back("pack_commits.jsonl ends in an unfinished record: the run stopped while it wrote "
+                           "that line, so the frame is not counted; the next run writes it again");
       if (verified.missing_frames.empty()) ++files_verified;
       bytes_verified += verified.verified_bytes;
       frames_verified += verified.verified_frames.size();
@@ -1376,6 +1382,8 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
         inputs.emplace(identity["path"].get<std::string>(), identity["content"]);
     };
     if (contract.contains("reference")) collect(contract["reference"]);
+    if (contract.contains("options") && contract["options"].is_object() && contract["options"].contains("mask"))
+      collect(contract["options"]["mask"]);
     for (const auto& target : contract["targets"])
       if (target.is_object() && target.contains("input")) collect(target["input"]);
     for (const auto& input : inputs) {

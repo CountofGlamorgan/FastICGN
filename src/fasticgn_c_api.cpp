@@ -493,6 +493,9 @@ int stepRunnerInternal(FastIcgnRunnerOpaque& r,
                        int32_t device_only,
                        FastIcgnStepInfo* out_info) {
   if (out_info == nullptr) return setError("out_info is null");
+#ifndef OPENCORR_GPU_MVP_USE_CUDA
+  if (device_only != 0) return setError("device_only=1 requires a CUDA build");
+#endif
   try {
     FastIcgnStepInfo info{};
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
@@ -740,6 +743,14 @@ int fasticgn_runner_create(fasticgn_ref_handle ref,
                            fasticgn_runner_handle* out_runner) {
   if (ref == nullptr || !ref->data || cfg == nullptr || out_runner == nullptr) {
     return setError("invalid ref handle, cfg, or out_runner");
+  }
+  if (cfg->enable_uncertainty != 0) {
+    if (ref->data->cfg.shape_order != 1) {
+      return setError("enable_uncertainty is only available with shape_order 1");
+    }
+#if !(defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1))
+    return setError("enable_uncertainty requires a CUDA build");
+#endif
   }
   try {
     auto runner = std::make_unique<FastIcgnRunnerOpaque>();

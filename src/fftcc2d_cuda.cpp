@@ -127,6 +127,15 @@ void FFTCC2DCuda::ensureReferenceCache()
 namespace
 {
 
+// A target set by setTarDeviceView() is ready and has no host image.
+void requireImages(const FFTCC2DCuda::Impl& impl)
+{
+  if (impl.ref_img == nullptr || (impl.tar_img == nullptr && !impl.tar_ready))
+  {
+    throw std::runtime_error("FFTCC2DCuda::setImages must be called before compute()");
+  }
+}
+
 bool preparedMatchesQueue(const FFTCC2DCuda::Impl& impl, const std::vector<POI2D>& poi_queue)
 {
   if (impl.prepared_x.size() != poi_queue.size())
@@ -148,10 +157,7 @@ bool preparedMatchesQueue(const FFTCC2DCuda::Impl& impl, const std::vector<POI2D
 
 void FFTCC2DCuda::compute(std::vector<POI2D>& poi_queue)
 {
-  if (impl_->ref_img == nullptr || impl_->tar_img == nullptr)
-  {
-    throw std::runtime_error("FFTCC2DCuda::setImages must be called before compute()");
-  }
+  requireImages(*impl_);
   if (poi_queue.empty())
   {
     return;
@@ -180,10 +186,7 @@ void FFTCC2DCuda::compute(std::vector<POI2D>& poi_queue)
 
 void FFTCC2DCuda::compute(std::vector<POI2D>& poi_queue, const std::vector<size_t>& cache_indices)
 {
-  if (impl_->ref_img == nullptr || impl_->tar_img == nullptr)
-  {
-    throw std::runtime_error("FFTCC2DCuda::setImages must be called before compute()");
-  }
+  requireImages(*impl_);
   if (cache_indices.size() != poi_queue.size())
   {
     throw std::invalid_argument("FFTCC2DCuda::compute requires one cache index per POI");

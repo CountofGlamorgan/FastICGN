@@ -268,7 +268,8 @@ while the graded fraction is at most `--saturation-warn-fraction` (default
 - **COD mode** grades each measurement line's band: the pixels of the subsets
   that enter the COD aggregation, rows `L - r .. L + r` and columns
   `x0 - r .. x1 + r` for `--roi-cols x0,x1` (without it, the binary's first and
-  last POI column on the line, `+/- r`), clipped to the image. The largest band
+  last POI column on the line, `+/- r`), clipped to the image. `r` is the subset
+  radius along that axis (`31x11`: 15 for columns, 5 for rows). The largest band
   fraction decides. A line the binary skips (inside its margin) has no band.
 - **Full-field mode** grades the whole reference frame
   (`events[].input_saturated_fraction`).
@@ -449,6 +450,10 @@ attempt. Manifests without `frame_fallback_policy` come from earlier builds,
 whose fallback kept the from-scratch result even when it was worse, so there one
 disturbed frame near the subset radius could lose tracking for every later frame.
 
+Second-order sequences (`--shape-order 2`) have no POI-level repair: a POI that
+fails while the frame stays below the threshold is lost on that frame and starts
+from FFTCC on the next one.
+
 Two limits remain. The from-scratch pass still starts from zero, so it cannot
 recover motion beyond its capture range. And POIs that neither pass recovers stay
 bad and restart from zero on the next frame, so a fallback once triggered can fire
@@ -499,8 +504,9 @@ contract under `outputs.raw_manifest.frame_qa_semantics`.
 - A quick file-level look that changes nothing:
   `fasticgn_io.run_status("$OUT/<event>")` (Python, `pipeline/fasticgn_io.py`)
   checks that every frame the ledger's contract lists exists with the size its
-  commit intent recorded, that the raw manifest lists exactly those frames, and
-  that no interrupted append or crash temporary is left. It cannot compare
+  commit intent recorded (raw-pack: that `frames.ocraw` is not truncated and has a
+  commit record for every frame), that the raw manifest lists exactly those frames,
+  and that no interrupted append or crash temporary is left. It cannot compare
   content digests (XXH3) or inputs, and says so in `not_verified`.
 - The full check that changes nothing:
   `opencorr_cli_cuda_mvp --verify-only "$OUT/<event>"` (binaries whose

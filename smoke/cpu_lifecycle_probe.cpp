@@ -6,8 +6,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-// Compare the CPU-only wrapper with the native CPU solver on current images.
+// Compare the CPU-only wrappers with the native CPU solvers on current images.
 #include "icgn2d1_cuda_mvp.h"
+#include "icgn2d2_cuda.h"
 #include "oc_icgn.h"
 #include <omp.h>
 #include <cmath>
@@ -135,12 +136,53 @@ void run(const std::string& dir)
   catch (const std::runtime_error&) { rejected = true; }
   check("reject-unprepared-donor", rejected);
 }
+
+// The second-order wrapper after a change of the OpenMP thread count, with
+// everything prepared already and with only the target set anew
+// (code-review-2026-12-22 R08). Without the fix this crashes or reads stale tables.
+void runSecondOrder(const std::string& dir)
+{
+  Image2D ref(dir + "/ref.pgm"), tar(dir + "/tar5.pgm");
+  for (bool set_target : {false, true})
+  {
+    omp_set_num_threads(1);
+    opencorr_gpu::ICGN2D2Cuda solver(7, 7, .001f, 10);
+    solver.setImages(ref, tar);
+    solver.prepareRef(points(0));
+    solver.prepareTar();
+    for (int threads : {1, 2, 2, 1})
+    {
+      omp_set_num_threads(threads);
+      if (set_target) solver.setTarImage(tar);
+      auto actual = points(5);
+      std::cout << "second-order-threads-" << threads << " set-target=" << set_target << std::endl;
+      solver.compute(actual);
+
+      ICGN2D2 native(7, 7, .001f, 10, threads);
+      native.setImages(ref, tar);
+      native.prepare();
+      auto expected = points(5);
+      native.compute(expected);
+      int different = 0, valid = 0;
+      for (size_t i = 0; i < expected.size(); ++i)
+      {
+        bool same = equalFloat(actual[i].result.zncc, expected[i].result.zncc);
+        for (int k = 0; k < 12; ++k)
+          same &= equalFloat(actual[i].deformation.p[k], expected[i].deformation.p[k]);
+        different += !same;
+        valid += std::isfinite(actual[i].result.zncc) && actual[i].result.zncc >= 0;
+      }
+      check("second-order-threads-" + std::to_string(threads) + " differing=" + std::to_string(different),
+            different == 0 && valid >= 122);
+    }
+  }
+}
 }
 
 int main(int argc, char** argv)
 {
   if (argc < 2 || argc > 3) return 2;
-  try { run(argv[1]); }
+  try { run(argv[1]); runSecondOrder(argv[1]); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 2; }
   catch (const std::string& e) { std::cerr << e << '\n'; return 2; }
   std::cout << "CPU lifecycle failures=" << failures << '\n';

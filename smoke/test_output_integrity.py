@@ -212,6 +212,75 @@ class OutputIntegrityTests(unittest.TestCase):
                 self.assertEqual(hashes(out,'.bin'),hashes(fresh,'.bin'))
                 for name,(inode,data) in prefix.items(): self.assertEqual(((out/name).stat().st_ino,(out/name).read_bytes()),(inode,data))
 
+    def verify_only(self, out):
+        before = snapshot(out)
+        run = subprocess.run([str(args.binary), '--verify-only', str(out)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(snapshot(out), before)
+        return json.loads(run.stdout)
+
+    def test_raw_pack_ledger_cut_off_inside_a_record(self):
+        # code-review-2026-12-22: a run killed while it wrote a line of pack_commits.jsonl
+        # could not be resumed, because half a line counted as a damaged ledger.
+        fresh = self.root / 'fresh'
+        self.run_cli(fresh, 'raw-pack')
+        ledger = '.opencorr-state/pack_commits.jsonl'
+        payload = (fresh / 'frames.ocraw').read_bytes()
+        whole = (fresh / ledger).read_bytes()
+
+        def resumes(out):
+            run = self.run_cli(out, 'raw-pack')
+            self.assertEqual((out / 'frames.ocraw').read_bytes(), payload)
+            lines = (out / ledger).read_bytes().split(b'\n')
+            self.assertEqual(lines.pop(), b'')
+            self.assertEqual(sorted(json.loads(line)['frame_index'] for line in lines), [0, 1, 2, 3])
+            self.assertEqual(self.verify_only(out)['status'], 'complete')
+            return run.stderr
+
+        # A real kill, under both durability policies.
+        for policy in ('rename', 'fsync'):
+            out = self.root / f'killed-{policy}'
+            run = self.run_cli(out, 'raw-pack', fault='crash-mid-ledger', target='frame_000002', success=False,
+                               durability=policy)
+            self.assertEqual(run.returncode, 86)
+            self.assertFalse((out / ledger).read_bytes().endswith((b'}', b'}\n')))
+            report = self.verify_only(out)
+            self.assertEqual(report['status'], 'incomplete', report)
+            self.assertIn('frames.ocraw#2', report['missing'])
+            self.assertTrue(any('unfinished record' in text for text in report['warnings']), report['warnings'])
+            self.assertIn('Cut an unfinished record', resumes(out))
+
+        # Every way a write can stop, on a run that never reached its completion record.
+        records = whole.splitlines(keepends=True)
+        self.assertEqual(len(records), 4)
+        def stopped(label, ledger_bytes):
+            out = self.root / label
+            shutil.copytree(fresh, out)
+            for name in ('.opencorr-state/complete.json', 'manifest.opencorr-raw-pack.json'): (out / name).unlink()
+            (out / ledger).write_bytes(ledger_bytes)
+            return out
+        two = b''.join(records[:2])
+        for label, tail, frames in (('one-byte', records[2][:1], 2), ('half', records[2][:len(records[2]) // 2], 2),
+                                    ('no-brace', records[2][:-2], 2), ('zeros', b'\0' * 64, 2),
+                                    ('no-newline', records[2][:-1], 3)):
+            with self.subTest(tail=label):
+                out = stopped(label, two + tail)
+                report = self.verify_only(out)
+                self.assertEqual((report['status'], report['frames_verified']), ('incomplete', frames), report)
+                self.assertEqual('Cut an unfinished record' in resumes(out), label != 'no-newline')
+        with self.subTest(tail='first-record'):
+            resumes(stopped('first-record', records[0][:50]))
+
+        # Anything else that is not a record is still damage, and is left alone.
+        for label, content in (('ends-in-newline', two + b'{"frame_index"\n'),
+                               ('in-the-middle', records[0] + b'{"frame_index"\n' + records[2]),
+                               ('json-but-no-record', two + b'{"schema_version":2}')):
+            with self.subTest(damage=label):
+                out = stopped(label, content)
+                self.assertEqual(self.verify_only(out)['status'], 'damaged')
+                before = snapshot(out)
+                self.assertIn('resume refused', self.run_cli(out, 'raw-pack', success=False).stderr)
+                self.assertEqual(snapshot(out), before)
+
     def test_short_write_sync_and_close_failure_never_publish_partial_file(self):
         for policy in ('rename','fsync'):
             for mode in ('short-write','close-error'):

@@ -130,6 +130,24 @@ def write_synthetic_ocraw(
     return pack_path
 
 
+def write_pack_ledger(
+    directory: Path, indices: list[int], frame_numbers: list[int], *, tail: str = "", **override: Any
+) -> None:
+    """Write .opencorr-state/pack_commits.jsonl as the binary does: one line per written frame."""
+    hdr = read_raw_pack_header(directory / RAW_PACK_FILE_NAME)
+    lines = []
+    for index in indices:
+        record = {
+            "algorithm": "xxh3-128", "bytes": hdr["frame_bytes"], "digest": "0" * 32, "frame_index": index,
+            "key": f"frame/frame_{frame_numbers[index]:06d}.csv",
+            "offset": hdr["data_offset"] + index * hdr["frame_stride"], "rows": hdr["poi_count"], "schema_version": 1,
+        }
+        lines.append(json.dumps({**record, **override}) + "\n")
+    state = directory / ".opencorr-state"
+    state.mkdir(exist_ok=True)
+    (state / "pack_commits.jsonl").write_text("".join(lines) + tail, encoding="utf-8")
+
+
 class FakeCApiLib:
     """In-process ctypes-compatible fake of libfasticgn_capi.so implementing Seam 4."""
 
@@ -444,6 +462,34 @@ class CApiAndStreamingTests(unittest.TestCase):
                 gc.collect()
                 self.assertEqual(fake.dlpack_deletes, 1)
 
+    def test_device_view_is_refused_by_a_cpu_only_library(self) -> None:
+        # code-review-2026-12-22 R17. A current library refuses device_only=1 itself; one
+        # from before that check returns a frame without a device buffer.
+        class Refusing(FakeCApiLib):
+            def fasticgn_runner_step_host(self, runner_handle, tar_pixels, stride, dtype, device_only, out_info_ptr):
+                if device_only.value:
+                    self.last_error = b"device_only=1 requires a CUDA build"
+                    return -1
+                rc = super().fasticgn_runner_step_host(
+                    runner_handle, tar_pixels, stride, dtype, False, out_info_ptr)
+                getattr(out_info_ptr, "_obj", out_info_ptr).device_f32 = None
+                return rc
+
+        class Silent(Refusing):
+            def fasticgn_runner_step_host(self, runner_handle, tar_pixels, stride, dtype, device_only, out_info_ptr):
+                return super().fasticgn_runner_step_host(
+                    runner_handle, tar_pixels, stride, dtype, ctypes.c_int32(0), out_info_ptr)
+
+        frame = np.zeros((48, 64), dtype=np.uint8)
+        for library in (Refusing(), Silent()):
+            with self.subTest(library=type(library).__name__), \
+                    ReferenceState(frame, subset=15, _lib=library) as ref, SequenceRunner(ref) as runner:
+                with self.assertRaisesRegex(_capi.FastIcgnError, "CUDA build"):
+                    runner.step(frame, device_view=True)
+                out = runner.step(frame)
+                self.assertEqual(out.array.shape, (6, 7))
+                self.assertIsNone(out.device)
+
 
 @_REQUIRES_NUMPY
 class MultiSchemaOcrawAndAnalysisTests(unittest.TestCase):
@@ -596,6 +642,193 @@ class MultiSchemaOcrawAndAnalysisTests(unittest.TestCase):
                 tr_lines[0],
                 "frame,s_mm,slip_parallel_um,opening_normal_um,slip_sigma_um,opening_sigma_um",
             )
+
+
+@_REQUIRES_NUMPY
+class TransectSamplingTests(unittest.TestCase):
+    """What a start/end transect may compare across the line."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def faulted_field(self, step: int) -> Path:
+        """Grid of the given step over 20..419 px; across the line y = x, u and v step by 1 px."""
+        directory = self.root / f"step-{step}"
+        directory.mkdir()
+        axis = np.arange(20, 420, step, dtype=np.int32)
+        gx, gy = (values.ravel() for values in np.meshgrid(axis, axis))
+        frame = np.zeros(gx.size, dtype=RAW_PACK_SCHEMAS[0][1])
+        frame["zncc"] = 0.99
+        frame["u"] = frame["v"] = np.where(gy > gx, 0.5, -0.5)
+        write_synthetic_ocraw(directory, schema=0, xs=gx, ys=gy, frames=[frame])
+        return directory
+
+    def test_each_side_uses_a_point_on_its_own_side(self) -> None:
+        """Review 2026-12-22 R06: with a step of 16 px, 83 of 284 samples took one and the same point
+        for both sides and reported a slip of exactly zero; with 20 px it was 124."""
+        slip_um = round(1000.0 * math.sqrt(2.0), 4)  # both sides differ by (1, 1) px along the 45 degree line
+        matched = {}
+        for step in (1, 4, 8, 16, 20):
+            out = self.root / f"step-{step}.csv"
+            result = extract_profile(self.faulted_field(step), start=(100, 100), end=(300, 300), offset_px=8,
+                                     cal=1.0, output_path=out)
+            rows = [line.split(",") for line in out.read_text(encoding="utf-8").splitlines()[1:]]
+            self.assertEqual({float(row[2]) for row in rows}, {slip_um}, f"step {step}")
+            self.assertEqual((result["samples"], result["samples_matched"]), (284, len(rows)), f"step {step}")
+            matched[step] = len(rows)
+        self.assertEqual((matched[1], matched[4], matched[8]), (284, 284, 284))
+        self.assertTrue(0 < matched[20] < matched[16] < 284, matched)
+
+    def test_a_transect_refuses_the_options_of_horizontal_lines(self) -> None:
+        """Review 2026-12-22 R18: fillboundary and roi_cols were accepted with start/end and ignored."""
+        directory = self.faulted_field(4)
+        ends = {"start": (100, 100), "end": (300, 300)}
+        reference = extract_profile(directory, **ends)
+        self.assertEqual(extract_profile(directory, **ends, cod_method="naive", roi_cols=None), reference)
+        out = self.root / "refused.csv"
+        for option in ({"cod_method": "fillboundary"}, {"roi_cols": (40, 200)}):
+            with self.subTest(option=option):
+                with self.assertRaisesRegex(ValueError, "only to horizontal lines"):
+                    extract_profile(directory, **ends, **option, output_path=out)
+        self.assertFalse(out.exists())
+        lines = extract_profile(directory, line_ys=(100, 200), cod_method="fillboundary", roi_cols=(40, 100))
+        self.assertEqual((lines["cod_method"], lines["x_points"]), ("fillboundary", 16))
+
+    def test_a_grid_that_cannot_resolve_the_two_sides_gives_no_rows(self) -> None:
+        # Line y = 21 on a 20 px grid, 2 px to either side: the nearest row to both is y = 20.
+        directory = self.faulted_field(20)
+        for offset in (2.0, -2.0):
+            result = extract_profile(directory, start=(40, 21), end=(80, 21), offset_px=offset, n_samples=5)
+            self.assertEqual((result["samples_matched"], result["rows"]), (0, 0))
+        # Reversing the offset swaps the sides and with them the sign.
+        fine = self.faulted_field(1)
+        plus, minus = (extract_profile(fine, start=(100, 100), end=(300, 300), offset_px=offset)
+                       for offset in (8, -8))
+        self.assertEqual(plus["rows"], minus["rows"])
+        self.assertEqual(plus["slip_parallel_max_um"], -minus["slip_parallel_max_um"])
+
+
+@_REQUIRES_NUMPY
+class PartlyWrittenContainerTests(unittest.TestCase):
+    """Review 2026-12-22 R03: the binary preallocates every frame, so a frame a killed run never
+    wrote reads as zncc = 0, u = 0 and used to be counted as a measured zero displacement."""
+
+    NUMBERS = [4, 6, 9, 11, 15]
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def container(self, name: str, written: tuple[int, ...], *, manifest: list[int] | None = None) -> Path:
+        """Room for five frames; the frames in ``written`` hold u = 1 px on row 10 and 0 px on row 20."""
+        directory = self.root / name
+        directory.mkdir()
+        gx, gy = np.meshgrid(np.arange(10, 14, dtype=np.int32), np.array([10, 20], dtype=np.int32))
+        frames = []
+        for index in range(5):
+            frame = np.zeros(gx.size, dtype=RAW_PACK_SCHEMAS[0][1])
+            if index in written:
+                frame["u"] = np.where(gy.ravel() == 10, 1.0, 0.0)
+                frame["zncc"] = 0.99
+            frames.append(frame)
+        write_synthetic_ocraw(directory, schema=0, xs=gx.ravel(), ys=gy.ravel(), frames=frames)
+        if manifest is not None:
+            (directory / RAW_PACK_MANIFEST_NAME).write_text(json.dumps({
+                "format": "opencorr-gpu-raw-pack-v1", "endianness": "little", "schema_id": 0, "record_bytes": 28,
+                "frames": [{"index": i, "output_name": f"frame_{self.NUMBERS[i]:06d}.csv"} for i in manifest],
+            }), encoding="utf-8")
+        return directory
+
+    def profile(self, directory: Path, **options: Any) -> tuple[dict, list[list[float]]]:
+        out = directory.parent / f"{directory.name}.csv"
+        result = extract_profile(directory, line_ys=(10, 20), cal=0.1, output_path=out, **options)
+        rows = [[float(v) for v in line.split(",")] for line in out.read_text(encoding="utf-8").splitlines()[1:]]
+        return result, rows
+
+    def test_only_committed_frames_are_read(self) -> None:
+        # Out of order, one frame twice, and half a line at the end, as a killed run leaves it.
+        directory = self.container("killed", written=(0, 1, 2))
+        write_pack_ledger(directory, [2, 0, 1, 0], self.NUMBERS, tail='{"algorithm":"xxh3-128","bytes":22')
+        result, rows = self.profile(directory)
+        self.assertEqual(result["frames"], 3)
+        self.assertEqual((result["frames_committed"], result["frames_total"], result["frames_complete"]), (3, 5, False))
+        self.assertEqual([item["code"] for item in result["warnings"]], ["raw_pack_incomplete"])
+        self.assertIn("3 of 5", result["warnings"][0]["message"])
+        # The frame numbers come from the ledger: there is no manifest yet.
+        self.assertEqual(sorted({int(row[0]) for row in rows}), [4, 6, 9])
+        self.assertEqual({row[2] for row in rows}, {100.0})
+
+        transect = extract_profile(directory, start=(10.0, 15.0), end=(13.0, 15.0), offset_px=5.0, cal=0.1)
+        self.assertEqual((transect["frames"], transect["frames_total"]), (3, 5))
+        self.assertEqual(transect["slip_parallel_min_um"], transect["slip_parallel_max_um"])
+        self.assertEqual([item["code"] for item in transect["warnings"]], ["raw_pack_incomplete"])
+
+        summary = summarize_fullfield_run(directory, cal=0.1)
+        self.assertEqual((summary["frames"], summary["frames_committed"], summary["frames_total"]), (3, 3, 5))
+        self.assertIs(summary["frames_complete"], False)
+        self.assertEqual([item["code"] for item in summary["warnings"]], ["raw_pack_incomplete"])
+        self.assertAlmostEqual(summary["zncc_median"], 0.99, places=5)
+        self.assertEqual(summarize_fullfield_run(directory, max_sample_frames=2)["zncc_median"], summary["zncc_median"])
+
+    def test_frames_that_are_not_committed_are_refused(self) -> None:
+        directory = self.container("one", written=(1,))
+        write_pack_ledger(directory, [1], self.NUMBERS)
+        result, rows = self.profile(directory, frame_indices=[1])
+        self.assertEqual((result["frames"], {int(row[0]) for row in rows}), (1, {6}))
+        for indices in ([0], [1, 3], [1, 99], [-1]):
+            with self.subTest(frame_indices=indices):
+                with self.assertRaisesRegex(RawFormatError, "not committed"):
+                    extract_profile(directory, line_ys=(10, 20), frame_indices=indices)
+        with RawPackReader(directory) as reader:
+            self.assertEqual(float(reader.frame_payload(1)["u"][0]), 1.0)
+            for read in (reader.frame_payload, reader.frame_records):
+                with self.assertRaisesRegex(RawFormatError, "not committed"):
+                    read(0)
+
+    def test_a_container_without_a_committed_frame_is_an_error(self) -> None:
+        for name, tail in (("nothing", ""), ("half-a-line", '{"frame_index":0,"key":"frame/frame_0000')):
+            with self.subTest(ledger=name):
+                directory = self.container(name, written=())
+                write_pack_ledger(directory, [], self.NUMBERS, tail=tail)
+                for read in (lambda d: extract_profile(d, line_ys=(10, 20)), summarize_fullfield_run):
+                    with self.assertRaisesRegex(RawFormatError, "none of the 5 frame"):
+                        read(directory)
+
+    def test_a_record_that_contradicts_the_container_commits_nothing(self) -> None:
+        directory = self.container("foreign", written=(0, 1))
+        write_pack_ledger(directory, [0, 1], self.NUMBERS, offset=8192)  # right for frame 0 only
+        result, rows = self.profile(directory)
+        self.assertEqual((result["frames_committed"], {int(row[0]) for row in rows}), (1, {4}))
+        self.assertIn("contradict", result["warnings"][0]["message"])
+
+    def test_the_manifest_decides_without_a_ledger_and_a_bare_container_is_marked(self) -> None:
+        result, rows = self.profile(self.container("listed", written=(0, 1, 2, 3, 4), manifest=[0, 1, 2, 3, 4]))
+        self.assertEqual((result["frames_committed"], result["frames_total"], result["frames_complete"]), (5, 5, True))
+        self.assertEqual(result["warnings"], [])
+        self.assertEqual(sorted({int(row[0]) for row in rows}), self.NUMBERS)
+
+        # A manifest older than the container (an append that was interrupted).
+        result, rows = self.profile(self.container("shorter", written=(0, 1), manifest=[0, 1]))
+        self.assertEqual((result["frames_committed"], result["frames_total"], result["frames_complete"]), (2, 5, False))
+        self.assertEqual(sorted({int(row[0]) for row in rows}), [4, 6])
+
+        bare = self.container("bare", written=(0, 1))
+        result, rows = self.profile(bare)
+        self.assertEqual(result["frames"], 5)  # read as it is, and said so
+        self.assertEqual((result["frames_committed"], result["frames_total"], result["frames_complete"]), (None, 5, None))
+        self.assertEqual([item["code"] for item in result["warnings"]], ["raw_pack_completeness_unknown"])
+        self.assertEqual([item["code"] for item in summarize_fullfield_run(bare)["warnings"]],
+                         ["raw_pack_completeness_unknown"])
+
+    def test_a_measured_zero_displacement_still_counts(self) -> None:
+        directory = self.container("still", written=(0, 1, 2, 3, 4))
+        write_pack_ledger(directory, [0, 1, 2, 3, 4], self.NUMBERS)
+        result = extract_profile(directory, line_ys=(20, 20), cal=0.1)
+        self.assertEqual((result["frames"], result["rows"], result["slip_max_um"]), (5, 20, 0.0))
+        self.assertEqual((result["frames_complete"], result["warnings"]), (True, []))
 
 
 if __name__ == "__main__":

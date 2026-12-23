@@ -41,6 +41,7 @@ try:
 except ImportError:
     fasticgn_io = None  # type: ignore[assignment]
 import sync_agent_docs
+from test_fasticgn_package import write_pack_ledger, write_synthetic_ocraw
 
 _REQUIRES_NUMPY_PIL = unittest.skipIf(
     np is None or Image is None or fasticgn_io is None,
@@ -163,6 +164,45 @@ class FrameStatsTests(unittest.TestCase):
         )
         self.assertEqual(failed["verdict"], "fail")
         self.assertEqual(failed["global"]["events_failed"], 1)
+
+
+@_REQUIRES_NUMPY_PIL
+class RawPackStatsTests(unittest.TestCase):
+    """Review 2026-12-22 R03: statistics of a frames.ocraw that was not written to the end."""
+
+    def container(self, directory: Path, written: int) -> None:
+        directory.mkdir()
+        frames = []
+        for index in range(3):
+            frame = np.zeros(4, dtype=fasticgn_io.RAW_PACK_FRAME_DTYPE)
+            if index < written:
+                frame["zncc"] = [0.9, 0.8, 0.7, -4.0]
+            frames.append(frame)
+        write_synthetic_ocraw(directory, schema=0, xs=np.array([8, 9, 8, 9]), ys=np.array([10, 10, 20, 20]),
+                              frames=frames)
+        write_pack_ledger(directory, list(range(written)), [2, 3, 4])
+
+    def test_only_committed_frames_enter_the_statistics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            whole, killed, nothing = (Path(tmp) / name for name in ("whole", "killed", "nothing"))
+            self.container(whole, 3)
+            self.container(killed, 1)
+            self.container(nothing, 0)
+            stats = {path.name: pipeline.collect_frame_stats(path, "raw-pack") for path in (whole, killed, nothing)}
+        old = ("poi_per_frame", "poi_per_frame_min", "poi_per_frame_max", "valid_ratio", "zncc_median",
+               "frame_read_errors")
+        self.assertEqual([stats["whole"][key] for key in ("frames", *old)][:5], [3, 4, 4, 4, 0.75])
+        self.assertEqual(stats["killed"]["frames"], 1)
+        self.assertEqual([stats["killed"][key] for key in old], [stats["whole"][key] for key in old])
+        self.assertAlmostEqual(stats["killed"]["zncc_median"], 0.8, places=6)
+
+        def codes(name: str) -> list[str]:
+            return [pipeline.warning_code(text) for text in pipeline.event_warnings(stats[name], "16", None)]
+
+        self.assertNotIn("raw_pack_incomplete", codes("whole"))
+        self.assertIn("raw_pack_incomplete", codes("killed"))
+        self.assertEqual((stats["nothing"]["frames"], stats["nothing"]["valid_ratio"]), (0, None))
+        self.assertIn("frame_stats_unavailable", codes("nothing"))
 
 
 class PathResolutionTests(unittest.TestCase):
@@ -318,6 +358,68 @@ class CodAggregationTests(unittest.TestCase):
         # The naive difference would be 1.0 - 0.5 = 0.5 px = 500 um.
         self.assertAlmostEqual(float(cod_um[0, 0]), 1500.0)
 
+    def test_columns_are_read_by_header_name(self) -> None:
+        """Review 2026-12-22 R01: a second-order CSV has 15 columns in another order. Read by position,
+        its uy stood in for zncc (a negative gradient made the row invalid) and its uxx for uy."""
+        rows = []
+        for x in (10, 11, 12):
+            for y, u, uy, zncc in ((10, 1.0 + 0.01 * x, -0.1, 0.99), (20, 0.5, 0.2, 0.95)):
+                rows.append({
+                    "x": x, "y": y, "u": u, "uy": uy, "zncc": -4.0 if (x, y) == (12, 20) else zncc,
+                    "v": 0.3, "ux": 0.01, "vx": 0.02, "vy": 0.03, "sigma_u": 0.03, "sigma_v": 0.05,
+                    "sigma_uy": 0.002, "cov_u_uy": 2e-5,
+                    "uxx": 7.0, "uxy": 8.0, "uyy": 9.0, "vxx": 7.5, "vxy": 8.5, "vyy": 9.5,
+                })
+        layouts = {
+            "first-order": "x,y,u,v,zncc,uy,vy,ux,vx",
+            "uncertainty": "x,y,u,v,zncc,uy,vy,ux,vx,sigma_u,sigma_v,sigma_uy,cov_u_uy",
+            "second-order": "x,y,u,ux,uy,uxx,uxy,uyy,v,vx,vy,vxx,vxy,vyy,zncc",
+            "uncertainty, other order": "cov_u_uy,sigma_uy,sigma_v,sigma_u,vx,ux,vy,uy,zncc,v,u,y,x",
+        }
+        results = {}
+        for index, (label, header) in enumerate(layouts.items()):
+            directory = self.root / f"layout-{index}"
+            directory.mkdir()
+            path = directory / "frame_000002.csv"
+            path.write_text(header + "\n" + "".join(
+                ",".join(repr(row[name]) for name in header.split(",")) + "\n" for row in rows), encoding="utf-8")
+            for method in ("naive", "fillboundary"):
+                diag: dict = {}
+                cod, x_mm, _, _ = pipeline.aggregate_cod(
+                    directory, 10, 20, 1.0, None, method, diagnostics=diag, collect_stats=True,
+                    include_uncertainty=True)
+                diag["x_mm"] = list(x_mm)
+                self.assertEqual(diag["frame_stats"], pipeline.collect_frame_stats(directory), label)
+                results[label, method] = (cod, diag)
+        # The first-order file is what the columns' positions were written for: used exactly as read.
+        first = self.root / "layout-0" / "frame_000002.csv"
+        np.testing.assert_array_equal(
+            pipeline._load_cod_frame(first, False), np.loadtxt(first, delimiter=",", skiprows=1))
+        for method, expected in (("naive", 1000 * (1.10 - 0.5)),
+                                 ("fillboundary", 1000 * ((1.10 - 0.1 * 5) - (0.5 - 0.2 * 5)))):
+            reference, diag = results["first-order", method]
+            self.assertAlmostEqual(float(reference[0, 0]), expected, places=6)
+            self.assertTrue(np.isnan(reference[0, 2]))
+            for label in layouts:
+                cod, other = results[label, method]
+                np.testing.assert_array_equal(cod, reference, err_msg=f"{label} {method}")
+                self.assertEqual(other["x_mm"], [10.0, 11.0, 12.0], label)
+                self.assertEqual(other["frame_stats"], diag["frame_stats"], label)
+            self.assertEqual((diag["frame_stats"]["valid_ratio"], diag["frame_stats"]["zncc_median"]), (5 / 6, 0.99))
+            sigma = results["uncertainty", method][1]["cod_sigma_um"]
+            self.assertTrue(np.all(np.isfinite(sigma[0, :2])))
+            np.testing.assert_array_equal(results["uncertainty, other order", method][1]["cod_sigma_um"], sigma)
+            self.assertNotIn("cod_sigma_um", results["second-order", method][1])
+
+        # A header that does not name the columns cannot be read: an unreadable frame, not a guess.
+        unnamed = self.root / "unnamed"
+        unnamed.mkdir()
+        (unnamed / "frame_000002.csv").write_text("a,b,c,d,e\n10,10,1.0,0,0.99\n", encoding="utf-8")
+        diag = {}
+        cod, _, _, _ = pipeline.aggregate_cod(unnamed, 10, 20, 1.0, None, "naive", diagnostics=diag)
+        self.assertEqual((cod.shape, diag["unreadable_frames"]), ((1, 0), 1))
+        self.assertEqual(pipeline.collect_frame_stats(unnamed)["frame_read_errors"], 1)
+
     def test_default_method_is_naive(self) -> None:
         # 2026-10-05: the default COD method went back to naive (fillboundary stays selectable).
         self.assertEqual(pipeline.create_parser().get_default("cod_method"), "naive")
@@ -450,6 +552,22 @@ class SaturationBandTests(unittest.TestCase):
         self.assertEqual(skipped, {
             "label": "L1", "y": 30, "band_rows": None, "band_cols": None, "band_fraction": None,
             "subsets": 0, "subsets_with_saturation": None, "subsets_over_10pct": None})
+
+    def test_a_rectangular_subset_has_its_own_radius_on_each_axis(self) -> None:
+        # Review 2026-12-22 R16: 9 x 5, so rx = 4 and ry = 2. POIs sit at x = 6..25 and y = 4..27.
+        band = pipeline.line_band(4, 32, 32, (4, 2), 1, None)
+        self.assertEqual((band["rows"], band["cols"], band["poi_columns"]),
+                         ([2, 6], [2, 29], list(range(6, 26))))
+        self.assertIsNone(pipeline.line_band(3, 32, 32, (4, 2), 1, None))
+        saturated = np.zeros((32, 32), dtype=bool)
+        saturated[8:13, 15] = True  # one full column of the band: 5 of 45 pixels in 9 of 20 subsets
+        line = pipeline.measure_line_band(saturated, "L0", 10, (4, 2), 1, None)
+        self.assertEqual((line["band_rows"], line["band_cols"], line["subsets"]), ([8, 12], [2, 29], 20))
+        self.assertAlmostEqual(line["band_fraction"], 5 / (5 * 28))
+        self.assertEqual((line["subsets_with_saturation"], line["subsets_over_10pct"]), (9 / 20, 9 / 20))
+        # A square subset given either way is the same thing.
+        self.assertEqual(pipeline.measure_line_band(saturated, "L0", 10, (2, 2), 1, None),
+                         pipeline.measure_line_band(saturated, "L0", 10, 2, 1, None))
 
     def test_cod_mode_grades_the_largest_band_and_full_field_the_frame(self) -> None:
         saturated = np.zeros((32, 32), dtype=bool)
@@ -719,6 +837,82 @@ class CsvIoAndRunStatusTests(unittest.TestCase):
         self.assertEqual(status["frames"]["present"], 1)
         self.assertEqual(fasticgn_io.run_status(self.root / "missing")["verdict"], "not_a_run")
 
+    def make_pack_run(self, name: str) -> Path:
+        """A complete three-frame raw-pack run, with the records the binary leaves (contract targets
+        that all name frames.ocraw, one commit line per frame, manifest, complete.json)."""
+        run = self.root / name
+        run.mkdir()
+        frame = np.zeros(4, dtype=fasticgn_io.RAW_PACK_FRAME_DTYPE)
+        frame["zncc"] = 0.9
+        numbers = [2, 3, 4]
+        write_synthetic_ocraw(run, schema=0, xs=np.array([8, 9, 8, 9]), ys=np.array([10, 10, 20, 20]),
+                              frames=[frame] * 3)
+        write_pack_ledger(run, [1, 0, 2], numbers)
+        output_names = [f"frame_{number:06d}.csv" for number in numbers]
+        state = run / fasticgn_io.STATE_DIR_NAME
+        (state / "contract.json").write_text(json.dumps({
+            "schema_version": 1, "git_hash": "abc", "build_date": "now",
+            "targets": [{"file": "frames.ocraw", "output_name": name, "input": {}} for name in output_names],
+            "options": {"format": "raw-pack", "radius": 7, "step": 1, "line_ys": []},
+        }), encoding="utf-8")
+        (state / "complete.json").write_text(json.dumps({
+            "schema_version": 1, "contract_digest": "f" * 32, "durability": "rename", "metadata": {},
+        }), encoding="utf-8")
+        (run / fasticgn_io.RAW_PACK_MANIFEST_NAME).write_text(json.dumps({
+            "format": fasticgn_io.RAW_PACK_FORMAT, "endianness": "little", "schema_id": 0, "record_bytes": 28,
+            "container": "frames.ocraw",
+            "frames": [{"index": i, "output_name": name, "file": "frames.ocraw"}
+                       for i, name in enumerate(output_names)],
+        }), encoding="utf-8")
+        return run
+
+    def test_run_status_checks_the_frames_inside_a_raw_pack_container(self) -> None:
+        """Review 2026-12-22 R12: a container cut in half and one with 1 of 3 frames committed were
+        both reported as complete, 3 of 3 frames present."""
+        run = self.make_pack_run("intact")
+        before = self.snapshot(run)
+        status = fasticgn_io.run_status(run)
+        self.assertEqual(self.snapshot(run), before)
+        self.assertEqual((status["verdict"], status["problems"]), ("complete", []))
+        self.assertEqual((status["frames"]["present"], status["frames"]["expected"]), (3, 3))
+
+        def damaged(name: str, change) -> dict:
+            run = self.make_pack_run(name)
+            change(run / "frames.ocraw", run / fasticgn_io.STATE_DIR_NAME / "pack_commits.jsonl")
+            status = fasticgn_io.run_status(run)
+            self.assertEqual((status["verdict"], status["complete"]), ("incomplete", False), name)
+            return status
+
+        def cut(size: int):
+            return lambda pack, ledger: pack.write_bytes(pack.read_bytes()[:size])
+
+        def keep_lines(count: int, tail: str = ""):
+            return lambda pack, ledger: ledger.write_text(
+                "".join(ledger.read_text().splitlines(True)[:count]) + tail)
+
+        # Header + grid are 8192 bytes and every frame takes one 4096-byte page.
+        status = damaged("half", cut(8192 + 4096 + 50))
+        self.assertEqual(status["frames"]["present"], 1)
+        self.assertEqual(status["frames"]["missing"], ["frame_000003.csv", "frame_000004.csv"])
+        self.assertTrue(any("truncated" in text for text in status["problems"]), status["problems"])
+        self.assertEqual(damaged("header-only", cut(4096))["frames"]["present"], 0)
+        self.assertEqual(damaged("last-page-cut", cut(8192 + 2 * 4096 + 200))["frames"]["present"], 3)
+
+        for name, change in (("one-commit", keep_lines(1)), ("half-a-line", keep_lines(1, '{"algorithm":"xxh3'))):
+            with self.subTest(ledger=name):
+                status = damaged(name, change)
+                self.assertEqual(status["frames"]["present"], 1)
+                self.assertEqual(status["frames"]["without_intent"], ["frame_000002.csv", "frame_000004.csv"])
+                self.assertTrue(any("2 of 3 raw-pack frame(s) without a commit record" in text
+                                    for text in status["problems"]), status["problems"])
+        status = damaged("no-ledger", lambda pack, ledger: ledger.unlink())
+        self.assertTrue(any("pack_commits.jsonl is missing" in text for text in status["problems"]))
+        status = damaged("other-container", lambda pack, ledger: ledger.write_text(
+            ledger.read_text().replace('"offset": 8192', '"offset": 4096')))
+        self.assertEqual(status["frames"]["size_mismatch"], ["frame_000002.csv"])
+        status = damaged("no-container", lambda pack, ledger: pack.unlink())
+        self.assertEqual(status["frames"]["present"], 0)
+
     def test_run_status_knows_the_binary_diagnostics_directory(self) -> None:
         """Review 2026-10-04 R7: --diagnostics writes diagnostics/ itself; not a foreign entry."""
         run = self.make_run(raw=False)
@@ -747,6 +941,32 @@ class CsvIoAndRunStatusTests(unittest.TestCase):
         self.assertEqual(status["verdict"], "incomplete")
         self.assertEqual(status["diagnostics"]["missing"], ["frame_000003.diagnostics.csv"])
         self.assertEqual(status["diagnostics"]["unexpected_entries"], ["stray.txt"])
+
+    def test_run_status_finds_the_diagnostics_of_a_raw_pack_run(self) -> None:
+        """Review 2026-12-22: it looked for frames.diagnostics.csv, after the container, so a
+        complete run was reported as incomplete."""
+        run = self.make_pack_run("diagnostics")
+        state = run / fasticgn_io.STATE_DIR_NAME
+        contract = json.loads((state / "contract.json").read_text(encoding="utf-8"))
+        contract["options"].update({"diagnostics": True, "diagnostics_dir": "default"})
+        (state / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+        diagnostics = run / "diagnostics"
+        diagnostics.mkdir()
+        names = [f"frame_{number:06d}.diagnostics.csv" for number in (2, 3, 4)]
+        for index, name in enumerate(names):
+            payload = b"x,y,iterations\n1,2,3\n"
+            (diagnostics / name).write_bytes(payload)
+            (state / f"{index + 10:032x}.json").write_text(json.dumps({
+                "schema_version": 1, "key": f"diagnostics/{name}", "rows": 1, "bytes": len(payload),
+            }), encoding="utf-8")
+        (diagnostics / fasticgn_io.DIAGNOSTICS_MANIFEST_NAME).write_text("{}", encoding="utf-8")
+        status = fasticgn_io.run_status(run)
+        self.assertEqual((status["verdict"], status["problems"]), ("complete", []))
+        self.assertEqual((status["diagnostics"]["expected"], status["diagnostics"]["present"]), (3, 3))
+
+        (diagnostics / names[1]).unlink()
+        status = fasticgn_io.run_status(run)
+        self.assertEqual((status["verdict"], status["diagnostics"]["missing"]), ("incomplete", [names[1]]))
 
 
 @_REQUIRES_NUMPY_PIL
@@ -2347,6 +2567,156 @@ class FakeBinaryIntegrationTests(unittest.TestCase):
         self.assertIn("targets changed/reordered", stdout)
         code, stdout, _ = self.run_main(args + ["--dry-run"])  # the same list resumes
         self.assertEqual(code, 0, stdout)
+
+    def test_dry_run_compares_raw_pack_targets_by_frame(self) -> None:
+        """Review 2026-12-22 R15: every raw-pack target names the file frames.ocraw, so the identical
+        rerun was predicted as reject_targets_changed and --strict refused to resume it."""
+        event = self.make_event(self.root, "pack-event", frames=4)  # targets 2, 3, 4
+        files = {"csv": "frame_{:06d}.csv", "raw": "frame_{:06d}.bin", "raw-pack": "frames.ocraw"}
+
+        def predict(recorded_format: str, numbers: list[int], *options: str, cod: bool = False) -> str:
+            output = Path(tempfile.mkdtemp(dir=self.root))
+            state = output / (f"_frames_{event.name}" if cod else event.name) / ".opencorr-state"
+            state.mkdir(parents=True)
+            (state / "contract.json").write_text(json.dumps({"targets": [
+                {"file": files[recorded_format].format(number), "output_name": f"frame_{number:06d}.csv", "input": {}}
+                for number in numbers
+            ]}), encoding="utf-8")
+            args = self.base_args(event, output) if cod else [
+                "--image-dir", str(event), "--output-dir", str(output), "--subset", "5",
+                "--gpu-bin", str(self.fake_bin),
+            ]
+            code, stdout, _ = self.run_main([*args, *options, "--dry-run", "--strict"])
+            plan = json.loads(stdout, parse_constant=reject_json_constant)
+            expectation = plan["events"][0]["output_state"]["binary_expectation"]
+            self.assertEqual(plan["events"][0]["output_state"]["ledger_targets"], len(numbers))
+            self.assertEqual(code, 0 if expectation == "resume_if_unchanged" else 2, plan["errors"])
+            return expectation
+
+        pack = ("--output-format", "raw-pack")
+        for label, got in {
+            "raw-pack rerun": predict("raw-pack", [2, 3, 4], *pack),
+            "raw-pack with a frame appended": predict("raw-pack", [2, 3], *pack),
+            "raw rerun": predict("raw", [2, 3, 4], "--output-format", "raw"),
+            "csv rerun": predict("csv", [2, 3, 4]),
+            "COD on raw-pack frames": predict("raw-pack", [2, 3, 4], "--raw-format", "raw-pack", cod=True),
+            "COD on raw frames": predict("raw", [2, 3, 4], "--raw-format", "raw", cod=True),
+        }.items():
+            self.assertEqual(got, "resume_if_unchanged", label)
+        for label, got in {
+            "shortened": predict("raw-pack", [2, 3, 4], *pack, "--max-frames", "2"),
+            "another frame": predict("raw-pack", [2, 3, 5], *pack),
+            "reordered": predict("raw-pack", [3, 2, 4], *pack),
+            "csv to raw-pack": predict("csv", [2, 3, 4], *pack),
+            "raw-pack to csv": predict("raw-pack", [2, 3, 4]),
+            "raw-pack to raw": predict("raw-pack", [2, 3, 4], "--output-format", "raw"),
+        }.items():
+            self.assertEqual(got, "reject_targets_changed", label)
+
+    def test_dry_run_uses_the_margin_of_each_axis_of_a_rectangular_subset(self) -> None:
+        """Review 2026-12-22 R16: --subset 31x11 --line-y 10,26 was refused with the margin of its
+        horizontal radius (17 px), although the binary only keeps lines 5 + 2 px from the edge."""
+        event = self.make_event(self.root, "rect-event", pixels=np.full((37, 64), 200, dtype=np.uint8))
+        base = ["--image-dir", str(event), "--output-dir", str(self.root / "unused"),
+                "--gpu-bin", str(self.fake_bin), "--dry-run", "--strict"]
+
+        def plan(*options: str) -> tuple[int, dict]:
+            code, stdout, _ = self.run_main([*base, *options])
+            return code, json.loads(stdout, parse_constant=reject_json_constant)
+
+        code, accepted = plan("--subset", "31x11", "--line-y", "10,26", "--cal", "1")
+        self.assertEqual((code, accepted["errors"]), (0, []))
+        lines = accepted["events"][0]["input_saturation"]["lines"]
+        self.assertEqual([line["band_rows"] for line in lines], [[5, 15], [21, 31]])
+        self.assertEqual([(line["band_cols"], line["subsets"]) for line in lines], [([2, 61], 30)] * 2)
+        self.assertEqual(accepted["events"][0]["geometry"]["subset_radius"], 15)  # as before: the larger one
+        for subset, line_y, expected in (
+            ("31x11", "6,26", ["L0=6 violates binary margin 7 for subset radius 5"]),
+            ("31x11", "10,30", ["L1=30 violates binary margin 7 for subset radius 5"]),
+            ("11x31", "10,26", ["L0=10 violates binary margin 17 for subset radius 15",
+                                "L1=26 violates binary margin 17 for subset radius 15"]),
+            ("31", "10,18", ["L0=10 violates binary margin 17 for subset radius 15"]),
+        ):
+            with self.subTest(subset=subset, line_y=line_y):
+                code, refused = plan("--subset", subset, "--line-y", line_y, "--cal", "1")
+                self.assertEqual(code, 2)
+                self.assertEqual([e["message"] for e in refused["errors"]], expected)
+
+        # Full field: 30 POI columns and 23 rows for 31x11, and the other way round it does not fit.
+        code, full = plan("--subset", "31x11")
+        self.assertEqual((code, full["errors"]), (0, []))
+        self.assertEqual(full["estimates"]["frame_rows"], 2 * 30 * 23)
+        tall = self.make_event(self.root, "tall-event", pixels=np.full((64, 34), 200, dtype=np.uint8))
+        code, refused = plan("--subset", "31x11", "--image-dir", str(tall))
+        self.assertEqual([e["code"] for e in refused["errors"]], ["image_too_narrow_for_subset"])
+        self.assertEqual(plan("--subset", "11x31", "--image-dir", str(tall))[0], 0)
+
+    def test_option_combinations_the_binary_refuses_are_dry_run_errors(self) -> None:
+        """R16: the dry-run called these valid; the binary exits 2 (validateM4Options)."""
+        event = self.make_event(self.root, "combination-event")
+        full_field = ["--image-dir", str(event), "--subset", "5", "--gpu-bin", str(self.fake_bin)]
+        cod = [*full_field, "--line-y", "10,20", "--cal", "1"]
+        code_name = "unsupported_option_combination"
+
+        def dry_run(args: list[str]) -> tuple[int, list[str]]:
+            code, stdout, _ = self.run_main([*args, "--output-dir", str(self.root / "unused"), "--dry-run"])
+            return code, [e["code"] for e in json.loads(stdout, parse_constant=reject_json_constant)["errors"]]
+
+        for args in (
+            [*full_field, "--uncertainty", "--shape-order", "2"],
+            [*full_field, "--uncertainty", "--output-format", "raw"],
+            [*full_field, "--shape-order", "2", "--output-format", "raw"],
+            [*cod, "--uncertainty", "--raw-format", "raw"],
+            [*cod, "--shape-order", "2", "--raw-format", "raw"],
+        ):
+            with self.subTest(args=args[6:]):
+                self.assertEqual(dry_run(args), (2, [code_name]))
+        for args in (
+            [*full_field, "--uncertainty"], [*full_field, "--shape-order", "2"],
+            [*full_field, "--uncertainty", "--output-format", "raw-pack"],
+            [*full_field, "--shape-order", "2", "--raw-format", "raw-pack"],
+            [*cod, "--uncertainty", "--raw-format", "raw-pack"],
+        ):
+            with self.subTest(args=args[6:]):
+                self.assertEqual(dry_run(args), (0, []))
+
+        # Default mode never enforced this itself: it still starts the binary, whose verdict counts.
+        refused = [*full_field, "--uncertainty", "--shape-order", "2"]
+        self.assertNotIn(code_name, pipeline.LEGACY_ENFORCED_CODES)
+        summary_path = self.root / "combination.json"
+        code, _, stderr = self.run_main(
+            [*refused, "--output-dir", str(self.root / "default"), "--json-summary", str(summary_path)])
+        self.assertEqual(code, 0, stderr)  # the fake binary accepts it
+        self.assertTrue(any(text.startswith(f"argument_warning: {code_name}")
+                            for text in self.read_summary(summary_path)["warnings"]))
+        self.assertEqual(self.run_main([*refused, "--output-dir", str(self.root / "strict"), "--strict"])[0], 2)
+        self.assertFalse((self.root / "strict").exists())
+
+    def test_the_effective_frame_format_is_planned_and_reported(self) -> None:
+        """R15: --raw-format decides the frames' format; raw-pack is estimated as binary, not as CSV."""
+        event = self.make_event(self.root, "format-event")
+        full_field = ["--image-dir", str(event), "--subset", "5", "--gpu-bin", str(self.fake_bin)]
+
+        def estimates(*options: str) -> dict:
+            code, stdout, _ = self.run_main(
+                [*full_field, "--output-dir", str(self.root / "unused"), *options, "--dry-run"])
+            self.assertEqual(code, 0, stdout)
+            return json.loads(stdout, parse_constant=reject_json_constant)["estimates"]
+
+        raw = estimates("--output-format", "raw")
+        self.assertIn("full_field_raw", raw["basis"])
+        self.assertIn("full_field_csv", estimates()["basis"])
+        for options in (("--output-format", "raw-pack"), ("--raw-format", "raw-pack"), ("--raw-format", "raw")):
+            self.assertEqual(estimates(*options), raw, options)
+
+        summary_path = self.root / "format-summary.json"
+        for options, expected in ((("--raw-format", "raw-pack"), "raw-pack"), ((), "csv")):
+            output = self.root / f"format-{expected}"
+            code, stdout, stderr = self.run_main(
+                [*full_field, "--output-dir", str(output), *options, "--json-summary", str(summary_path)])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn(f"--output-format {expected}", stdout)
+            self.assertEqual(self.read_summary(summary_path)["events"][0]["output_format"], expected)
 
 
     # ── 2026-10-05: --events and --event-interface-y (campaign only) ──

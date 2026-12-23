@@ -217,6 +217,17 @@ fire on every remaining frame, each time adding a full-frame FFTCC + IC-GN to
 the skip attempt. `[FALLBACK]` on stderr, `fallback_used` per frame and
 `Frames with fallback FFTCC` at the end of the run show it.
 
+**Second order.** A `--shape-order 2` sequence has the whole-frame fallback but no
+POI-level repair. After the first target a POI starts from its previous
+deformation where the previous frame was good (finite `zncc >= 0.8`) and from
+FFTCC everywhere else, `-3` included. A POI that fails while the frame stays
+below the threshold is therefore lost on that frame and gets a new FFTCC guess on
+the next one. The manifest records `poi_fallback` and `temporal_extrapolation` as
+`false`, and the binary warns when `--temporal-extrapolation` or
+`--poi-fallback-backoff` is given. Builds before 2026-12-22 passed every
+deformation on, valid or not, and never ran the fallback, so a region lost once
+stayed lost; their second-order manifests say `poi_fallback: true`.
+
 ### Output cropping: `--output-roi` and `--output-step`
 
 `--output-roi x1,y1,x2,y2` keeps only POIs inside that **inclusive** pixel
@@ -267,8 +278,37 @@ yields `(path, records)` for every `frame_*.csv` or `frame_*.bin` of a directory
 in frame-number order, without a manifest. `fasticgn_io.run_status(dir)` reports,
 without changing anything, whether a multi-frame output directory looks complete
 (ledger targets present with the sizes their commit intents recorded, the raw
-manifest listing exactly them, no interrupted append or crash temporaries); it
+manifest listing exactly them, no interrupted append or crash temporaries; for
+raw-pack, a container as long as its header says and a commit record for every
+target); it
 cannot check content digests and says so in its `not_verified` list.
+
+### Reading `frames.ocraw`
+
+The binary reserves the room of every planned frame when a raw-pack run starts, so
+the header's frame count is the planned number, and a frame that a killed run never
+reached reads as zeros: `zncc = 0` passes `valid_mask`, and the frame looks like a
+measured zero displacement. `fasticgn_io.RawPackReader` therefore reads only
+committed frames:
+
+```python
+with fasticgn_io.RawPackReader("out/frames.ocraw") as reader:
+    for index in reader.select_frames():           # not range(reader.frame_count)
+        records = reader.frame_payload(index)      # u, v, ux, uy, vx, vy, zncc, ...
+        number = reader.frame_numbers[index]       # NNNNNN of the target frame
+    print(reader.commit_report())                  # frames_committed, frames_total, ...
+```
+
+A frame is committed when `.opencorr-state/pack_commits.jsonl` has a readable line for
+it that agrees with the container's layout; without that file, when
+`manifest.opencorr-raw-pack.json` lists it. A bare container with neither is read as it
+is and reported as `frames_complete: null` with the warning
+`raw_pack_completeness_unknown`; an incomplete one is reported as
+`frames_complete: false` with `raw_pack_incomplete`. `select_frames()` raises
+`RawFormatError` when no frame is committed or a requested index is not, and so does
+`frame_payload()` for a frame that is not. `extract_profile`, the full-field summary and
+the pipeline statistics follow the same rule and carry the same fields and warnings.
+Keep `.opencorr-state/` and the manifest with the container when you move it.
 
 ## Raw manifest
 
@@ -303,7 +343,7 @@ replayed or audited without the original command line:
 | `icgn_kernel` | `warp`, `legacy`, or `cpu (ICGN2D1)` in CPU builds |
 | `oob_policy` | which out-of-bounds rule produced these numbers. `geometric-v1` is the rule described under [Out-of-bounds target subsets](#out-of-bounds-target-subsets). Absent in manifests written before 2026-09-17, which predate the rule |
 | `fftcc_backend` | `gpu` (batched cuFFT) or `cpu` (FFTW) |
-| `skip_fftcc`, `poi_fallback`, `temporal_extrapolation` | the seeding, repair and temporal policies actually in force |
+| `skip_fftcc`, `poi_fallback`, `temporal_extrapolation` | the seeding, repair and temporal policies actually in force; the last two are always `false` with `--shape-order 2` |
 | `frame_fallback_policy` | how the skip-FFTCC whole-frame fallback combines its from-scratch pass with the skip attempt. `per-poi-merge-v1` is the per-POI merge described under [Whole-frame fallback](#whole-frame-fallback). Absent in manifests of earlier builds, whose fallback replaced the whole skip attempt |
 | `preload`, `threads`, `decode_threads`, `dual_gpu`, `gpu_device` | host and device scheduling of the run that wrote the manifest. `preload`, `threads`, `decode_threads` and `gpu_device` never change an output byte and are not part of the resume contract, so a resume may run under other values (and then records those) |
 | `durability` | mirrors the top-level value |

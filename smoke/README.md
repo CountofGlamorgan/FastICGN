@@ -67,7 +67,7 @@ that is the tier's gate. The labels are set in one block of `CMakeLists.txt`:
 | Label | Meaning | Tests |
 | --- | --- | --- |
 | `cpu` / `gpu` | runs without a CUDA device / launches a CUDA binary and needs one; every test has exactly one of the two | CPU-only build: all `cpu`. CUDA build: all `gpu` except `parity_unit` and `version_metadata` |
-| `numeric` | compares computed displacements with a known truth | `library_boundaries`, `oob_rejection`, `frame_fallback`, `subpixel_accuracy`, `zero_texture`, `cache_lifecycle` (CUDA), `cpu_sequence_t1`, `cpu_sequence_t4` (CPU-only) |
+| `numeric` | compares computed displacements with a known truth | `library_boundaries`, `oob_rejection`, `frame_fallback`, `subpixel_accuracy`, `zero_texture`, `sequence_loop_parity`, `second_order_sequence`, `cache_lifecycle` (CUDA), `cpu_sequence_t1`, `cpu_sequence_t4` (CPU-only) |
 | `integrity` | output publication, resume and repair; the CLI's own interface | `output_integrity`, `cli_interface` |
 | `unit` | runs no CLI: Python unit tests, the library's host-thread probe | `parity_unit`, `version_metadata`, `registry_threads` (CUDA) |
 
@@ -198,6 +198,41 @@ Checks:
   than taking the from-scratch pass wholesale; a merge that never replaced a
   `-3` reached 0.949. It is `ctest` case `frame_fallback` in every
   tests-enabled preset: about 3 s with CUDA, 10 s CPU-only.
+- `run_sequence_loop_parity.py`: **assertion** gate for the CLI's two sequence
+  loops. A first-order `raw` / `raw-pack` sequence of a CUDA build runs in the
+  device-resident loop; CSV output, `--diagnostics`, `--fftcc cpu` and
+  `--dual-gpu` run in the host loop, and
+  `OPENCORR_DISABLE_DEVICE_SEQUENCE_LOOP=1` forces `raw-pack` into it. Six
+  synthetic sequences (steady; a block that jumps, for the POI-level fallback;
+  half the image that jumps, for the whole-frame fallback; a block that stays
+  black for 50 frames with restored frames in between, with and without the POIs
+  on its edge; two blocks that alternate between black, decorrelated and
+  restored) each run with default flags, `--uncertainty` and
+  `--poi-fallback-backoff`. On a CUDA build the payload bytes and the per-frame
+  QA records of the two loops must be equal. In every build the POI fallback
+  counts under back-off must equal a replay of its rules in Python, and each
+  scenario must trigger the fallback it is named after. `--dual-gpu` (two free
+  devices, not run by ctest) also compares `--dual-gpu --uncertainty` with one
+  device. A pass deletes the `frames.ocraw` files, up to 600 MB, unless
+  `--work-dir` names the evidence directory. It is `ctest` case
+  `sequence_loop_parity` in every tests-enabled preset; a CPU-only build runs the
+  back-off part only (about 9 s).
+- `run_second_order_sequence_gate.py`: **assertion** gate for `--shape-order 2`
+  sequences: which POIs are seeded from the previous frame, which start from
+  FFTCC, and the whole-frame fallback
+  ([`docs/output-format.md`](../docs/output-format.md#whole-frame-fallback)).
+  Same generator as `run_sequence_loop_parity.py`, radius 10, exact truth. A
+  block that is black for three frames must be good again on the first restored
+  frame; a block that jumps by 6 px may be lost on that frame and must be good
+  on the next one; a jump of the whole frame must trigger the fallback and be
+  recovered on the same frame. It also asserts that the manifest records
+  `poi_fallback` and `temporal_extrapolation` as `false`, and that
+  `--temporal-extrapolation` / `--poi-fallback-backoff` warn without changing a
+  byte. With `--reference-binary` it asserts byte-identical payloads for a steady
+  sequence and for `--no-skip-fftcc`. The builds before 2026-12-22 fail five of
+  its six checks. `frames.ocraw` files are handled as in
+  `run_sequence_loop_parity.py`. It is `ctest` case `second_order_sequence` in every
+  tests-enabled preset: about 10 s CPU-only.
 - `run_subpixel_accuracy_gate.py`: **assertion** gate for sub-pixel accuracy
   and for the CLI's numeric defaults, with no lab data. The other synthetic
   checks shift a noise-free image by whole pixels, so ICGN stops after one

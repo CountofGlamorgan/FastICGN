@@ -1558,6 +1558,16 @@ InputDepthAudit auditReferenceDepth(const string& ref_path, const Image2D& ref_i
   return audit;
 }
 
+// Every solver indexes the target with the size of the reference. Checked for each
+// target before the paths split into shape orders and loops (code-review-2026-12-22 R09).
+bool targetSizeMatches(const Image2D& ref_img, const Image2D& tar_img, const string& tar_path)
+{
+  if (ref_img.width == tar_img.width && ref_img.height == tar_img.height) return true;
+  ErrorLine() << "reference and target image sizes must match: reference " << ref_img.width << "x"
+              << ref_img.height << ", " << tar_path << " " << tar_img.width << "x" << tar_img.height;
+  return false;
+}
+
 // Warns about the first target whose stored depth differs from the reference
 // and counts the rest; reportTargetDepthTotal() gives the total.
 void auditTargetDepth(InputDepthAudit& audit, const string& label, const string& tar_path,
@@ -2902,7 +2912,7 @@ void printUsage(ostream& out, bool with_defaults)
   out << "  --subset-size S|WxH           odd subset SIZE in pixels (square or WxH), instead of the positional radius [unset]" << endl;
   out << "  --subset-radius R|Rx,Ry       subset RADIUS in pixels (square or Rx,Ry), instead of the positional radius [unset]" << endl;
   out << "  --interp auto|lut|onthefly    cubic B-spline target interpolation mode [auto]" << endl;
-  out << "  --uncertainty                 compute per-POI Cramér-Rao displacement uncertainty (order 1 only) [off]" << endl;
+  out << "  --uncertainty                 compute per-POI Cramér-Rao displacement uncertainty (order 1 only, CUDA builds only) [off]" << endl;
   out << "  --shape-order 1|2             ICGN shape function order (1 = affine, 2 = quadratic) [1]" << endl;
   out << "  --gpu-device N                CUDA device for FFTCC and ICGN [" << defaults.gpu_device << "]" << endl;
   out << "  --dual-gpu                    split the ICGN POIs across CUDA devices 0 and 1 [" << onOff(defaults.dual_gpu) << "]" << endl;
@@ -2934,9 +2944,9 @@ void printUsage(ostream& out, bool with_defaults)
   out << "  --quiet                       no per-frame progress lines on stderr [" << onOff(defaults.quiet) << "]" << endl;
   out << "Multi-frame only (accepted and ignored in single-frame mode):" << endl;
   out << "  --skip-fftcc | --no-skip-fftcc    seed each frame after the first from the previous one [" << onOff(defaults.skip_fftcc) << "]" << endl;
-  out << "  --poi-fallback | --no-poi-fallback  re-seed failed POIs one by one [" << onOff(defaults.poi_fallback) << "]" << endl;
-  out << "  --poi-fallback-backoff | --no-poi-fallback-backoff  3-frame grace + 4/8/16 exponential backoff [" << onOff(defaults.poi_fallback_backoff) << "]" << endl;
-  out << "  --temporal-extrapolation | --no-temporal-extrapolation  two-frame displacement extrapolation seed ["
+  out << "  --poi-fallback | --no-poi-fallback  re-seed failed POIs one by one (order 1 only) [" << onOff(defaults.poi_fallback) << "]" << endl;
+  out << "  --poi-fallback-backoff | --no-poi-fallback-backoff  3-frame grace + 4/8/16 exponential backoff (order 1 only) [" << onOff(defaults.poi_fallback_backoff) << "]" << endl;
+  out << "  --temporal-extrapolation | --no-temporal-extrapolation  two-frame displacement extrapolation seed (order 1 only) ["
       << onOff(defaults.temporal_extrapolation) << "]" << endl;
   out << "  --preload | --no-preload      decode the next target image in the background [" << onOff(defaults.preload_enabled) << "]" << endl;
   out << "  --decode-threads N            image decode workers [" << defaults.decode_threads << "]" << endl;
@@ -3262,6 +3272,13 @@ bool isDomainParseError(const string& error)
 
 bool validateM4Options(const CliOptions& options, string& error)
 {
+#if !(defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1))
+  if (options.uncertainty_enabled)
+  {
+    error = "--uncertainty requires a CUDA build; the CPU solver does not compute it";
+    return false;
+  }
+#endif
   if (options.uncertainty_enabled && options.shape_order != 1)
   {
     error = "--uncertainty is only supported for first-order DIC (--shape-order 1)";
@@ -3456,9 +3473,12 @@ void writeEngineMetadata(ostringstream& out, const CliOptions& options,
   out << indent << "  \"oob_policy\": \"geometric-v1\",\n";
   out << indent << "  \"fftcc_backend\": \"" << fftccBackendName(options.fftcc_backend) << "\",\n";
   out << indent << "  \"skip_fftcc\": " << (options.skip_fftcc ? "true" : "false") << ",\n";
-  out << indent << "  \"poi_fallback\": " << (options.poi_fallback ? "true" : "false") << ",\n";
+  // Second-order frames have neither; record what ran, not what was asked for.
+  const bool first_order = options.shape_order == 1;
+  out << indent << "  \"poi_fallback\": "
+      << (options.poi_fallback && first_order ? "true" : "false") << ",\n";
   out << indent << "  \"temporal_extrapolation\": "
-      << (options.temporal_extrapolation ? "true" : "false") << ",\n";
+      << (options.temporal_extrapolation && first_order ? "true" : "false") << ",\n";
   // Numerical-semantics marker for the skip-FFTCC path's whole-frame fallback,
   // versioned like oob_policy. "per-poi-merge-v1": the from-scratch pass and
   // the skip attempt are merged per POI by shouldTakeFrameFallbackResult();
@@ -4031,6 +4051,24 @@ private:
 #endif
 };
 
+// The uncertainties of icgn's latest solve, one quad per POI of the queue it
+// solved. The next compute() on the same instance overwrites them.
+vector<UncertaintyQuad> latestUncertainties(const ICGN2D1CudaMvp& icgn, size_t poi_count)
+{
+  const float qnan = numeric_limits<float>::quiet_NaN();
+  vector<UncertaintyQuad> quads(poi_count, UncertaintyQuad{qnan, qnan, qnan, qnan});
+#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
+  const auto& latest = icgn.lastUncertainties();
+  for (size_t i = 0; i < min(latest.size(), poi_count); ++i)
+  {
+    quads[i] = {latest[i].sigma_u, latest[i].sigma_v, latest[i].sigma_uy, latest[i].cov_u_uy};
+  }
+#else
+  (void)icgn;
+#endif
+  return quads;
+}
+
 size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
                            const vector<size_t>& fallback_indices,
                            FftccEngine& fftcc, ICGN2D1CudaMvp& main_icgn,
@@ -4038,7 +4076,8 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
                            vector<POI2D>& poi_queue,
                            double& fftcc_time, double& icgn_time,
                            FrameProcessStats& stats,
-                           ProcessFrameScratch* scratch = nullptr)
+                           ProcessFrameScratch* scratch = nullptr,
+                           vector<UncertaintyQuad>* uncertainties = nullptr)
 {
   if (fallback_indices.empty())
   {
@@ -4084,6 +4123,8 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
   icgn_time += icgn_elapsed;
   stats.poi_fallback_timing.compute_calls += 1;
   stats.poi_fallback_timing.compute_sec += icgn_elapsed;
+  const vector<UncertaintyQuad> repaired_uncertainties =
+      uncertainties != nullptr ? latestUncertainties(icgn, n_fb) : vector<UncertaintyQuad>{};
 
   size_t recovered = 0;
   for (size_t i = 0; i < fallback_indices.size(); ++i)
@@ -4127,6 +4168,10 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
       bool recovered_this_poi =
           !isBadPoiForFallback(fallback_queue[i], kSkipFftccZnccThreshold);
       poi_queue[index] = fallback_queue[i];
+      if (uncertainties != nullptr)
+      {
+        (*uncertainties)[index] = repaired_uncertainties[i];
+      }
       if (recovered_this_poi)
       {
         ++recovered;
@@ -4147,6 +4192,8 @@ size_t runPoiLevelFallback(const vector<POI2D>& poi_template,
   return recovered;
 }
 
+// uncertainties, when given, receives one quad per POI from the solve whose
+// result the POI keeps (code-review-2026-12-22 R02): main, from-scratch or repair.
 bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_template,
                   FftccEngine& fftcc, ICGN2D1CudaMvp& icgn, vector<POI2D>& poi_queue,
                   double& fftcc_time, double& icgn_time,
@@ -4160,7 +4207,8 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
                   float fallback_bad_ratio_threshold = numeric_limits<float>::infinity(),
                   FrameProcessStats* stats = nullptr,
                   ProcessFrameScratch* scratch = nullptr,
-                  bool enable_poi_fallback_backoff = false)
+                  bool enable_poi_fallback_backoff = false,
+                  vector<UncertaintyQuad>* uncertainties = nullptr)
 {
   FrameProcessStats local_stats;
   if (!fftcc.hasPreparedReference(ref_img) || !icgn.hasPreparedReference(ref_img))
@@ -4278,6 +4326,10 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
       }
       icgn_time += omp_get_wtime() - icgn_start;
     }
+    if (uncertainties != nullptr)
+    {
+      *uncertainties = latestUncertainties(icgn, poi_queue.size());
+    }
 
     vector<size_t> local_fallback_indices;
     vector<size_t>& fallback_indices =
@@ -4321,6 +4373,9 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
 
       fftcc_time += fftcc_end - fftcc_start;
       icgn_time += fallback_icgn_end - fallback_icgn_start;
+      const vector<UncertaintyQuad> scratch_uncertainties =
+          uncertainties != nullptr ? latestUncertainties(icgn, poi_queue.size())
+                                   : vector<UncertaintyQuad>{};
 
       // Per POI the skip attempt stays unless shouldTakeFrameFallbackResult()
       // prefers the from-scratch result. Each index is written once from its
@@ -4334,6 +4389,10 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
         {
           poi_queue[idx] = skip_results[idx];
         }
+        else if (uncertainties != nullptr)
+        {
+          (*uncertainties)[idx] = scratch_uncertainties[idx];
+        }
       }
 
       if (enable_poi_fallback_backoff && scratch != nullptr)
@@ -4345,17 +4404,15 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
                                                     local_stats.qa_counts);
       local_stats.bad_ratio = computeBadZnccRatioFromCount(post_fallback_bad, poi_queue);
     }
-    // review-2026-09-16 F1: with no candidates runPoiLevelFallback returns 0
-    // without touching poi_queue, so bad_ratio would be reassigned the value it
-    // already holds. Skipping the branch leaves CSV/raw output identical while
-    // dropping one adoptPreparedTar per candidate-free frame; in CPU-only builds
-    // that call rebuilds the repair instance's whole B-spline table.
-    else if (enable_poi_fallback && !fallback_indices.empty())
+    else if (enable_poi_fallback)
     {
       vector<size_t> active_fallback_indices;
       const vector<size_t>* submitted_indices = &fallback_indices;
       if (enable_poi_fallback_backoff && scratch != nullptr)
       {
+        // Same rules as scanAndCountFailedKernel in src/device_sequence_loop.cu:
+        // a good frame clears a POI's counters, also when no POI is a candidate
+        // on that frame, and only a candidate uses up its cool-down.
         const size_t n_pois = poi_queue.size();
         if (scratch->backoff_fail_streak.size() != n_pois)
         {
@@ -4369,21 +4426,26 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
             scratch->backoff_fail_streak[idx] = 0;
             scratch->backoff_cooldown[idx] = 0;
           }
-          else if (scratch->backoff_cooldown[idx] > 0)
-          {
-            --scratch->backoff_cooldown[idx];
-          }
         }
         active_fallback_indices.reserve(fallback_indices.size());
         for (size_t idx : fallback_indices)
         {
-          if (scratch->backoff_cooldown[idx] == 0)
+          if (scratch->backoff_cooldown[idx] > 0)
+          {
+            --scratch->backoff_cooldown[idx];
+          }
+          else
           {
             active_fallback_indices.push_back(idx);
           }
         }
         submitted_indices = &active_fallback_indices;
       }
+      // review-2026-09-16 F1: with nothing to submit runPoiLevelFallback returns 0
+      // without touching poi_queue, so bad_ratio would be reassigned the value it
+      // already holds. Skipping the block leaves CSV/raw output identical while
+      // dropping one adoptPreparedTar per candidate-free frame; in CPU-only builds
+      // that call rebuilds the repair instance's whole B-spline table.
       if (!submitted_indices->empty())
       {
       ICGN2D1CudaMvp* repair_icgn = poi_fallback_icgn != nullptr ? poi_fallback_icgn : &icgn;
@@ -4397,7 +4459,8 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
       }
       const size_t recovered = runPoiLevelFallback(poi_template, *submitted_indices, fftcc,
                                                    icgn, *repair_icgn, poi_queue, fftcc_time,
-                                                   icgn_time, local_stats, scratch);
+                                                   icgn_time, local_stats, scratch,
+                                                   uncertainties);
       if (recovered > bad_count)
       {
         ErrorLine() << "POI fallback recovered count exceeds initial bad count";
@@ -4414,14 +4477,12 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
           }
           else
           {
-            uint16_t streak = scratch->backoff_fail_streak[idx];
-            if (streak < 16) ++streak;
+            // As in mergePoiFallbackDeviceKernel: from the third failed retry on,
+            // the next one comes 4, 8, then 16 candidate frames later.
+            const uint16_t streak = static_cast<uint16_t>(scratch->backoff_fail_streak[idx] + 1U);
             scratch->backoff_fail_streak[idx] = streak;
-            if (streak >= 3)
-            {
-              const uint32_t shift = min<uint32_t>(static_cast<uint32_t>(streak - 3), 2U);
-              scratch->backoff_cooldown[idx] = static_cast<uint16_t>(4U << shift);
-            }
+            const uint32_t gap = streak < 3U ? 1U : 4U << min<uint32_t>(streak - 3U, 2U);
+            scratch->backoff_cooldown[idx] = static_cast<uint16_t>(gap - 1U);
           }
         }
       }
@@ -4450,6 +4511,10 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
 
     fftcc_time = fftcc_end - fftcc_start;
     icgn_time = icgn_end - icgn_start;
+    if (uncertainties != nullptr)
+    {
+      *uncertainties = latestUncertainties(icgn, poi_queue.size());
+    }
 
     const size_t bad_count = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold,
                                           local_stats.qa_counts);
@@ -4464,6 +4529,90 @@ bool processFrame(Image2D& ref_img, Image2D& tar_img, const vector<POI2D>& poi_t
     *stats = local_stats;
   }
   return true;
+}
+
+// One frame of a second-order sequence (code-review-2026-12-22 R05). With
+// prev_results a POI starts from its previous deformation where that frame solved
+// it (finite zncc >= 0.8) and from FFTCC everywhere else. If the bad ratio still
+// exceeds the threshold, the whole frame is redone from FFTCC and merged POI by
+// POI, like a first-order one. There is no POI-level retry within a frame: a POI
+// that fails below the threshold loses this frame and starts from FFTCC on the
+// next one. icgn holds the prepared reference and target.
+template <typename Icgn2D2>
+void processSecondOrderFrame(Image2D& tar_img, const vector<POI2D>& poi_template,
+                             FftccEngine& fftcc, Icgn2D2& icgn, vector<POI2D>& poi_queue,
+                             const vector<POI2D>* prev_results,
+                             float fallback_bad_ratio_threshold,
+                             double& fftcc_time, double& icgn_time, FrameProcessStats& stats)
+{
+  const auto solve = [&] {
+    const double start = omp_get_wtime();
+    icgn.compute(poi_queue);
+    icgn_time += omp_get_wtime() - start;
+    const size_t bad_count = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold, stats.qa_counts);
+    stats.bad_ratio = computeBadZnccRatioFromCount(bad_count, poi_queue);
+  };
+  const auto solveFromScratch = [&] {
+    const double start = omp_get_wtime();
+    poi_queue = poi_template;
+    fftcc.prepareTar();
+    fftcc.compute(poi_queue);
+    fftcc_time += omp_get_wtime() - start;
+    solve();
+  };
+
+  fftcc.setTarImage(tar_img);
+  if (prev_results == nullptr)
+  {
+    solveFromScratch();
+  }
+  else
+  {
+    poi_queue = poi_template;
+    vector<size_t> unseeded;
+    for (size_t i = 0; i < poi_queue.size(); ++i)
+    {
+      const POI2D& previous = (*prev_results)[i];
+      if (isfinite(previous.result.zncc) && previous.result.zncc >= kSkipFftccZnccThreshold)
+      {
+        poi_queue[i].deformation = previous.deformation;
+      }
+      else
+      {
+        unseeded.push_back(i);
+      }
+    }
+    if (!unseeded.empty())
+    {
+      const double start = omp_get_wtime();
+      vector<POI2D> seeds;
+      seeds.reserve(unseeded.size());
+      for (size_t index : unseeded) seeds.push_back(poi_template[index]);
+      fftcc.prepareTar();
+      fftcc.compute(seeds, unseeded);
+      for (size_t k = 0; k < unseeded.size(); ++k) poi_queue[unseeded[k]] = seeds[k];
+      fftcc_time += omp_get_wtime() - start;
+    }
+    solve();
+  }
+  stats.pre_repair_bad_ratio = stats.bad_ratio;
+  stats.frame_fallback_trigger_bad_ratio = stats.bad_ratio;
+
+  if (prev_results != nullptr && stats.bad_ratio > fallback_bad_ratio_threshold)
+  {
+    const vector<POI2D> skip_results = poi_queue;
+    solveFromScratch();
+    for (size_t i = 0; i < poi_queue.size(); ++i)
+    {
+      if (!shouldTakeFrameFallbackResult(skip_results[i], poi_queue[i]))
+      {
+        poi_queue[i] = skip_results[i];
+      }
+    }
+    const size_t bad_count = scanBadAndQa(poi_queue, kSkipFftccZnccThreshold, stats.qa_counts);
+    stats.bad_ratio = computeBadZnccRatioFromCount(bad_count, poi_queue);
+    stats.frame_fallback_used = true;
+  }
 }
 
 bool parseCommonOption(const vector<string>& args, size_t& i, CliOptions& options, string& error)
@@ -5017,6 +5166,7 @@ int runSingleFrame(const vector<string>& args)
   }
   Image2D ref_img = loadConfiguredImage(ref_path, options.input_options);
   Image2D tar_img = loadConfiguredImage(tar_path, options.input_options);
+  if (!targetSizeMatches(ref_img, tar_img, tar_path)) return 1;
   InputDepthAudit input_audit = auditReferenceDepth(ref_path, ref_img, options);
   auditTargetDepth(input_audit, fs::path(tar_path).filename().string(), tar_path, tar_img.load_info);
   opencorr_domain::DomainBuildResult domain_result;
@@ -5125,29 +5275,19 @@ int runSingleFrame(const vector<string>& args)
 #endif
     icgn.setImages(ref_img, tar_img);
     icgn.prepareRef(poi_template);
+    shared_ptr<vector<UncertaintyQuad>> uncertainties;
+    if (options.uncertainty_enabled) uncertainties = make_shared<vector<UncertaintyQuad>>();
     if (!processFrame(ref_img, tar_img, poi_template, fftcc, icgn, poi_queue,
                       fftcc_time, icgn_time, nullptr, nullptr, nullptr, false,
                       options.poi_fallback, options.temporal_extrapolation,
                       static_cast<float>(max(subset_radius_x, subset_radius_y)),
-                      numeric_limits<float>::infinity(), &process_stats))
+                      numeric_limits<float>::infinity(), &process_stats, nullptr, false,
+                      uncertainties.get()))
     {
       return 1;
     }
     icgn_profile_stats = icgn.profileStats();
-    if (options.uncertainty_enabled)
-    {
-      auto uvec = make_shared<vector<UncertaintyQuad>>(poi_queue.size(),
-          UncertaintyQuad{numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN(),
-                          numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN()});
-#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
-      const auto& last_u = icgn.lastUncertainties();
-      for (size_t k = 0; k < min(last_u.size(), uvec->size()); ++k)
-      {
-        (*uvec)[k] = {last_u[k].sigma_u, last_u[k].sigma_v, last_u[k].sigma_uy, last_u[k].cov_u_uy};
-      }
-#endif
-      frame_uncertainties = std::move(uvec);
-    }
+    frame_uncertainties = std::move(uncertainties);
   }
   fs::path final_output_path = makeSingleOutputPath(output_path, options.output_format);
   FrameQaRecord qa = computeFrameQa(poi_queue, process_stats.bad_ratio, false, 0.0f,
@@ -5688,11 +5828,27 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
   cerr << "Skip FFTCC after first frame: " << (options.skip_fftcc ? "enabled" : "disabled")
        << " (fallback zncc<" << kSkipFftccZnccThreshold
        << ", bad_ratio>baseline+" << kSkipFftccBadRatioMargin << ")" << endl;
-  cerr << "POI-level fallback: " << (options.poi_fallback ? "enabled" : "disabled")
-       << " (runs only below the frame fallback threshold)" << endl;
-  cerr << "Temporal u/v extrapolation seed: "
-       << (options.temporal_extrapolation ? "enabled" : "disabled")
-       << " (opt-in; invalid history falls back to previous-frame seed)" << endl;
+  if (options.shape_order == 2)
+  {
+    cerr << "POI-level fallback: disabled (not available with --shape-order 2;"
+         << " a POI below zncc " << kSkipFftccZnccThreshold
+         << " starts the next frame from FFTCC)" << endl;
+    if (options.temporal_extrapolation || options.poi_fallback_backoff)
+    {
+      WarningLine() << (options.temporal_extrapolation ? "--temporal-extrapolation" : "")
+                    << (options.temporal_extrapolation && options.poi_fallback_backoff ? " and " : "")
+                    << (options.poi_fallback_backoff ? "--poi-fallback-backoff" : "")
+                    << ": no effect with --shape-order 2";
+    }
+  }
+  else
+  {
+    cerr << "POI-level fallback: " << (options.poi_fallback ? "enabled" : "disabled")
+         << " (runs only below the frame fallback threshold)" << endl;
+    cerr << "Temporal u/v extrapolation seed: "
+         << (options.temporal_extrapolation ? "enabled" : "disabled")
+         << " (opt-in; invalid history falls back to previous-frame seed)" << endl;
+  }
   if (options.domain_spec.active())
   {
     cerr << "Compute domain: mode=" << domain_result.mode
@@ -5700,7 +5856,7 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
          << ", active=" << domain_result.domain_active_pois
          << ", excluded=" << domain_result.domain_excluded_pois << endl;
   }
-  if (options.poi_fallback_backoff)
+  if (options.poi_fallback_backoff && options.shape_order == 1)
   {
     cerr << "POI-level fallback backoff: enabled (grace=3, cooldown=4->8->16)" << endl;
   }
@@ -5938,6 +6094,7 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
       }
     }
     double image_wait_time = omp_get_wtime() - image_wait_start;
+    if (!targetSizeMatches(ref_img, tar_img, entry.tar_path)) return 1;
     auditTargetDepth(input_audit, entry.output_name, entry.tar_path, tar_img.load_info);
 
     if (preloader)
@@ -6138,46 +6295,26 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     SharedUncertaintyVec frame_uncertainties;
     if (options.shape_order == 2)
     {
-      *poi_queue = poi_template;
-      const bool warm = options.skip_fftcc && prev_results && (prev_results->size() == poi_queue->size());
-      if (warm)
-      {
-        attempted_skip_fftcc = true;
-        for (size_t k = 0; k < poi_queue->size(); ++k)
-          (*poi_queue)[k].deformation = (*prev_results)[k].deformation;
-      }
-      else
-      {
-        double t_f0 = omp_get_wtime();
-        fftcc_ptr->setTarImage(tar_img);
-        fftcc_ptr->prepareTar();
-        fftcc_ptr->compute(*poi_queue);
-        fftcc_time = omp_get_wtime() - t_f0;
-      }
       double t_i0 = omp_get_wtime();
 #if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_ICGN2D2_CUDA)
-      icgn2_cuda_ptr->setTarImage(tar_img);
-      icgn2_cuda_ptr->prepareTar();
-      icgn2_cuda_ptr->compute(*poi_queue);
+      opencorr_gpu::ICGN2D2Cuda& icgn2 = *icgn2_cuda_ptr;
+      icgn2.setTarImage(tar_img);
+      icgn2.prepareTar();
 #else
       ICGN2D2 icgn2(subset_radius_x, subset_radius_y, options.conv_threshold,
                     options.max_iteration, options.num_threads);
       icgn2.setImages(ref_img, tar_img);
       icgn2.prepare();
-      icgn2.compute(*poi_queue);
 #endif
       icgn_time = omp_get_wtime() - t_i0;
-      size_t bad_cnt = 0;
-      for (const auto& poi : *poi_queue)
-      {
-        if (!std::isfinite(poi.result.zncc) || (poi.result.zncc != -3.0f && poi.result.zncc < kSkipFftccZnccThreshold))
-          ++bad_cnt;
-      }
-      process_stats.bad_ratio = poi_queue->empty() ? 0.0f
-          : static_cast<float>(bad_cnt) / static_cast<float>(poi_queue->size());
+      processSecondOrderFrame(tar_img, poi_template, *fftcc_ptr, icgn2, *poi_queue,
+                              attempted_skip_fftcc ? prev_results.get() : nullptr,
+                              fallback_threshold, fftcc_time, icgn_time, process_stats);
     }
     else
     {
+      shared_ptr<vector<UncertaintyQuad>> uncertainties;
+      if (options.uncertainty_enabled) uncertainties = make_shared<vector<UncertaintyQuad>>();
       if (!processFrame(ref_img, tar_img, poi_template, *fftcc_ptr, *icgn_ptr, *poi_queue,
                         fftcc_time, icgn_time,
                         attempted_skip_fftcc ? prev_results.get() : nullptr,
@@ -6188,22 +6325,11 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
                         options.temporal_extrapolation,
                         static_cast<float>(max(subset_radius_x, subset_radius_y)),
                         fallback_threshold, &process_stats, &frame_scratch,
-                        options.poi_fallback_backoff))
+                        options.poi_fallback_backoff, uncertainties.get()))
       {
         return 1;
       }
-      if (options.uncertainty_enabled)
-      {
-        auto uvec = make_shared<vector<UncertaintyQuad>>(poi_queue->size(),
-            UncertaintyQuad{numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN(),
-                            numeric_limits<float>::quiet_NaN(), numeric_limits<float>::quiet_NaN()});
-#if defined(OPENCORR_GPU_MVP_USE_CUDA) && defined(OPENCORR_HAS_M3_CUDA1)
-        const auto& last_u = icgn_ptr->lastUncertainties();
-        for (size_t k = 0; k < min(last_u.size(), uvec->size()); ++k)
-          (*uvec)[k] = {last_u[k].sigma_u, last_u[k].sigma_v, last_u[k].sigma_uy, last_u[k].cov_u_uy};
-#endif
-        frame_uncertainties = std::move(uvec);
-      }
+      frame_uncertainties = std::move(uncertainties);
     }
 	    accumulatePoiFallbackTiming(total_poi_fallback_timing,
 	                                process_stats.poi_fallback_timing);

@@ -9,7 +9,6 @@ from ``frames.ocraw`` containers without re-running the GPU."""
 
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
@@ -87,23 +86,6 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp.unlink()
 
 
-def _load_frame_numbers(pack_dir: Path, frame_count: int) -> list[int]:
-    manifest_path = pack_dir / fio.RAW_PACK_MANIFEST_NAME
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            frames = manifest.get("frames") or []
-            if len(frames) == frame_count:
-                nums = []
-                for i, entry in enumerate(frames):
-                    fno = fio.frame_number(str(entry.get("output_name", "")))
-                    nums.append(fno if fno is not None else i + 2)
-                return nums
-        except Exception:
-            pass
-    return list(range(2, frame_count + 2))
-
-
 def _nearest_grid_indices(
     grid_x: np.ndarray, grid_y: np.ndarray, qx: np.ndarray, qy: np.ndarray, max_dist_px: float
 ) -> np.ndarray:
@@ -141,6 +123,24 @@ def _nearest_grid_indices(
     return out
 
 
+def _keep_own_side(
+    indices: np.ndarray, grid_x: np.ndarray, grid_y: np.ndarray,
+    origin: tuple[float, float], normal: tuple[float, float], offset_px: float,
+) -> np.ndarray:
+    """``indices`` with -1 for every point that is not on the side of the line ``offset_px`` points to.
+
+    On a grid coarse against the offset, the point nearest to a position on one side can lie on
+    the line or across it. Its displacement is not that side's: both sides could even take the
+    same point, and their difference would be a false zero slip.
+    """
+    kept = indices.copy()
+    found = np.flatnonzero(indices >= 0)
+    points = indices[found]
+    distance = (grid_x[points] - origin[0]) * normal[0] + (grid_y[points] - origin[1]) * normal[1]
+    kept[found[distance * np.sign(offset_px) <= 1e-9]] = -1
+    return kept
+
+
 def extract_profile(
     pack_path_or_dir: str | Path,
     *,
@@ -161,10 +161,25 @@ def extract_profile(
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Extract a horizontal two-line slip profile or arbitrary inclined fault
-    transect directly from ``frames.ocraw``."""
+    transect directly from ``frames.ocraw``.
+
+    Only committed frames are read (``fasticgn_io.raw_pack_commit_status``): the result
+    carries ``frames_committed``, ``frames_total`` and ``frames_complete`` (None when a
+    bare container cannot be confirmed) and names an incomplete container in ``warnings``.
+    A container without a committed frame, or a ``frame_indices`` entry that is not
+    committed, raises ``RawFormatError``.
+
+    A transect compares, at every sample, the grid points nearest to the positions
+    ``offset_px`` to either side of the line. A point counts only if it lies on that side;
+    a sample without a point on each side is left out (``samples_matched`` counts the rest).
+    ``cod_method="fillboundary"`` and ``roi_cols`` exist for horizontal lines only and raise
+    ValueError with a transect.
+
+    ``output_path`` is written atomically and only when there is a valid row: without
+    one, an existing file stays as it is and the result's ``output_path`` is None.
+    """
     p = Path(pack_path_or_dir)
     pack_path = (p / fio.RAW_PACK_FILE_NAME) if p.is_dir() else p
-    pack_dir = pack_path.parent
     if not pack_path.is_file():
         raise FileNotFoundError(f"raw-pack container not found: {pack_path}")
 
@@ -176,6 +191,12 @@ def extract_profile(
         raise ValueError("must specify either line_ys/interface_y or start/end")
     if cod_method not in ("naive", "fillboundary"):
         raise ValueError(f"cod_method must be 'naive' or 'fillboundary', got {cod_method!r}")
+    if has_transect and cod_method != "naive":
+        raise ValueError(f"cod_method={cod_method!r} applies only to horizontal lines (line_ys/interface_y); "
+                         "a start/end transect is always the direct difference of its two sides")
+    if has_transect and roi_cols is not None:
+        raise ValueError("roi_cols applies only to horizontal lines (line_ys/interface_y); "
+                         "choose start and end to limit a transect")
     if cal <= 0 or not math.isfinite(cal):
         raise ValueError(f"cal must be a positive finite number, got {cal!r}")
 
@@ -184,16 +205,13 @@ def extract_profile(
         schema_name = getattr(reader, "schema_name", "first-order-28")
         grid_x = reader.grid["x"].astype(np.int64)
         grid_y = reader.grid["y"].astype(np.int64)
-        all_frame_numbers = _load_frame_numbers(pack_dir, reader.frame_count)
 
-        if frame_indices is not None:
-            selected = [int(i) for i in frame_indices if 0 <= int(i) < reader.frame_count]
-        else:
-            selected = list(range(reader.frame_count))
+        selected = reader.select_frames(frame_indices)
         if max_frames is not None:
             selected = selected[: max(1, int(max_frames))]
         n_frames = len(selected)
-        sel_frame_numbers = [all_frame_numbers[i] for i in selected]
+        sel_frame_numbers = [reader.frame_numbers[i] for i in selected]
+        commit_report = reader.commit_report()
 
         has_uncert = (
             include_uncertainty
@@ -278,8 +296,8 @@ def extract_profile(
             x_mm = all_xs.astype(np.float64) * cal
             finite = np.isfinite(slip_um)
             vals = slip_um[finite]
-            if output_path is not None:
-                out_p = Path(output_path)
+            out_p = Path(output_path) if output_path is not None and vals.size else None
+            if out_p is not None:
                 lines = ["frame,x_mm,cod_um,cod_sigma_um\n" if sigma_um is not None else "frame,x_mm,cod_um\n"]
                 for fi, fno in enumerate(sel_frame_numbers):
                     for xi in range(n_pts):
@@ -302,6 +320,7 @@ def extract_profile(
                 "cod_method": cod_method,
                 "line_ys": [l0_y, l1_y],
                 "frames": n_frames,
+                **commit_report,
                 "x_points": n_pts,
                 "rows": int(vals.size),
                 "has_uncertainty": sigma_um is not None,
@@ -310,7 +329,7 @@ def extract_profile(
                 "slip_abs_p95_um": round(float(np.percentile(np.abs(vals), 95)), 4) if vals.size else None,
                 "sigma_median_um": round(float(np.median(sig_vals)), 4) if sig_vals.size else None,
                 "sigma_p95_um": round(float(np.percentile(sig_vals, 95)), 4) if sig_vals.size else None,
-                "output_path": str(Path(output_path).resolve()) if output_path is not None else None,
+                "output_path": str(out_p.resolve()) if out_p is not None else None,
             }
 
         # Mode 2: Arbitrary / inclined fault transect
@@ -335,6 +354,8 @@ def extract_profile(
 
         idx_plus = _nearest_grid_indices(grid_x, grid_y, px_plus, py_plus, max_dist_px=2.0)
         idx_minus = _nearest_grid_indices(grid_x, grid_y, px_minus, py_minus, max_dist_px=2.0)
+        idx_plus = _keep_own_side(idx_plus, grid_x, grid_y, (x0, y0), (nx, ny), float(offset_px))
+        idx_minus = _keep_own_side(idx_minus, grid_x, grid_y, (x0, y0), (nx, ny), -float(offset_px))
         both_found = (idx_plus >= 0) & (idx_minus >= 0)
 
         slip_par = np.full((n_frames, ns), np.nan, dtype=np.float64)
@@ -376,8 +397,8 @@ def extract_profile(
         s_mm = s_px * float(cal)
         finite = np.isfinite(slip_par)
         vals = slip_par[finite]
-        if output_path is not None:
-            out_p = Path(output_path)
+        out_p = Path(output_path) if output_path is not None and vals.size else None
+        if out_p is not None:
             header = (
                 "frame,s_mm,slip_parallel_um,opening_normal_um,slip_sigma_um,opening_sigma_um\n"
                 if sig_par is not None
@@ -413,6 +434,7 @@ def extract_profile(
             "tangent": [round(tx, 6), round(ty, 6)],
             "normal": [round(nx, 6), round(ny, 6)],
             "frames": n_frames,
+            **commit_report,
             "samples": ns,
             "samples_matched": int(np.count_nonzero(both_found)),
             "rows": int(vals.size),
@@ -422,5 +444,5 @@ def extract_profile(
             "slip_parallel_abs_p95_um": round(float(np.percentile(np.abs(vals), 95)), 4) if vals.size else None,
             "sigma_median_um": round(float(np.median(sig_vals)), 4) if sig_vals.size else None,
             "sigma_p95_um": round(float(np.percentile(sig_vals, 95)), 4) if sig_vals.size else None,
-            "output_path": str(Path(output_path).resolve()) if output_path is not None else None,
+            "output_path": str(out_p.resolve()) if out_p is not None else None,
         }

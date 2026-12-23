@@ -32,6 +32,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 try:
@@ -478,12 +479,14 @@ class McpGuardrailTests(McpTestBase):
             cli_only = server.dic_plan(params)
             self.assertEqual(cli_only["code"], "unknown_params")
             self.assertIn("COD mode only", cli_only["error"])
+            self.assertIn("call dic_run_fullfield", cli_only["error"])
 
         full_field = self.base_params("full-field")
         full_field.pop("line_y")
         missing = server.dic_plan(full_field)
         self.assertEqual(missing["code"], "missing_parameter")
         self.assertIn("COD mode only", missing["error"])
+        self.assertIn("call dic_run_fullfield", missing["error"])
 
         depth = self.base_params("depth")
         depth["input_depth"] = 12
@@ -2652,7 +2655,7 @@ class McpJobModelTests(McpTestBase):
             "wait": False})
         self.assertTrue(handle["ok"], handle)
         seen: list[dict] = []
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             record = self.poll("campaign")
             if "progress" in record:
@@ -2746,6 +2749,23 @@ class McpJobModelTests(McpTestBase):
         })
         self.assertTrue(all((shot["events_total"], shot["frames_total"]) == (3, 9) for shot in shots.values()))
         self.assertTrue(all("error" not in shot for shot in shots.values()))
+
+    def test_a_raw_pack_commit_log_is_counted_by_frame(self) -> None:
+        """Review 2026-12-22 R19: lines in any order, one repeated, one cut short, one that is no record."""
+        state = self.root / "pack-event" / ".opencorr-state"
+        state.mkdir(parents=True)
+        (state.parent / "frames.ocraw").write_bytes(b"room for every frame")
+        script = server._JOB_RUNNER_LIB + "print(count_frames(sys.argv[2]))"
+
+        def counted(text: str) -> int:
+            (state / "pack_commits.jsonl").write_text(text, encoding="utf-8")
+            done = subprocess.run([sys.executable, "-c", script, json.dumps({"record": "unused"}), str(state.parent)],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return int(done.stdout)
+
+        self.assertEqual(counted(""), 0)
+        self.assertEqual(counted('{"frame_index": 3}\n{"frame_index": 0}\n{"frame_index": 3}\n[1]\n{"frame_ind'), 2)
 
     def test_the_runner_marks_an_external_sigterm_as_cancelled_without_a_caller(self) -> None:
         """SIGTERM to the runner from outside (an operator) still ends the job cleanly."""
@@ -3158,7 +3178,7 @@ class StdioServerTests(McpTestBase):
         self.assertEqual(busy["code"], "gpu_busy")
         self.assertFalse(busy["holder"]["server_alive"])
 
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 15
         while record().get("state") == "running" and time.monotonic() < deadline:
             time.sleep(0.1)
         finished = record()
@@ -3437,7 +3457,7 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
         self.fake_bin = self.root / "fake_fullfield_gpu"
         self.fake_bin.write_text(
             f"#!{sys.executable}\n"
-            "import json, struct, sys\n"
+            "import json, os, struct, sys, time\n"
             "if '--version' in sys.argv:\n"
             "    print('FastICGN fake-2.0.0-dev git_hash=0000000 build_date=2026-11-27')\n"
             "    sys.exit(0)\n"
@@ -3471,8 +3491,27 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
             "        arr['sigma_uy'] = 0.002\n"
             "        arr['cov_u_uy'] = 1e-5\n"
             "    frames.append(arr)\n"
+            # FAKE_STOP_AFTER=N: stop after N of the frames, by exiting 1 or (FAKE_HANG) by hanging.
+            "stop = int(os.environ.get('FAKE_STOP_AFTER', len(frames)))\n"
+            "def leave():\n"
+            "    if stop < len(frames):\n"
+            "        time.sleep(60 if 'FAKE_HANG' in os.environ else 0)\n"
+            "        sys.exit(1)\n"
             "grid = np.empty(xs.size, dtype=np.dtype([('x','<i4'),('y','<i4')]))\n"
             "grid['x'], grid['y'] = xs, ys\n"
+            "fmt = args[args.index('--output-format') + 1] if '--output-format' in args else 'csv'\n"
+            "if fmt != 'raw-pack':\n"
+            "    for fi, arr in enumerate(frames[:stop]):\n"
+            "        rec = np.empty(xs.size, dtype=np.dtype(grid.dtype.descr + dt.descr))\n"
+            "        for name in rec.dtype.names:\n"
+            "            rec[name] = grid[name] if name in 'xy' else arr[name]\n"
+            "        path = out_dir / f'frame_{fi + 2:06d}'\n"
+            "        if fmt == 'raw':\n"
+            "            path.with_suffix('.bin').write_bytes(rec.tobytes())\n"
+            "        else:\n"
+            "            np.savetxt(path.with_suffix('.csv'), rec, delimiter=',', header=','.join(rec.dtype.names), comments='')\n"
+            "    leave()\n"
+            "    sys.exit(0)\n"
             "data_off = ((4096 + grid.nbytes + 4095) // 4096) * 4096\n"
             "fbytes = xs.size * dt.itemsize\n"
             "fstride = ((fbytes + 4095) // 4096) * 4096\n"
@@ -3483,10 +3522,16 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
             "    fh.write(hdr)\n"
             "    fh.write(grid.tobytes())\n"
             "    fh.write(b'\\x00' * (data_off - 4096 - grid.nbytes))\n"
-            "    for arr in frames:\n"
+            "    fh.truncate(data_off + len(frames) * fstride)\n"
+            "    (out_dir / '.opencorr-state').mkdir(exist_ok=True)\n"
+            "    for fi, arr in enumerate(frames[:stop]):\n"
             "        raw_f = arr.tobytes()\n"
             "        fh.write(raw_f)\n"
             "        fh.write(b'\\x00' * (fstride - len(raw_f)))\n"
+            "        fh.flush()\n"
+            "        with (out_dir / '.opencorr-state' / 'pack_commits.jsonl').open('a') as log:\n"
+            "            log.write(json.dumps({'key': f'frame/frame_{fi + 2:06d}.csv', 'frame_index': fi}) + '\\n')\n"
+            "leave()\n"
             "(out_dir / 'manifest.opencorr-raw-pack.json').write_text(json.dumps({'format': 'opencorr-gpu-raw-pack-v1', 'endianness': 'little', 'record_bytes': dt.itemsize, 'schema': schema, 'container': 'frames.ocraw', 'frames': [{'index': i, 'output_name': f'frame_{i+1:04d}.bin'} for i in range(len(frames))]}))\n",
             encoding="utf-8",
         )
@@ -3560,6 +3605,156 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
         self.assertAlmostEqual(p_tr["sigma_median_um"], 5.0, places=2)
         self.assertTrue(tr_csv.is_file())
 
+    def fullfield_job(self, name: str, **params: Any) -> tuple[Path, Path]:
+        """Run one full-field job; return its output directory and its frame directory."""
+        run = self.jobs / name
+        result = server.dic_run_fullfield({
+            "image_dir": str(self.event), "output_dir": str(run), "subset": 15, "step": 2, "input_depth": "8",
+            **params,
+        })
+        self.assertTrue(result["ok"], result)
+        return run, run / "event01"
+
+    def test_a_failed_full_field_summary_is_always_reported(self) -> None:
+        """Review 2026-12-22: the warning was lost when the run had no other MCP warning."""
+        with mock.patch.object(server, "GPU_DEVICE_COUNT", 1), mock.patch(
+                "fasticgn.fullfield.summarize_fullfield_run", side_effect=ValueError("unreadable frame")):
+            result = server.dic_run_fullfield({
+                "image_dir": str(self.event), "output_dir": str(self.jobs / "ff-no-summary"), "subset": 15,
+                "step": 2, "input_depth": "8"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["mcp"]["fullfield_summary"], [])
+        self.assertEqual(result["mcp"].get("warnings"), [
+            {"code": "fullfield_summary_failed", "severity": "warn", "detail": "unreadable frame"}])
+
+    def test_progress_counts_the_frames_of_every_full_field_format(self) -> None:
+        """Review 2026-12-22 R19: frames_done stayed 0 for raw and raw-pack frames, even at the end."""
+
+        def record(run: Path) -> dict[str, Any]:
+            return json.loads((run / server.JOB_RECORD_NAME).read_text(encoding="utf-8"))
+
+        def start(name: str, output_format: str, **env: str) -> Path:
+            """A wait=false job of the fake binary with these FAKE_* variables."""
+            with mock.patch.dict(os.environ, env):
+                handle = server.dic_run_fullfield({
+                    "image_dir": str(self.event), "output_dir": str(self.jobs / name), "subset": 15, "step": 2,
+                    "input_depth": "8", "output_format": output_format, "wait": False})
+            self.assertTrue(handle["ok"], handle)
+            return self.jobs / name
+
+        def wait_for(run: Path, condition: Any) -> dict[str, Any]:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if condition(record(run)):
+                    return record(run)
+                time.sleep(0.05)
+            self.fail(f"job record never matched: {record(run)}")
+
+        for output_format in ("raw-pack", "raw", "csv"):
+            with self.subTest(output_format=output_format):
+                run, _ = self.fullfield_job(f"ff-done-{output_format}", output_format=output_format)
+                done = record(run)["progress"]
+                self.assertEqual((done["events_done"], done["frames_done"], done["frames_total"]), (1, 2, 2))
+                # A binary that fails after one of two frames: not rounded up to the plan.
+                failed = wait_for(start(f"ff-failed-{output_format}", output_format, FAKE_STOP_AFTER="1"),
+                                  lambda r: r["state"] == "exited")
+                self.assertEqual((failed["exit_code"], failed["verdict"]), (3, "fail"))
+                self.assertEqual((failed["progress"]["frames_done"], failed["progress"]["frames_total"]), (1, 2))
+
+        with mock.patch.object(server, "PROGRESS_INTERVAL_SECONDS", 0.1):
+            run = start("ff-cancelled", "raw-pack", FAKE_STOP_AFTER="1", FAKE_HANG="1")
+        running = wait_for(run, lambda r: r["progress"]["frames_done"] > 0)["progress"]
+        self.assertEqual((running["current_event"], running["current_event_frames_done"], running["frames_done"]),
+                         ("event01", 1, 1))
+        cancelled = server.dic_job_cancel(str(run))
+        self.assertEqual((cancelled["action"], cancelled["progress"]["frames_done"],
+                          cancelled["progress"]["events_done"]), ("cancelled", 1, 0), cancelled)
+        self.assertEqual(cancelled["partial"]["frame_files"], 1)
+
+    def test_partial_counts_the_frames_of_a_stopped_run_in_every_mode(self) -> None:
+        """Review 2026-12-22: only _frames_*/frame_* was counted, so a full-field run that timed
+        out or was cancelled, and any raw-pack run, always reported 0 frame files."""
+        with mock.patch.dict(os.environ, {"FAKE_STOP_AFTER": "1", "FAKE_HANG": "1"}):
+            result = server.dic_run_fullfield({
+                "image_dir": str(self.event), "output_dir": str(self.jobs / "ff-timeout"), "subset": 15, "step": 2,
+                "input_depth": "8", "output_format": "raw", "timeout": 4})
+        self.assertEqual((result["code"], result["partial"]),
+                         ("timeout", {"frame_files": 1, "summary_json": False}), result)
+
+        run = self.jobs / "tree"
+        for directory in ("_frames_a", "_frames_b/.opencorr-state", "c/.opencorr-state", "d/diagnostics", "empty"):
+            (run / directory).mkdir(parents=True)
+        for name in ("_frames_a/frame_000002.csv", "_frames_a/frame_000003.csv", "_frames_a/tar_list.txt",
+                     "d/frame_000002.bin", "d/diagnostics/frame_000002.diagnostics.csv",
+                     "_frames_b/frames.ocraw", "c/frames.ocraw"):
+            (run / name).write_bytes(b"x")
+        log = "".join(json.dumps({"frame_index": index}) + "\n" for index in (1, 0, 1))
+        (run / "_frames_b/.opencorr-state/pack_commits.jsonl").write_text(log, encoding="utf-8")
+        (run / "c/.opencorr-state/pack_commits.jsonl").write_text(log + '{"frame_ind', encoding="utf-8")
+        self.assertEqual(server._frames_on_disk(run), 2 + 1 + 2 + 2)
+
+    def test_a_profile_export_never_damages_a_run_or_an_older_result(self) -> None:
+        """Review 2026-12-22 R04: overwrite=true replaced files of a finished run, an extraction without
+        rows emptied the old file, and a CSV among the frames made the run fail its own check."""
+        run, frames = self.fullfield_job("ff-protected")
+        (run / "kept.csv").write_text("earlier result\n", encoding="utf-8")
+        raw = self.jobs / "raw-frames"
+        raw.mkdir()
+        (raw / "frame_000002.bin").write_bytes(b"x")
+
+        def content() -> dict[str, bytes]:
+            return {str(path): path.read_bytes() for path in sorted(self.jobs.rglob("*"))
+                    if path.is_file() and path.name != server.AUDIT_LOG_NAME and ".mcp-" not in str(path)}
+
+        def export(target: Path, **options: Any) -> dict[str, Any]:
+            return server.dic_extract_profile(
+                str(frames), cal=0.1, output_path=str(target), **{"line_y": [12, 28], **options})
+
+        before = content()
+        for label, target in {
+            "existing file in the run": run / "kept.csv",
+            "summary": run / "summary.json",
+            "container": frames / "frames.ocraw",
+            "pipeline product name": run / "cod_result.csv",
+            "raw-pack frame directory": frames / "profile.csv",
+            "below the frame directory": frames / "exports" / "profile.csv",
+            "raw frame directory": raw / "profile.csv",
+        }.items():
+            with self.subTest(target=label):
+                result = export(target, overwrite=True)
+                self.assertEqual(result.get("code"), "aggregate_output_rejected", result)
+                self.assertEqual(content(), before)
+        self.assertFalse((frames / "exports").exists())
+        # dic_aggregate_cod shares the rule.
+        source = _write_frames(self.data / "csv-frames", {10: 1, 20: 0.5})
+        for directory in (frames, raw):
+            result = server.dic_aggregate_cod(str(source), str(directory / "cod_extra.csv"), [10, 20], 1.0)
+            self.assertEqual(result["code"], "aggregate_output_rejected")
+
+        # Outside a run overwrite=true replaces a file, but only with rows.
+        older = self.jobs / "exports" / "profile.csv"
+        older.parent.mkdir()
+        older.write_text("earlier result\n", encoding="utf-8")
+        self.assertEqual(export(older)["code"], "output_exists")
+        for options in ({"line_y": [11, 13]}, {"line_y": None, "start": [500.0, 500.0], "end": [520.0, 520.0]}):
+            result = export(older, overwrite=True, **options)
+            self.assertEqual(result["code"], "no_profile_rows")
+            self.assertIsNone(result["extra"]["profile"]["output_path"])
+            self.assertEqual(older.read_text(encoding="utf-8"), "earlier result\n")
+        self.assertEqual(export(self.jobs / "new" / "none.csv", line_y=[11, 13])["code"], "no_profile_rows")
+        self.assertFalse((self.jobs / "new").exists())
+        replaced = export(older, overwrite=True)
+        self.assertTrue(replaced["ok"], replaced)
+        self.assertEqual(replaced["output_path"], str(older.resolve()))
+        self.assertTrue(older.read_text(encoding="utf-8").startswith("frame,x_mm,cod_um\n"))
+
+        # A run that is still going: nothing is written into it or from it; reading stays possible.
+        with server._output_lock(run.resolve()):
+            for target in (run / "profile.csv", self.jobs / "exports" / "other.csv"):
+                self.assertEqual(export(target)["code"], "output_busy")
+            self.assertTrue(server.dic_extract_profile(str(frames), cal=0.1, line_y=[12, 28])["ok"])
+        self.assertTrue(export(run / "profile.csv")["ok"])
+
     def test_dic_run_fullfield_and_extract_profile_guardrails(self) -> None:
         # Incompatible shape_order=2 + uncertainty=True
         bad_combo = server.dic_run_fullfield({
@@ -3599,6 +3794,12 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
         )
         self.assertFalse(both["ok"])
         self.assertEqual(both["code"], "invalid_value")
+
+        # Review 2026-12-22 R18: options of horizontal lines that a transect used to ignore.
+        for field, value in (("method", "fillboundary"), ("roi_cols", [0, 5])):
+            refused = server.dic_extract_profile(
+                frames_dir=str(dummy_dir), start=[0.0, 0.0], end=[10.0, 10.0], **{field: value})
+            self.assertEqual((refused["ok"], refused["code"], refused.get("field")), (False, "invalid_value", field))
 
 if __name__ == "__main__":
     unittest.main()

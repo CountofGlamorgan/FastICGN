@@ -151,7 +151,7 @@ typedef struct {
   int32_t skip_fftcc;
   int32_t poi_fallback_mode;
   int32_t temporal_extrapolation;
-  int32_t enable_uncertainty;
+  int32_t enable_uncertainty; /* shape_order 1 in a CUDA build; otherwise fasticgn_runner_create fails */
 } FastIcgnRunnerConfig;
 
 typedef struct {
@@ -195,6 +195,8 @@ FASTICGN_API int fasticgn_runner_create(fasticgn_ref_handle ref,
 
 FASTICGN_API int fasticgn_runner_reset(fasticgn_runner_handle runner);
 
+/* device_only=1 leaves the result on the GPU (out_info->host_pinned_f32 is NULL)
+ * and fails in a CPU-only build. */
 FASTICGN_API int fasticgn_runner_step_host(fasticgn_runner_handle runner,
                                            const void* tar_pixels,
                                            int32_t row_stride_bytes,

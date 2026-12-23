@@ -92,6 +92,30 @@ its existing overwrite behavior. It has no multi-frame ledger, lock, or resume
 contract. A raw frame and its manifest are not one atomic transaction: always
 check the command's exit status before consuming that pair.
 
+## Raw-pack containers
+
+`--output-format raw-pack` writes every frame into one file, `frames.ocraw`, which
+is created with room for all planned frames. Its ledger is
+`.opencorr-state/pack_commits.jsonl`: one JSON line per frame with offset, bytes,
+rows and XXH3-128 digest, appended after the bytes of that frame. A frame without a
+line is not written yet, whatever the container holds in its place.
+
+- A resume checks the container's header and grid and the digest of every frame
+  that has a line, then replays from frame 1 like any other resume and appends the
+  missing lines. A longer target list extends the container in place.
+- A run killed while it appended a line leaves half of it at the end of the ledger.
+  A **last** line that has no newline and is not JSON counts as not written: the
+  next run cuts it off, says so on stderr, and writes that frame again. A last line
+  that lacks only its newline is a valid record. Any other line that is not a
+  record is damage and rejects the resume.
+- `--repair` cannot mend part of a container: it moves `frames.ocraw` and its
+  ledger to the quarantine directory and computes every frame again.
+- `--verify-only` names missing frames `frames.ocraw#<index>`, counted from 0, and
+  reports half a last line as a warning with status `incomplete`.
+
+Readers have to respect the ledger too; see
+[Reading `frames.ocraw`](output-format.md#reading-framesocraw).
+
 ## Repeating or extending a multi-frame command
 
 Run the same command against the same output directory. Before computing, the
@@ -220,7 +244,7 @@ each problem on stderr), and exits 0 only for `"status": "complete"`:
 | `complete` | every promised file is present and matches its ledger record, `complete.json` belongs to this contract, the manifests match it | 0 |
 | `incomplete` | nothing contradicts the ledger, but the run is not finished: payloads or a manifest are missing, `complete.json` is absent or belongs to another target list, or an append was cut off right after its first new output (`appended_published`, see step 5). Rerunning the command that was interrupted resumes it; for an append that is the command with the **longer** target list | 1 |
 | `damaged` | something contradicts the ledger (see the lists below). Rerunning the interrupted command with `--repair` regenerates the tracked files named in `mismatched`, `no_intent` and `invalid_intent`; entries in `untracked_outputs` are not the run's and have to be moved away by hand | 1 |
-| `inputs_changed` | the outputs are complete and match the ledger, but an input image no longer has the recorded content: the frames describe images that are no longer at those paths | 1 |
+| `inputs_changed` | the outputs are complete and match the ledger, but an input image (reference, target or mask) no longer has the recorded content: the frames describe images that are no longer at those paths | 1 |
 | `locked` | another process holds the directory lock (a run is in progress); verify again when it has finished | 1 |
 | `not_a_run` | no `.opencorr-state/contract.json` (single-frame output and binaries older than the ledger write none), or not a directory | 1 |
 | `not_found` | the path does not exist | 1 |
@@ -290,8 +314,8 @@ What it does, in the order a careful reader would otherwise have to do by hand:
    other entry the ledger does not name. The run's own `--tar-list` file is
    usually one of them (the pipeline keeps `tar_list.txt` there), so this list
    is information only and does not change the status.
-7. **Inputs.** The reference and every target image are fingerprinted again and
-   compared with the contract: `inputs.status` is `match`, `changed`, or
+7. **Inputs.** The reference, every target image and the `--mask` image, if
+   there is one, are fingerprinted again and compared with the contract: `inputs.status` is `match`, `changed`, or
    `missing` when images are no longer at the recorded paths (a warning; they
    could not be compared, and rerunning the command would need them there).
 

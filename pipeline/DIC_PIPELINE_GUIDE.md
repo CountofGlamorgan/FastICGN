@@ -285,8 +285,9 @@ stdio server 启动命令：
 `"mcp.errors"`、`"mcp.job_record"`、`"mcp.manifest_query"`、`"mcp.known_issues"` 等，
 `section="mcp"` 取整节，`section="exit_codes"` 取退出码；取整份契约要显式传 `section="all"`（2026-10-05 实测约 140 KB）。
 
-**MCP 只支持 COD 模式**：运行类工具必须给 `cal` 和 `interface_y`/`line_y`，不能跑全场模式，
-也不接受 `output_format`、`image_pattern`、`image_order`。`max_frames` 对应本脚本的
+**`dic_plan`、`dic_run_event`、`dic_run_campaign` 只跑 COD 模式**：必须给 `cal` 和
+`interface_y`/`line_y`，不接受 `output_format`；全场模式用 `dic_run_fullfield`。所有运行工具都不接受
+`image_pattern`、`image_order`。`max_frames` 对应本脚本的
 `--max-frames`（只算每个事件前 N 个目标帧，试跑用）。
 
 **campaign 的事件筛选与逐事件界面行**（2026-10-05 起，只用于 `dic_plan` 与 `dic_run_campaign`，

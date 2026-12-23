@@ -157,6 +157,11 @@ int main(int argc, char* argv[])
     Image2D tar_img(tar_path);
     int img_w = ref_img.width;
     int img_h = ref_img.height;
+    if (tar_img.width != img_w || tar_img.height != img_h) {
+        cerr << "Error: reference and target image sizes must match: reference " << img_w << "x" << img_h
+             << ", " << tar_path << " " << tar_img.width << "x" << tar_img.height << endl;
+        return 1;
+    }
 
     cerr << "Image size: " << img_w << " x " << img_h << endl;
     cerr << "Subset radius: " << subset_rx << " x " << subset_ry << ", grid space: " << grid_space

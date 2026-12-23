@@ -90,6 +90,7 @@ RAW_MANIFEST_NAME = "manifest.opencorr-raw.json"
 RAW_PACK_MANIFEST_NAME = "manifest.opencorr-raw-pack.json"
 DIAGNOSTICS_MANIFEST_NAME = "manifest.opencorr-diagnostics.json"
 STATE_DIR_NAME = ".opencorr-state"
+RAW_PACK_COMMITS_NAME = "pack_commits.jsonl"
 RESIDUE_PREFIX = ".opencorr-tmp-"
 FRAME_FILE_RE = re.compile(r"^frame_(\d+)\.(csv|bin)$")
 INTENT_NAME_RE = re.compile(r"^[0-9a-f]{32}\.json$")
@@ -237,8 +238,139 @@ def read_raw_pack_header(path: str | Path) -> dict:
     }
 
 
+def _read_pack_commits(path: Path, header: dict) -> tuple[dict[int, dict], list[int], int]:
+    """Parse ``pack_commits.jsonl``: (records by frame index, contradicting indices, bad lines).
+
+    One JSON line per written frame, appended after the frame's bytes. Writers run in
+    parallel, so the lines need not be in frame order; a replay can list a frame twice;
+    a killed run can leave half a line at the end. A line that does not parse commits
+    nothing, and neither does one whose offset, bytes or rows contradict the header.
+    """
+    records: dict[int, dict] = {}
+    contradicting: set[int] = set()
+    unreadable = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            unreadable += 1
+            continue
+        index = record.get("frame_index") if isinstance(record, dict) else None
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            unreadable += 1
+            continue
+        layout = {
+            "offset": header["data_offset"] + index * header["frame_stride"],
+            "bytes": header["frame_bytes"],
+            "rows": header["poi_count"],
+        }
+        if any(record.get(key, value) != value for key, value in layout.items()):
+            contradicting.add(index)
+        elif index < header["frame_count"]:
+            records[index] = record
+    return records, sorted(contradicting), unreadable
+
+
+def raw_pack_commit_status(path: str | Path, header: dict | None = None) -> dict:
+    """Which frames of a ``frames.ocraw`` container were really written.
+
+    The binary reserves the room of every planned frame when a run starts, so the
+    header's ``frame_count`` is the planned number, and a frame a killed run never
+    reached reads as zeros: ``zncc == 0`` passes :func:`valid_mask` and looks like a
+    measured zero displacement. This function is the only place that decides which
+    frames count; :class:`RawPackReader` and :func:`run_status` both use it.
+
+    ``source`` names the evidence:
+
+    * ``"ledger"``: ``.opencorr-state/pack_commits.jsonl`` next to the container;
+    * ``"manifest"``: without it, the frames ``manifest.opencorr-raw-pack.json``
+      lists (the binary writes that file when a run completes);
+    * ``None``: with neither (a bare container), every frame is taken as it is and
+      ``complete`` is None, because nothing can confirm it.
+
+    Returns ``source``, ``complete`` (True, False or None), ``frames_total`` (header),
+    ``frames_committed`` (None when unknown), ``committed`` (the container indices to
+    read, ascending), ``frame_numbers`` (one per container index), ``contradicting``
+    and ``unreadable_lines`` (ledger lines that commit nothing) and ``warning`` (None,
+    or ``{"code", "message"}``).
+    """
+    path = Path(path)
+    pack = (path / RAW_PACK_FILE_NAME) if path.is_dir() else path
+    if header is None:
+        header = read_raw_pack_header(pack)
+    total = int(header["frame_count"])
+    ledger = pack.parent / STATE_DIR_NAME / RAW_PACK_COMMITS_NAME
+
+    listed: dict[int, str] = {}
+    manifest, _ = _load_json(pack.parent / RAW_PACK_MANIFEST_NAME)
+    entries = manifest.get("frames") if isinstance(manifest, dict) else None
+    for position, entry in enumerate(entries if isinstance(entries, list) else []):
+        index = entry.get("index", position) if isinstance(entry, dict) else None
+        if isinstance(index, int) and 0 <= index < total:
+            listed[index] = str(entry.get("output_name", ""))
+
+    names = dict(listed)
+    contradicting: list[int] = []
+    unreadable = 0
+    if ledger.is_file():
+        source = "ledger"
+        records, contradicting, unreadable = _read_pack_commits(ledger, header)
+        committed = sorted(records)
+        # "key" is frame/<output name>.
+        names.update({index: str(record["key"]).rsplit("/", 1)[-1]
+                      for index, record in records.items() if "key" in record})
+    elif isinstance(entries, list):
+        source = "manifest"
+        committed = sorted(listed)
+    else:
+        source = None
+        committed = list(range(total))
+    numbers = [frame_number(names.get(index, "")) for index in range(total)]
+
+    complete = None if source is None else len(committed) == total
+    warning = None
+    if source is None:
+        warning = {
+            "code": "raw_pack_completeness_unknown",
+            "message": f"{pack}: neither {STATE_DIR_NAME}/{RAW_PACK_COMMITS_NAME} nor a readable "
+                       f"{RAW_PACK_MANIFEST_NAME} lies next to the container, so it cannot be confirmed "
+                       f"that all {total} frame(s) were written; a frame that was not reads as zero "
+                       "displacement. Frame numbers are assumed to start at 2",
+        }
+    elif not complete:
+        evidence = f"{STATE_DIR_NAME}/{RAW_PACK_COMMITS_NAME}" if source == "ledger" else RAW_PACK_MANIFEST_NAME
+        warning = {
+            "code": "raw_pack_incomplete",
+            "message": f"{pack}: only {len(committed)} of {total} frame(s) are committed ({evidence}); "
+                       "the others hold no data and are not read"
+                       + (f"; ledger records of frame(s) {contradicting[:5]} contradict the container header"
+                          if contradicting else "")
+                       + (f"; {unreadable} unreadable ledger line(s)" if unreadable else ""),
+        }
+    return {
+        "source": source,
+        "complete": complete,
+        "frames_total": total,
+        "frames_committed": None if source is None else len(committed),
+        "committed": committed,
+        "frame_numbers": [index + 2 if number is None else number for index, number in enumerate(numbers)],
+        "contradicting": contradicting,
+        "unreadable_lines": unreadable,
+        "warning": warning,
+    }
+
+
 class RawPackReader:
-    """Zero-copy ``numpy.memmap`` reader for a single-file ``frames.ocraw`` container."""
+    """Zero-copy ``numpy.memmap`` reader for a single-file ``frames.ocraw`` container.
+
+    ``frame_count`` is the number of frames the header declares, which a run that was
+    killed (or is still going) has not all written. ``commit_status``
+    (:func:`raw_pack_commit_status`, taken when the reader opens) says which ones were;
+    loop over :meth:`select_frames`, not over ``range(frame_count)``. Reading a frame
+    known not to be committed raises :class:`RawFormatError`.
+    """
 
     def __init__(self, path: str | Path) -> None:
         p = Path(path)
@@ -262,16 +394,54 @@ class RawPackReader:
             raise RawFormatError(
                 f"{self.path} size {actual_size} < declared {expected_min}"
             )
+        self.commit_status: dict = raw_pack_commit_status(self.path, self.header)
+        self.frame_numbers: list[int] = self.commit_status["frame_numbers"]
+        self._committed = frozenset(self.commit_status["committed"])
         self._mmap = np.memmap(self.path, dtype=np.uint8, mode="r")
         grid_end = self.grid_offset + self.poi_count * RAW_PACK_GRID_DTYPE.itemsize
         self.grid = np.frombuffer(
             self._mmap[self.grid_offset:grid_end], dtype=RAW_PACK_GRID_DTYPE
         )
 
+    def select_frames(self, indices: list[int] | None = None) -> list[int]:
+        """The container indices to read: every committed frame, or ``indices`` once checked.
+
+        Raises :class:`RawFormatError` when no frame is committed, or when ``indices``
+        names one that is not (an index outside the container included).
+        """
+        status = self.commit_status
+        if not status["committed"]:
+            raise RawFormatError(
+                f"{self.path}: none of the {self.frame_count} frame(s) is committed; "
+                "the run wrote no frame, so there is nothing to read"
+            )
+        if indices is None:
+            return list(status["committed"])
+        selected = [int(index) for index in indices]
+        refused = sorted({index for index in selected if index not in self._committed})
+        if refused:
+            raise RawFormatError(
+                f"{self.path}: frame index(es) {refused[:10]} are not committed "
+                f"({len(self._committed)} of {self.frame_count} frame(s) are)"
+            )
+        return selected
+
+    def commit_report(self) -> dict:
+        """``commit_status`` as the fields a result carries next to its numbers."""
+        status = self.commit_status
+        return {
+            "frames_committed": status["frames_committed"],
+            "frames_total": status["frames_total"],
+            "frames_complete": status["complete"],
+            "warnings": [] if status["warning"] is None else [dict(status["warning"])],
+        }
+
     def frame_payload(self, index: int) -> np.ndarray:
         """Zero-copy structured view of frame ``index`` in this container's schema."""
         if index < 0 or index >= self.frame_count:
             raise IndexError(f"frame index {index} out of range [0, {self.frame_count})")
+        if index not in self._committed:
+            raise RawFormatError(f"{self.path}: frame index {index} is not committed; it holds no data")
         start = self.data_offset + index * self.frame_stride
         end = start + self.frame_bytes
         return np.frombuffer(self._mmap[start:end], dtype=self.frame_dtype)
@@ -580,6 +750,41 @@ def _load_json(path: Path) -> tuple[object, str | None]:
         return None, str(exc)
 
 
+def _check_pack_frames(pack_path: Path, targets: list, frames: dict, problems: list[str]) -> None:
+    """run_status's checks of the frames inside one ``frames.ocraw`` (see its docstring)."""
+    header = read_raw_pack_header(pack_path)
+    commits = raw_pack_commit_status(pack_path, header)
+    size = pack_path.stat().st_size
+    needed = header["data_offset"] + header["frame_count"] * header["frame_stride"]
+    if header["frame_count"] != len(targets):
+        problems.append(f"raw-pack header reports {header['frame_count']} frames, contract expects {len(targets)}")
+    if size < needed:
+        problems.append(f"{RAW_PACK_FILE_NAME} is truncated: {size} bytes, its header needs {needed}")
+    if commits["source"] != "ledger":
+        problems.append(f"{RAW_PACK_COMMITS_NAME} is missing: no commit record says which frames were written")
+    if commits["unreadable_lines"]:
+        problems.append(f"{commits['unreadable_lines']} unreadable line(s) in {RAW_PACK_COMMITS_NAME} "
+                        "(a run killed while writing one leaves such a line)")
+    committed = set(commits["committed"] if commits["source"] is not None else ())
+    recorded = committed if commits["source"] == "ledger" else set()
+    for index, target in enumerate(targets):
+        name = (target.get("output_name") if isinstance(target, dict) else None) or f"#{index}"
+        end = header["data_offset"] + index * header["frame_stride"] + header["frame_bytes"]
+        if end > size:
+            frames["missing"].append(name)
+        elif index in committed:
+            frames["present"] += 1
+        if index in commits["contradicting"]:
+            frames["size_mismatch"].append(name)
+        elif index not in recorded:
+            frames["without_intent"].append(name)
+    for label, key in (("beyond the end of the file", "missing"),
+                       ("without a commit record", "without_intent"),
+                       ("with a commit record that contradicts the container header", "size_mismatch")):
+        if frames[key]:
+            problems.append(f"{len(frames[key])} of {len(targets)} raw-pack frame(s) {label}: {frames[key][:5]}")
+
+
 def run_status(output_dir: str | Path) -> dict:
     """Report whether a multi-frame output directory looks complete. Changes nothing.
 
@@ -591,6 +796,12 @@ def run_status(output_dir: str | Path) -> dict:
     * every expected file exists, has a commit intent in the ledger, and its size
       equals the intent's ``bytes`` (raw files also ``rows * 36``);
     * raw runs: the manifest lists exactly the expected files;
+    * raw-pack runs: ``frames.ocraw`` is as long as its header says, and every
+      target has a commit record in ``pack_commits.jsonl`` that agrees with the
+      header (:func:`raw_pack_commit_status`). ``frames`` then counts frames
+      inside the container: ``present`` are committed and inside the file,
+      ``missing`` lie beyond its end, ``without_intent`` have no commit record
+      and ``size_mismatch`` have one that contradicts the header;
     * ``--diagnostics`` runs: every target's ``<stem>.diagnostics.csv`` in
       ``diagnostics/`` (or the recorded ``diagnostics_dir``) with its intent, and
       the diagnostics manifest; ``diagnostics/`` is not a foreign entry;
@@ -677,15 +888,21 @@ def run_status(output_dir: str | Path) -> dict:
                 intents[record["key"]] = record
     status["intents"] = len(intents)
 
+    is_raw_pack = options.get("format") == "raw-pack"
     frames = status["frames"]
     ordered_names: list[str] = []
+    diagnostic_names: set[str] = set()
     for target in targets:
         name = target.get("file") if isinstance(target, dict) else None
         if not isinstance(name, str):
             problems.append(f"contract target without a file name: {target!r}")
             continue
         ordered_names.append(name)
+        # Named after the frame: in raw-pack mode "file" is the container of all frames.
+        diagnostic_names.add(Path(target.get("output_name") or name).stem + ".diagnostics.csv")
         frames["expected"] += 1
+        if is_raw_pack:
+            continue  # every target names frames.ocraw; its frames are checked below
         path = root / name
         if not path.is_file():
             frames["missing"].append(name)
@@ -721,10 +938,7 @@ def run_status(output_dir: str | Path) -> dict:
                 "missing": [], "size_mismatch": [], "without_intent": [],
                 "manifest_present": (diagnostics_dir / DIAGNOSTICS_MANIFEST_NAME).is_file(),
                 "unexpected_entries": []}
-        diagnostic_names = set()
-        for name in sorted(expected_names):
-            diagnostic = Path(name).stem + ".diagnostics.csv"
-            diagnostic_names.add(diagnostic)
+        for diagnostic in sorted(diagnostic_names):
             diag["expected"] += 1
             path = diagnostics_dir / diagnostic
             if not path.is_file():
@@ -753,26 +967,15 @@ def run_status(output_dir: str | Path) -> dict:
         if diagnostics_dir.parent == root:
             expected_entries.add(diagnostics_dir.name)
 
-    is_raw_pack = options.get("format") == "raw-pack"
     if is_raw_pack:
         # In raw-pack mode frames live inside frames.ocraw instead of per-frame .bin files.
         pack_path = root / RAW_PACK_FILE_NAME
-        frames["missing"].clear()
-        frames["without_intent"].clear()
-        frames["size_mismatch"].clear()
-        frames["rows_mismatch"].clear()
-        problems[:] = [p for p in problems if not p.endswith("frame file(s) missing") and "frame file(s)" not in p]
         expected_entries.add(RAW_PACK_FILE_NAME)
         if not pack_path.is_file():
             problems.append(f"raw-pack container {RAW_PACK_FILE_NAME} is missing")
         else:
             try:
-                hdr = read_raw_pack_header(pack_path)
-                frames["present"] = int(hdr["frame_count"])
-                if hdr["frame_count"] != len(targets):
-                    problems.append(
-                        f"raw-pack header reports {hdr['frame_count']} frames, contract expects {len(targets)}"
-                    )
+                _check_pack_frames(pack_path, targets, frames, problems)
             except (OSError, ValueError) as exc:
                 problems.append(f"raw-pack container unreadable: {exc}")
     raw = any(name.endswith(".bin") for name in expected_names) or options.get("format") in ("raw", "raw-pack")
@@ -839,5 +1042,5 @@ __all__ = [
     "engine_metadata", "run_status",
     "RAW_PACK_FORMAT", "RAW_PACK_FILE_NAME", "RAW_PACK_MANIFEST_NAME",
     "RAW_PACK_RECORD_BYTES", "RAW_PACK_GRID_DTYPE", "RAW_PACK_FRAME_DTYPE",
-    "read_raw_pack_header", "RawPackReader",
+    "read_raw_pack_header", "raw_pack_commit_status", "RawPackReader",
 ]

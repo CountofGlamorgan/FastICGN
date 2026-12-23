@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -256,8 +257,10 @@ std::string digestFdRange(int fd, uint64_t offset, uint64_t length) {
 
 bool loadPackCommits(const fs::path& commits_path,
                      std::map<uint32_t, PackCommitRecord>& out,
+                     bool& torn_tail,
                      std::string& error) {
   out.clear();
+  torn_tail = false;
   if (!fs::exists(fs::symlink_status(commits_path))) {
     return true;
   }
@@ -271,8 +274,18 @@ bool loadPackCommits(const fs::path& commits_path,
   while (std::getline(in, line)) {
     ++line_no;
     if (line.empty()) continue;
+    Json j;
     try {
-      Json j = opencorr_cli_io::parseJson(line, commits_path.string() + ":" + std::to_string(line_no));
+      j = opencorr_cli_io::parseJson(line, commits_path.string() + ":" + std::to_string(line_no));
+    } catch (const std::exception& ex) {
+      if (in.eof()) { // getline() found no newline: the last line
+        torn_tail = true;
+        return true;
+      }
+      error = std::string("malformed pack commit record: ") + ex.what();
+      return false;
+    }
+    try {
       if (!j.is_object() || j.value("schema_version", 0) != 1) {
         error = "invalid pack commit schema at line " + std::to_string(line_no);
         return false;
@@ -306,6 +319,23 @@ bool loadPackCommits(const fs::path& commits_path,
   return true;
 }
 
+uint64_t closePackCommitsTail(int fd, const fs::path& commits_path) {
+  std::ifstream in(commits_path, std::ios::binary);
+  const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  const size_t start = text.rfind('\n') + 1; // 0 without a newline
+  if (start == text.size()) return 0;
+  try {
+    (void)opencorr_cli_io::parseJson(text.substr(start), commits_path.string());
+  } catch (const std::exception&) {
+    if (::ftruncate(fd, static_cast<off_t>(start)) != 0)
+      throw std::system_error(errno, std::generic_category(), "truncate " + commits_path.string());
+    return text.size() - start;
+  }
+  if (::write(fd, "\n", 1) != 1)
+    throw std::system_error(errno, std::generic_category(), "write " + commits_path.string());
+  return 0;
+}
+
 PackVerifyResult verifyPackContainer(const fs::path& pack_path,
                                      const fs::path& commits_path,
                                      const std::string& expected_contract_digest_hex,
@@ -315,7 +345,7 @@ PackVerifyResult verifyPackContainer(const fs::path& pack_path,
                                      uint32_t expected_schema) {
   PackVerifyResult res;
   std::string commit_err;
-  if (!loadPackCommits(commits_path, res.commits, commit_err)) {
+  if (!loadPackCommits(commits_path, res.commits, res.torn_tail, commit_err)) {
     res.error = commit_err;
     return res;
   }

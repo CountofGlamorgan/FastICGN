@@ -38,7 +38,12 @@ def summarize_fullfield_run(
     """Compute a compact displacement, strain, and uncertainty summary for a run directory.
 
     Supports ``frames.ocraw`` (schemas 0/1/2), per-frame ``.bin``, and ``.csv``
-    outputs without re-running the GPU.
+    outputs without re-running the GPU. Of a container only the committed frames count
+    (``fasticgn_io.raw_pack_commit_status``): ``frames`` is their number, and
+    ``frames_committed``, ``frames_total``, ``frames_complete`` and ``warnings`` say
+    whether the container is complete (None for per-file outputs, and for a bare
+    container nothing can confirm). One without a committed frame raises
+    ``RawFormatError``.
     """
     directory = Path(frame_dir)
     pack_path = directory / fio.RAW_PACK_FILE_NAME
@@ -49,6 +54,9 @@ def summarize_fullfield_run(
     storage_format: str = "unknown"
     domain_info: dict[str, Any] | None = None
     frame_count = 0
+    commit_report: dict[str, Any] = {
+        "frames_committed": None, "frames_total": None, "frames_complete": None, "warnings": [],
+    }
     poi_count: int | None = None
 
     u_chunks: list[np.ndarray] = []
@@ -73,13 +81,15 @@ def summarize_fullfield_run(
         with fio.RawPackReader(pack_path) as reader:
             schema_id = int(reader.header.get("schema", 0))
             schema_name = getattr(reader, "schema_name", None)
-            frame_count = reader.frame_count
+            committed = reader.select_frames()
+            commit_report = reader.commit_report()
+            frame_count = len(committed)
             poi_count = reader.poi_count
             limit = frame_count if max_sample_frames is None else min(frame_count, max(1, int(max_sample_frames)))
             indices = (
-                range(frame_count)
+                committed
                 if limit == frame_count
-                else np.linspace(0, frame_count - 1, limit, dtype=int).tolist()
+                else [committed[i] for i in np.linspace(0, frame_count - 1, limit, dtype=int)]
             )
             for idx in indices:
                 p = reader.frame_payload(int(idx))
@@ -157,6 +167,7 @@ def summarize_fullfield_run(
         "schema_id": schema_id,
         "schema_name": schema_name,
         "frames": frame_count,
+        **commit_report,
         "poi_count": poi_count,
         "valid_ratio": round(float(valid_total / rows_total), 6) if rows_total else None,
         "zncc_median": round(float(np.median(zncc_all)), 6) if zncc_all.size else None,
