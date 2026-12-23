@@ -13,15 +13,17 @@
 
 - **源码仓库**：`/home/chonglang/opencorr-gpu-mvp-src`（git，`master`）。
 - **生产目录**：`/home/chonglang/opencorr-gpu-mvp-build/`
-  - `opencorr_cli_cuda_mvp`：生产 binary，不在 git 工作树里。2026-11-27 22:55 上产
-    （master `209f0f7`，完整 2.0 引擎），`--version` 为 `git_hash=209f0f7935f4`、
-    `version=1.0.0`、`build_date=2026-11-27T14:53:16Z`，sha256
-    `8f02a12468da1ca02561764df42d22a0d3ea1c40f216cfdaa0023fd750e5c161`；同目录一并安装有
-    C99/DLPack 零拷贝流式库 `libfasticgn_capi.so`（sha256 `7281691c…`）与 `image_input_depth_probe`。
-    产出它的耐久构建树是 `/home/chonglang/opencorr-gpu-mvp-build-20261127-v2/`。
-  - 上一版的回滚备份是同目录的
-    `opencorr_cli_cuda_mvp.pre-v2-20261127T225502+0800-c47d3b5c768f.bak`
-    （`git_hash=c47d3b5c768f`，sha256 `22575d52…`）。
+  - `opencorr_cli_cuda_mvp`：生产 binary，不在 git 工作树里。2026-12-23 09:47 上产
+    （master `3d912c8`，含 2026-12-22 代码审阅的修复），`--version` 为 `git_hash=3d912c8819ef`、
+    `version=1.0.0`、`build_date=2026-12-23T01:44:03Z`，sha256
+    `34eaaecc1dd03f5a7b48a4d36f222457ce25a7f56eaffc0f0bd22bd2ac5299a5`。同目录的 C99/DLPack
+    零拷贝流式库 `libfasticgn_capi.so`（sha256 `636066bf…`）同时更换；`image_input_depth_probe`
+    仍是 2026-11-28 装的那份。
+    产出它们的耐久构建树是 `/home/chonglang/opencorr-gpu-mvp-build-20261223-review/`。源码仓库
+    `build/` 下的三个链接指向这棵树，`fasticgn` 包先从那里找库，所以上产时链接要一起改。
+  - 上一版（`git_hash=209f0f7935f4`）的回滚备份在同目录：
+    `opencorr_cli_cuda_mvp.pre-reviewfix-20261223T094723+0800-209f0f7935f4.bak`（sha256 `8f02a124…`）和
+    `libfasticgn_capi.so.pre-reviewfix-20261223T094723+0800-209f0f7935f4.bak`（sha256 `7281691c…`）。
   - 同目录的其他 `*.bak`、`opencorr_cli_cuda_mvp_v1`…`_v11_hibit`、`*_working` 等是历史
     binary，只用于回滚和对照。早于 2B（2026-09-17）的历史备份不认输出 ledger（`.opencorr-state/`），
     **不得**用来续跑已有输出目录。
