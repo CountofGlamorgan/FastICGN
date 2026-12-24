@@ -250,6 +250,41 @@ removes points you need, re-check with a larger subset. Integer shifts test the
 plumbing, not sub-pixel accuracy, and this repository ships no sub-pixel
 resampling tool.
 
+### Interpolation bias
+
+Between pixels the target image is interpolated, and the error of the
+interpolant becomes a displacement error. It is zero at whole and half pixels,
+largest near a quarter pixel, and repeats with every pixel. The default cubic
+kernel (4x4 pixels, OpenCorr's) is accurate to a few thousandths of a pixel on
+speckle that is several pixels wide. On finer speckle it is not: in 15 sessions
+of laboratory high-speed video (8-bit, subset 15), static images shifted by
+known amounts read up to 0.018 to 0.025 px too large, depending on the session.
+Averaging points does not reduce this error.
+
+The error of a slip is the difference of the errors of the two sides, so it
+depends on how each side moved and not only on the slip. Sides that move by
+equal amounts in opposite directions add their errors up. In the same images a
+true slip of 200 µm read 24 µm too high that way, 11 µm too high with only one
+side moving, and 20 µm too low with half a pixel of common motion on top.
+
+`--interp quintic` uses a quintic B-spline (6x6 pixels, coefficients solved
+over the whole image). Medians over the same sessions (0.63 to 0.78 mm per
+pixel):
+
+| | default | `--interp quintic` |
+| --- | ---: | ---: |
+| largest bias of one side | 0.020 px | 0.0035 px |
+| error at a true slip of 50 / 200 / 300 µm, equal and opposite sides | +7.9 / +24.0 / +26.4 µm | +1.1 / +3.6 / +4.7 µm |
+| static slip noise | 2.91 µm | 2.56 µm |
+
+It costs time: 800 frames streamed from memory on an RTX 6000 Ada took 1.27
+times as long as the default for a region of 100 782 POIs and 1.40 times for
+the full field of 171 024. At very low contrast (16 grey levels with noise of
+4) about one point in a hundred more failed to converge. Its displacements
+differ from the default ones, so use one interpolant for everything you
+compare. A run directory cannot be resumed with the other one, and raw
+manifests record `engine.interp`.
+
 A CPU/GPU comparison on your own frames is another cheap check: run the same
 full-field CSV command once with `--gpu-bin` pointing at a CUDA build and once
 at a `cpu-only` build (two output directories), then

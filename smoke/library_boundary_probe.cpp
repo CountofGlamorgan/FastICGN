@@ -19,8 +19,9 @@
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
 #include <cuda_runtime.h>
 #include "fftcc2d_cuda.h"
-#include "icgn2d1_cuda_mvp.h"
 #endif
+#include "icgn2d1_cuda_mvp.h"
+#include "icgn2d2_cuda.h"
 #ifdef OPENCORR_HAS_FFTW
 #include "oc_fftcc.h"
 #endif
@@ -244,6 +245,10 @@ int main() {
     cacheTest([]{return std::make_unique<FFTCC2DCuda>(15,7);});
     gpuImageSizeMismatch();
     gpuIcgnSharedMemoryDecouplingAndQ4();
+#else
+    // The vendored CPU solvers only have the cubic kernel: no silent fallback.
+    rejects("CPU-quintic-first-order",[]{ICGN2D1CudaMvp solver(7,7,.001f,10);solver.setInterpMode(CudaInterpMode::Quintic);});
+    rejects("CPU-quintic-second-order",[]{ICGN2D2Cuda solver(7,7);solver.setInterpMode(opencorr_gpu::InterpMode::Quintic);});
 #endif
 #ifdef OPENCORR_HAS_FFTW
     for(auto r:std::vector<std::pair<int,int>>{{7,15},{15,7},{0,0},{-1,-1},{23171,23171}})

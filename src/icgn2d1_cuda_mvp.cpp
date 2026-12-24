@@ -272,6 +272,12 @@ void ICGN2D1CudaMvp::setIterationKernelMode(ICGN2D1IterationKernelMode mode)
 
 void ICGN2D1CudaMvp::setInterpMode(CudaInterpMode mode)
 {
+#ifndef OPENCORR_GPU_MVP_USE_CUDA
+  if (mode == CudaInterpMode::Quintic)
+  {
+    throw std::invalid_argument("ICGN2D1CudaMvp: quintic interpolation requires a CUDA build");
+  }
+#endif
   if (impl_->interp_mode != mode)
   {
     impl_->interp_mode = mode;

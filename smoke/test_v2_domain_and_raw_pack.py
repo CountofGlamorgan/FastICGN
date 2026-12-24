@@ -484,22 +484,23 @@ class V2DomainAndRawPackTests(unittest.TestCase):
         ])
         self.assertEqual(r_bad2.returncode, 2)
 
-    def test_uncertainty_is_refused_without_cuda(self) -> None:
+    def test_cuda_only_options_are_refused_without_cuda(self) -> None:
         # code-review-2026-12-22 R17: a CPU-only build used to exit 0 and write NaN sigmas.
         if IS_CUDA:
             self.skipTest("CPU-only builds")
-        sf_csv = self.root / "uncert_refused.csv"
-        out_u = self.root / "out_uncert_refused"
-        for cmd, output in (
-            ([str(self.ref_path), str(self.tar_paths[0]), "5", "4", str(sf_csv),
-              "--uncertainty", "--output-format", "csv"], sf_csv),
-            (["--multi-frame", "--ref", str(self.ref_path), "--tar-list", str(self.tar_list_3),
-              "--output-dir", str(out_u), "--output-format", "raw-pack", "--uncertainty", "5", "4"], out_u),
-        ):
-            refused = run_cli(cmd)
-            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-            self.assertIn("--uncertainty requires a CUDA build", refused.stderr)
-            self.assertFalse(output.exists(), output)
+        sf_csv = self.root / "refused.csv"
+        out_u = self.root / "out_refused"
+        for option in (["--uncertainty"], ["--interp", "quintic"]):
+            for cmd, output in (
+                ([str(self.ref_path), str(self.tar_paths[0]), "5", "4", str(sf_csv),
+                  "--output-format", "csv"], sf_csv),
+                (["--multi-frame", "--ref", str(self.ref_path), "--tar-list", str(self.tar_list_3),
+                  "--output-dir", str(out_u), "--output-format", "raw-pack", "5", "4"], out_u),
+            ):
+                refused = run_cli(cmd + option)
+                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                self.assertIn(" ".join(option) + " requires a CUDA build", refused.stderr)
+                self.assertFalse(output.exists(), output)
 
         # The other options of the test below do not need CUDA.
         r_sf = run_cli([
@@ -517,6 +518,49 @@ class V2DomainAndRawPackTests(unittest.TestCase):
         self.assertEqual(r_mf.returncode, 0, r_mf.stderr)
         contract = json.loads((out_lut / ".opencorr-state/contract.json").read_text(encoding="utf-8"))
         self.assertEqual(contract["options"].get("interp"), "lut")
+
+    def test_quintic_interpolation_is_recorded_and_never_mixed(self) -> None:
+        if not IS_CUDA:
+            self.skipTest("--interp quintic requires a CUDA build")
+        unknown = run_cli([str(self.ref_path), str(self.tar_paths[0]), "5", "4", str(self.root / "x.csv"),
+                           "--interp", "septic"])
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn("--interp must be auto, lut, onthefly, or quintic", unknown.stderr)
+
+        for order in ("1", "2"):
+            def multi(out: Path, *interp: str) -> subprocess.CompletedProcess[str]:
+                return run_cli([
+                    "--multi-frame", "--ref", str(self.ref_path), "--tar-list", str(self.tar_list_3),
+                    "--output-dir", str(out), "--output-format", "raw-pack", "--shape-order", order,
+                    "--skip-fftcc", *interp, "5", "4",
+                ])
+            payload, engine = {}, {}
+            for name, interp in (("cubic", ()), ("quintic", ("--interp", "quintic"))):
+                out = self.root / f"interp_{name}_{order}"
+                run = multi(out, *interp)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                payload[name] = (out / "frames.ocraw").read_bytes()
+                engine[name] = json.loads((out / "manifest.opencorr-raw-pack.json").read_text(encoding="utf-8"))["engine"]
+                self.assertEqual("quintic B-spline" in run.stderr, name == "quintic")
+            self.assertNotEqual(payload["cubic"], payload["quintic"])
+            self.assertEqual(engine["quintic"].get("interp"), "quintic")
+            self.assertNotIn("interp", engine["cubic"])
+            contract = json.loads((self.root / f"interp_quintic_{order}/.opencorr-state/contract.json").read_text(encoding="utf-8"))
+            self.assertEqual(contract["options"].get("interp"), "quintic")
+            # Neither tree can be continued with the other interpolant.
+            for name, interp in (("quintic", ()), ("cubic", ("--interp", "quintic"))):
+                out = self.root / f"interp_{name}_{order}"
+                self.assertNotEqual(multi(out, *interp).returncode, 0)
+                self.assertEqual((out / "frames.ocraw").read_bytes(), payload[name])
+
+            tables = []
+            for interp in ((), ("--interp", "quintic")):
+                csv_path = self.root / f"single_{order}_{len(interp)}.csv"
+                run = run_cli([str(self.ref_path), str(self.tar_paths[0]), "5", "4", str(csv_path),
+                               "--shape-order", order, *interp])
+                self.assertEqual(run.returncode, 0, run.stderr)
+                tables.append(csv_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(*tables)
 
     def check_sigmas(self, records: list[tuple[float, ...]]) -> None:
         """records: (zncc, sigma_u, sigma_v, sigma_uy, cov_u_uy) per POI."""

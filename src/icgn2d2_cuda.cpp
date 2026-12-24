@@ -146,6 +146,10 @@ void ICGN2D2Cuda::setInterpMode(InterpMode mode)
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   icgn2d2CudaSetInterpMode(*impl_->backend, mode);
 #else
+  if (mode == InterpMode::Quintic)
+  {
+    throw std::invalid_argument("ICGN2D2Cuda: quintic interpolation requires a CUDA build");
+  }
   impl_->interp_mode = mode;
 #endif
 }

@@ -224,6 +224,7 @@ if(OPENCORR_GPU_MVP_ENABLE_CUDA)
   find_package(CUDAToolkit REQUIRED)
 
   target_sources(opencorr_gpu_mvp_core PRIVATE
+    src/quintic_bspline_cuda.cu
     src/icgn2d1_cuda_mvp.cu
     src/fftcc2d_cuda.cpp
     src/fftcc2d_cuda.cu
@@ -446,6 +447,9 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
       target_link_libraries(icgn2d2_parity_probe PRIVATE opencorr_gpu_mvp_core)
       add_test(NAME icgn2d2_parity COMMAND icgn2d2_parity_probe)
     endif()
+    add_executable(quintic_spline_probe smoke/quintic_spline_probe.cpp)
+    target_link_libraries(quintic_spline_probe PRIVATE opencorr_gpu_mvp_core)
+    add_test(NAME quintic_spline COMMAND quintic_spline_probe)
   else()
     add_executable(cpu_lifecycle_probe smoke/cpu_lifecycle_probe.cpp)
     target_link_libraries(cpu_lifecycle_probe PRIVATE opencorr_gpu_mvp_core)
@@ -546,6 +550,9 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
   endif()
   if(TARGET icgn2d2_parity_probe)
     set_tests_properties(icgn2d2_parity PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
+  endif()
+  if(TARGET quintic_spline_probe)
+    set_tests_properties(quintic_spline PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
   endif()
   set_tests_properties(version_metadata PROPERTIES LABELS "cpu;unit")
   if(OPENCORR_GPU_MVP_ENABLE_CUDA)

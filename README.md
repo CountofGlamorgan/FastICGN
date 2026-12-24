@@ -13,7 +13,8 @@ processed as one streaming job rather than as N independent image pairs.
 The numerical definition is upstream OpenCorr's, which is vendored in `src/`
 (see [`NOTICE.md`](NOTICE.md)); FastICGN adds GPU-resident sequence loops,
 first- and second-order CUDA IC-GN kernels, batched cuFFT FFTCC with square and
-rectangular subsets, on-the-fly cubic B-spline interpolation (`--interp`),
+rectangular subsets, on-the-fly cubic and optional quintic B-spline
+interpolation (`--interp`),
 per-POI analytical Cramér-Rao uncertainty (`--uncertainty`), compute-domain
 ROI/mask pruning (`--compute-roi`, `--mask`), single-file `frames.ocraw`
 containers (`--output-format raw-pack`), a pure-C99 zero-copy streaming library
@@ -31,7 +32,9 @@ checked resumable output, and an 11-tool MCP server. Both are MPL-2.0.
   (`--subset-size WxH` / `--subset-radius Rx,Ry`), second-order 12-parameter
   quadratic warps (`--shape-order 2`), on-the-fly cubic B-spline interpolation
   (`--interp auto|lut|onthefly`, automatically avoiding large lookup tables
-  above 4 Mpx), and zero-overhead analytical per-POI uncertainty
+  above 4 Mpx; `--interp quintic` trades some speed for less
+  [interpolation bias](docs/quality-checks.md#interpolation-bias) on fine
+  speckle), and zero-overhead analytical per-POI uncertainty
   (`--uncertainty`, propagating into `cod_sigma_um` with cross-covariance).
 - **Single-file containers & zero-copy Python/DLPack streaming.** Besides
   per-frame CSV and 36-byte `.bin`, `--output-format raw-pack` writes a single
@@ -443,7 +446,7 @@ for frame, records in fasticgn_io.iter_frames("out/manifest.opencorr-raw.json"):
 | --- | --- | --- |
 | Tiered gate | `scripts/verify.sh --tier static` (then `quick`, `gpu`, `lab`) | the checks below grouped by what the machine has, one exit code and a JSON report; see [`smoke/README.md`](smoke/README.md) |
 | Self-check | `bash smoke/selfcheck.sh` | the build runs end to end on synthetic data; GPU and CPU agree when `opencorr_cli_cpu` is built |
-| ctest | `ctest --preset cpu-only` / `--preset cuda-tests` | library boundaries, output integrity, the CLI's own interface (`--help`, `--version`, status line, `--quiet`, bit-depth warnings, resume contract, `--verify-only`), version metadata, parity-checker unit tests, out-of-bounds rejection, whole-frame fallback merge, sub-pixel accuracy on noisy speckle with the CLI's numeric defaults, C99/DLPack ABI probe, zero-texture reference subsets rejected before iterating, compute-domain/`raw-pack` container integrity, the two sequence loops against each other (`--poi-fallback-backoff` schedule on `cpu-only`), and the seeding and fallback of second-order sequences, plus CPU sequences at 1 and 4 threads (`cpu-only`, 15 tests) or cache lifecycle, multi-thread registries, GPU-resident sequence loops, on-the-fly spline/uncertainty/rectangular subsets, and second-order `ICGN2D2Cuda` parity (`cuda-tests`, 18 tests); labels for `ctest -L` are in [`smoke/README.md`](smoke/README.md) |
+| ctest | `ctest --preset cpu-only` / `--preset cuda-tests` | library boundaries, output integrity, the CLI's own interface (`--help`, `--version`, status line, `--quiet`, bit-depth warnings, resume contract, `--verify-only`), version metadata, parity-checker unit tests, out-of-bounds rejection, whole-frame fallback merge, sub-pixel accuracy on noisy speckle with the CLI's numeric defaults, C99/DLPack ABI probe, zero-texture reference subsets rejected before iterating, compute-domain/`raw-pack` container integrity, the two sequence loops against each other (`--poi-fallback-backoff` schedule on `cpu-only`), and the seeding and fallback of second-order sequences, plus CPU sequences at 1 and 4 threads (`cpu-only`, 15 tests) or cache lifecycle, multi-thread registries, GPU-resident sequence loops, on-the-fly spline/uncertainty/rectangular subsets, second-order `ICGN2D2Cuda` parity, and quintic interpolation against a double-precision reference (`cuda-tests`, 19 tests); labels for `ctest -L` are in [`smoke/README.md`](smoke/README.md) |
 | Interfaces | `HOME="$(mktemp -d)" python3 -m unittest discover -s pipeline` | pipeline and MCP contracts against a fake binary; they also pass with your real `HOME` (the pipeline tests ignore `~/.config/fasticgn/config.toml`), the throwaway one just keeps the run clean |
 | Generated docs | `python3 pipeline/sync_agent_docs.py --check` | the pitfall list in `docs/lab/simulacrum.md` matches `interface_contract.json` |
 | Licences | `python3 smoke/check_license_headers.py` | headers present, vendored files unmodified |
@@ -520,8 +523,8 @@ CLI behaviour:
 - `opencorr_cli_cuda_mvp --version` prints a title line and then `name=`, `git_hash=`, `build_date=`, `version=`, `git_dirty=`, `backend=` and `fftw=`, in that order. `version` is the semantic version (the CMake project version, with `-dev` between releases; `CITATION.cff` carries it with a leading `v`), `git_dirty` is `1` when tracked files differed from `git_hash` when the binary was built (`unknown` outside a git checkout), `backend` is `cuda` or `cpu`, and `fftw` says whether the FFTW CPU FFTCC is built in. `--help` (or `-h`) prints the usage text and every option with its default on stdout and exits 0; it is recognised anywhere except as the value of an option and after `--verify-only`. Usage errors print the usage text on stderr and exit 1.
 - Every computing run ends with one JSON status line on stdout, also when it fails; `--quiet` drops the per-frame progress lines from stderr. See [process output](docs/output-format.md#process-output).
 - `OPENCORR_GPU_MVP_ENABLE_CUDA=OFF` builds the CPU backend through OpenCorr's `ICGN2D1` and FFTW. It supports the same multi-frame lifecycle, including default skip/fallback, without CUDA. Runtime ICGN timing labels identify the CPU backend.
-- CPU mode accepts `--gpu-device` and `--kernel` for command compatibility but does not use GPU devices or CUDA kernels; `--dual-gpu` and `--uncertainty` are rejected in a CPU-only build.
-- The CUDA path precomputes target-image bicubic coefficient matrices, reference gradients, and per-POI Hessian data before the ICGN loop, which runs one warp per POI by default (`--kernel warp`) or one block per POI with `--kernel legacy`. Launch configuration is logged at runtime, including dynamic shared-memory requirements and any opt-in above the default device limit.
+- CPU mode accepts `--gpu-device` and `--kernel` for command compatibility but does not use GPU devices or CUDA kernels; `--dual-gpu`, `--uncertainty` and `--interp quintic` are rejected in a CPU-only build.
+- The CUDA path precomputes target-image bicubic coefficient matrices (none with `--interp onthefly`, one quintic coefficient per pixel with `--interp quintic`), reference gradients, and per-POI Hessian data before the ICGN loop, which runs one warp per POI by default (`--kernel warp`) or one block per POI with `--kernel legacy`. Launch configuration is logged at runtime, including dynamic shared-memory requirements and any opt-in above the default device limit.
 - CSV rows with `zncc < 0` are failure/status rows, not valid measurements. Their `u` and `v` values are retained diagnostic state (initial seed, previous-frame seed, or last failed iteration) and must be excluded from displacement/COD analysis.
 - Numeric CLI arguments are parsed strictly. Empty values, non-numeric suffixes such as `15px`, non-finite values, zero or negative subset/grid/thread/iteration values, and unknown options fail with a non-zero exit code.
 - `--output-format raw` replaces the `.csv` extension with `.bin` and writes one little-endian 36-byte record per POI, plus a JSON manifest (`manifest.opencorr-raw.json` in multi-frame mode) describing the record layout and per-frame files. Use raw for production throughput, then run `smoke/raw_to_csv.py --manifest <raw-dir>/manifest.opencorr-raw.json --out-dir <csv-dir>` when downstream tools need the legacy per-frame CSV layout. `smoke/verify_raw_vs_csv.py` cross-checks raw output against a CSV run of the same job. The default remains CSV.
@@ -545,7 +548,7 @@ Validation and release helpers:
 
 Boundary behavior:
 
-- A POI whose warped target subset has any sample outside the bicubic interpolation domain (`x < 1`, `y < 1`, `x >= width - 2`, or `y >= height - 2`) is rejected with `zncc = -3` in that iteration, before any substituted value can enter the correlation, by the CPU backend and by both CUDA kernels alike; raw manifests record this as `"oob_policy": "geometric-v1"`. The rule, its history and the separate CUDA-only reference-side rejection are documented in [output format: out-of-bounds target subsets](docs/output-format.md#out-of-bounds-target-subsets).
+- A POI whose warped target subset has any sample outside the interpolation domain (`x < 1`, `y < 1`, `x >= width - 2`, or `y >= height - 2`) is rejected with `zncc = -3` in that iteration, before any substituted value can enter the correlation, by the CPU backend and by both CUDA kernels alike; raw manifests record this as `"oob_policy": "geometric-v1"`. The rule, its history and the separate CUDA-only reference-side rejection are documented in [output format: out-of-bounds target subsets](docs/output-format.md#out-of-bounds-target-subsets).
 
 Dynamic shared-memory notes:
 

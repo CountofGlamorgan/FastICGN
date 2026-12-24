@@ -205,6 +205,7 @@ Written for this project and licensed MPL-2.0 under the copyright in section 1:
 - `src/device_sequence_loop.{h,cu}`, `src/sequence_domain.{h,cpp}`, `src/ocraw_pack.{h,cpp}`
 - `src/fftcc2d_cuda.{h,cpp,cu}`, `src/fftcc2d_rect_cpu.{h,cpp}`
 - `src/icgn2d1_cuda_mvp.{h,cpp,cu}`, `src/icgn2d2_cuda.{h,cpp,cu}`
+- `src/quintic_bspline_cuda.{h,cu}`
 - `src/fasticgn_c_api.cpp`
 - `src/opencorr_gpu_mvp_version.h.in`
 - `CMakeLists.txt`, `cmake/fasticgn_version_header.cmake`,

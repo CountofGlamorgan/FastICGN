@@ -15,7 +15,8 @@ FastICGN 用数字图像相关（DIC）从图像序列里测全场位移：FFT �
 数值定义来自上游 OpenCorr（源码 vendored 在 `src/`，见 [`NOTICE.md`](../NOTICE.md)）；
 FastICGN 提供一阶与二阶 CUDA IC-GN kernel、支持正方形与矩形子区（`--subset-size WxH`）
 的 batched cuFFT FFTCC、免查表 On-the-Fly 三次样条插值（`--interp auto|lut|onthefly`，
-超过 4 Mpx 自动省去巨型系数表显存）、逐点解析不确定度（`--uncertainty`）、
+超过 4 Mpx 自动省去巨型系数表显存）、可选的五次 B 样条插值（`--interp quintic`，细散斑上插值偏差更小，
+位移数值会变，仅 CUDA 构建）、逐点解析不确定度（`--uncertainty`）、
 有效计算域裁剪（`--compute-roi` / `--mask`）、单文件 4096 B 页对齐容器
 `frames.ocraw`（`--output-format raw-pack`，支持 28 / 44 / 52 字节三种 schema）、
 纯 C99 零拷贝流式库 `libfasticgn_capi.so` + `python/fasticgn`（零拷贝 NumPy /

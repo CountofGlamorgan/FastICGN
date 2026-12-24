@@ -297,10 +297,16 @@ bool buildRefInternal(opencorr::Image2D&& img,
     setError("shape_order must be 1 or 2");
     return false;
   }
-  if (cfg.interp_mode < FASTICGN_INTERP_AUTO || cfg.interp_mode > FASTICGN_INTERP_ONTHEFLY) {
-    setError("interp_mode must be 0 (AUTO), 1 (LUT), or 2 (ONTHEFLY)");
+  if (cfg.interp_mode < FASTICGN_INTERP_AUTO || cfg.interp_mode > FASTICGN_INTERP_QUINTIC) {
+    setError("interp_mode must be 0 (AUTO), 1 (LUT), 2 (ONTHEFLY), or 3 (QUINTIC)");
     return false;
   }
+#ifndef OPENCORR_GPU_MVP_USE_CUDA
+  if (cfg.interp_mode == FASTICGN_INTERP_QUINTIC) {
+    setError("interp_mode 3 (QUINTIC) requires a CUDA build");
+    return false;
+  }
+#endif
 
   opencorr_domain::ComputeRoi roi;
   roi.enabled = (cfg.roi_enabled != 0);

@@ -251,6 +251,22 @@ int main() {
 #endif
   fasticgn_ref_destroy(ref);
 
+  // Quintic interpolation, both shape orders: host and device targets, or a refusal
+  rcfg.interp_mode = FASTICGN_INTERP_QUINTIC;
+  for (int order : {1, 2}) {
+    rcfg.shape_order = order;
+    ref = nullptr;
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+    CHECK(fasticgn_ref_create_host(ref_u8.data(), &rcfg, &ref) == 0, "ref_create quintic, order " << order);
+    if (checkDeviceTargets(ref, order, W, {tar1_u8, tar2_u8}) != 0) return 1;
+    fasticgn_ref_destroy(ref);
+#else
+    CHECK(fasticgn_ref_create_host(ref_u8.data(), &rcfg, &ref) != 0 && ref == nullptr, "CPU-only quintic must be refused, order " << order);
+    CHECK(std::strstr(fasticgn_last_error(), "requires a CUDA build") != nullptr, "CPU-only quintic error, order " << order);
+#endif
+  }
+  rcfg.interp_mode = FASTICGN_INTERP_AUTO;
+
   // 3. Second-order schema 2 (SecondOrder52)
   rcfg.shape_order = 2;
   rcfg.mask_u8 = nullptr;

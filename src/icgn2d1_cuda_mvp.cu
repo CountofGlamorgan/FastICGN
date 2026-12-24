@@ -25,6 +25,8 @@
 
 #include <cuda_runtime.h>
 
+#include "quintic_bspline_cuda.h"
+
 namespace opencorr
 {
 namespace
@@ -115,9 +117,12 @@ struct CudaBuffers
   float* d_ref_grad_x = nullptr;
   float* d_ref_grad_y = nullptr;
   float* d_tar_b = nullptr;
+  float* d_tar_quintic = nullptr;
   size_t tar_capacity_pixels = 0;
   size_t tar_b_capacity_pixels = 0;
-  bool tar_use_on_the_fly = false;
+  size_t tar_quintic_capacity_floats = 0;
+  // The mode the resident target was prepared for; never Auto.
+  CudaInterpMode tar_interp = CudaInterpMode::Lut;
   bool tar_external_view = false;
   const float* d_tar_external = nullptr;
   float* h_tar = nullptr;
@@ -190,11 +195,20 @@ __global__ void gatherPrecomputedPoiKernel(const int* __restrict__ indices, int 
                                            float* __restrict__ dst_inv_hessian,
                                            GpuPoiOutput* __restrict__ dst_poi_precompute);
 
-inline bool resolveOnTheFlyInterp(CudaInterpMode mode, int width, int height) noexcept
+inline CudaInterpMode resolveInterpMode(CudaInterpMode mode, int width, int height) noexcept
 {
-  if (mode == CudaInterpMode::OnTheFly) return true;
-  if (mode == CudaInterpMode::Lut) return false;
-  return static_cast<size_t>(width) * static_cast<size_t>(height) > kAutoOnTheFlyPixelThreshold;
+  if (mode != CudaInterpMode::Auto) return mode;
+  return static_cast<size_t>(width) * static_cast<size_t>(height) > kAutoOnTheFlyPixelThreshold
+      ? CudaInterpMode::OnTheFly
+      : CudaInterpMode::Lut;
+}
+
+// A prepared target can only be lent between solvers of one interpolant: the
+// borrower computes with the coefficients it is given, whatever its own mode.
+// Auto, Lut and OnTheFly are one cubic kernel; Quintic is another interpolant.
+inline bool sameInterpolant(CudaInterpMode a, CudaInterpMode b) noexcept
+{
+  return (a == CudaInterpMode::Quintic) == (b == CudaInterpMode::Quintic);
 }
 
 inline const float* activeTarPtr(const CudaBuffers& buffers) noexcept
@@ -202,12 +216,23 @@ inline const float* activeTarPtr(const CudaBuffers& buffers) noexcept
   return buffers.tar_external_view ? buffers.d_tar_external : buffers.d_tar;
 }
 
+// What the iteration kernels sample; nullptr while the mode's data is missing.
 inline const float* activeTarSamplePtr(const CudaBuffers& buffers) noexcept
 {
-  return buffers.tar_use_on_the_fly ? activeTarPtr(buffers) : buffers.d_tar_b;
+  switch (buffers.tar_interp)
+  {
+    case CudaInterpMode::OnTheFly:
+      return activeTarPtr(buffers);
+    case CudaInterpMode::Quintic:
+      return buffers.d_tar_quintic != nullptr
+          ? opencorr_gpu::quinticOrigin(buffers.d_tar_quintic, buffers.tar_width)
+          : nullptr;
+    default:
+      return buffers.d_tar_b;
+  }
 }
 
-template <bool Indexed = false, bool OnTheFly = false>
+template <bool Indexed = false, CudaInterpMode Interp = CudaInterpMode::Lut>
 __global__ void icgnIterationKernel(const float* __restrict__ tar_data, int tar_width, int tar_height,
                                     const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
                                     int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
@@ -227,7 +252,7 @@ enum class WarpSampleCacheMode
   NoCache
 };
 
-template <WarpSampleCacheMode CacheMode, bool Indexed = false, bool OnTheFly = false>
+template <WarpSampleCacheMode CacheMode, bool Indexed = false, CudaInterpMode Interp = CudaInterpMode::Lut>
 __global__ void __launch_bounds__(kWarpKernelBlockSize, 7)
 icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int tar_height,
                         const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
@@ -546,20 +571,26 @@ void ensureIterationKernelConfigured(const ICGN2D1CudaMvp::Impl& impl, CudaBuffe
     {
       const size_t wanted = warpIterationSharedBytes(buffers.subset_size);
       const void* smem_k0 = reinterpret_cast<const void*>(
-          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, false>);
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, CudaInterpMode::Lut>);
       const void* smem_k1 = reinterpret_cast<const void*>(
-          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, false>);
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, CudaInterpMode::Lut>);
       const void* smem_k2 = reinterpret_cast<const void*>(
-          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, true>);
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, CudaInterpMode::OnTheFly>);
       const void* smem_k3 = reinterpret_cast<const void*>(
-          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, true>);
-      bool opt1 = false, opt2 = false, opt3 = false;
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, CudaInterpMode::OnTheFly>);
+      const void* smem_k4 = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, false, CudaInterpMode::Quintic>);
+      const void* smem_k5 = reinterpret_cast<const void*>(
+          icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, true, CudaInterpMode::Quintic>);
+      bool opt1 = false, opt2 = false, opt3 = false, opt4 = false, opt5 = false;
       const bool fits =
           ensureKernelDynamicSharedMemory(smem_k0, "icgnIterationKernelWarp", device_id, wanted, limits, false, iter_optin)
           && ensureKernelDynamicSharedMemory(smem_k1, "icgnIterationKernelWarp<Idx>", device_id, wanted, limits, false, opt1)
           && ensureKernelDynamicSharedMemory(smem_k2, "icgnIterationKernelWarp<OTF>", device_id, wanted, limits, false, opt2)
-          && ensureKernelDynamicSharedMemory(smem_k3, "icgnIterationKernelWarp<Idx,OTF>", device_id, wanted, limits, false, opt3);
-      iter_optin = iter_optin || opt1 || opt2 || opt3;
+          && ensureKernelDynamicSharedMemory(smem_k3, "icgnIterationKernelWarp<Idx,OTF>", device_id, wanted, limits, false, opt3)
+          && ensureKernelDynamicSharedMemory(smem_k4, "icgnIterationKernelWarp<Quintic>", device_id, wanted, limits, false, opt4)
+          && ensureKernelDynamicSharedMemory(smem_k5, "icgnIterationKernelWarp<Idx,Quintic>", device_id, wanted, limits, false, opt5);
+      iter_optin = iter_optin || opt1 || opt2 || opt3 || opt4 || opt5;
       buffers.warp_use_smem_cache = (wanted > 0 && fits);
       buffers.warp_shared_bytes = buffers.warp_use_smem_cache ? wanted : 0;
       buffers.warp_smem_optin = buffers.warp_use_smem_cache && iter_optin;
@@ -574,20 +605,26 @@ void ensureIterationKernelConfigured(const ICGN2D1CudaMvp::Impl& impl, CudaBuffe
     const size_t iteration_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
     if (!buffers.legacy_smem_configured)
     {
-      bool leg_opt1 = false, leg_opt2 = false, leg_opt3 = false;
+      bool leg_opt1 = false, leg_opt2 = false, leg_opt3 = false, leg_opt4 = false, leg_opt5 = false;
       ensureKernelDynamicSharedMemory(
-          reinterpret_cast<const void*>(icgnIterationKernel<false, false>),
+          reinterpret_cast<const void*>(icgnIterationKernel<false, CudaInterpMode::Lut>),
           "icgnIterationKernel", device_id, iteration_shared, limits, true, iter_optin);
       ensureKernelDynamicSharedMemory(
-          reinterpret_cast<const void*>(icgnIterationKernel<true, false>),
+          reinterpret_cast<const void*>(icgnIterationKernel<true, CudaInterpMode::Lut>),
           "icgnIterationKernel<Idx>", device_id, iteration_shared, limits, true, leg_opt1);
       ensureKernelDynamicSharedMemory(
-          reinterpret_cast<const void*>(icgnIterationKernel<false, true>),
+          reinterpret_cast<const void*>(icgnIterationKernel<false, CudaInterpMode::OnTheFly>),
           "icgnIterationKernel<OTF>", device_id, iteration_shared, limits, true, leg_opt2);
       ensureKernelDynamicSharedMemory(
-          reinterpret_cast<const void*>(icgnIterationKernel<true, true>),
+          reinterpret_cast<const void*>(icgnIterationKernel<true, CudaInterpMode::OnTheFly>),
           "icgnIterationKernel<Idx,OTF>", device_id, iteration_shared, limits, true, leg_opt3);
-      iter_optin = iter_optin || leg_opt1 || leg_opt2 || leg_opt3;
+      ensureKernelDynamicSharedMemory(
+          reinterpret_cast<const void*>(icgnIterationKernel<false, CudaInterpMode::Quintic>),
+          "icgnIterationKernel<Quintic>", device_id, iteration_shared, limits, true, leg_opt4);
+      ensureKernelDynamicSharedMemory(
+          reinterpret_cast<const void*>(icgnIterationKernel<true, CudaInterpMode::Quintic>),
+          "icgnIterationKernel<Idx,Quintic>", device_id, iteration_shared, limits, true, leg_opt5);
+      iter_optin = iter_optin || leg_opt1 || leg_opt2 || leg_opt3 || leg_opt4 || leg_opt5;
       buffers.legacy_smem_optin = iter_optin;
       buffers.legacy_smem_configured = true;
     }
@@ -1069,14 +1106,14 @@ __device__ __forceinline__ float interpolateOnTheFly(const float* __restrict__ t
   return value;
 }
 
-template <bool OnTheFly>
+template <CudaInterpMode Interp>
 __device__ __forceinline__ float sampleTargetValueParamsMode(
     const float* __restrict__ tar_data, int tar_width, int tar_height,
     float poi_x, float poi_y,
     float p0, float w00, float p2, float p3, float p4, float w11,
     int lx, int ly, bool& nan_seen, bool& oob_seen, bool& sampled)
 {
-  if constexpr (!OnTheFly)
+  if constexpr (Interp == CudaInterpMode::Lut)
   {
     return sampleTargetValueParams(tar_data, tar_width, tar_height, poi_x, poi_y,
                                    p0, w00, p2, p3, p4, w11, lx, ly,
@@ -1111,7 +1148,14 @@ __device__ __forceinline__ float sampleTargetValueParamsMode(
     float dx = gx - ix;
     float dy = gy - iy;
     sampled = true;
-    return interpolateOnTheFly(tar_data, tar_width, tar_height, ix, iy, dx, dy);
+    if constexpr (Interp == CudaInterpMode::Quintic)
+    {
+      return opencorr_gpu::interpolateQuintic(tar_data, tar_width, ix, iy, dx, dy);
+    }
+    else
+    {
+      return interpolateOnTheFly(tar_data, tar_width, tar_height, ix, iy, dx, dy);
+    }
   }
 }
 
@@ -1443,7 +1487,7 @@ __global__ void gatherPrecomputedPoiKernel(const int* __restrict__ indices, int 
   (void)subset_size;  // subset body no longer copied (K2)
 }
 
-template <bool Indexed, bool OnTheFly>
+template <bool Indexed, CudaInterpMode Interp>
 __global__ void icgnIterationKernel(const float* __restrict__ tar_data, int tar_width, int tar_height,
                                     const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
                                     int ref_width, const GpuPoiInput* __restrict__ poi_in, int subset_radius_x,
@@ -1649,9 +1693,13 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_data, int tar_
       float dx = gx - ix;
       float dy = gy - iy;
       float value = 0.0f;
-      if constexpr (OnTheFly)
+      if constexpr (Interp == CudaInterpMode::OnTheFly)
       {
         value = interpolateOnTheFly(tar_data, tar_width, tar_height, ix, iy, dx, dy);
+      }
+      else if constexpr (Interp == CudaInterpMode::Quintic)
+      {
+        value = opencorr_gpu::interpolateQuintic(tar_data, tar_width, ix, iy, dx, dy);
       }
       else
       {
@@ -1948,7 +1996,7 @@ __global__ void icgnIterationKernel(const float* __restrict__ tar_data, int tar_
 // Shared memory footprint: 96 bytes per block (static s_params, 4 warps x 6
 // floats), zero dynamic shared memory — the launch needs no
 // cudaFuncSetAttribute opt-in and no occupancy auto-tune.
-template <WarpSampleCacheMode CacheMode, bool Indexed, bool OnTheFly>
+template <WarpSampleCacheMode CacheMode, bool Indexed, CudaInterpMode Interp>
 __global__ void __launch_bounds__(kWarpKernelBlockSize, 7)
 icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int tar_height,
                         const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
@@ -2062,7 +2110,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int t
           const int lx = cur_x - subset_radius_x;
           const int ly = cur_y - subset_radius_y;
           bool sampled = false;
-          const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
+          const float value = sampleTargetValueParamsMode<Interp>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                       p0, w00, p2, p3, p4, w11, lx, ly,
                                                       nan_seen, oob_seen, sampled);
           tar_cache[s] = value;
@@ -2089,7 +2137,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int t
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<Interp>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         warp_tar_cache[idx] = value;
@@ -2116,7 +2164,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int t
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<Interp>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         if (idx == 0) first_sample = value;
@@ -2188,7 +2236,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int t
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<Interp>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         varies |= value != target_first;
@@ -2298,7 +2346,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int t
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTargetValueParamsMode<OnTheFly>(tar_data, tar_width, tar_height, poi_x, poi_y,
+        const float value = sampleTargetValueParamsMode<Interp>(tar_data, tar_width, tar_height, poi_x, poi_y,
                                                     p0, w00, p2, p3, p4, w11, lx, ly,
                                                     nan_seen, oob_seen, sampled);
         const float centered = value - tar_mean;
@@ -2473,7 +2521,7 @@ icgnIterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int t
   }
 }
 
-template <bool Indexed, bool OnTheFly>
+template <bool Indexed, CudaInterpMode Interp>
 void launchIterationKernelTyped(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
                                 const GpuPoiInput* d_poi_in, GpuPoiOutput* d_poi_out,
                                 PoiUncertainty2D1* d_uncert_out,
@@ -2487,7 +2535,7 @@ void launchIterationKernelTyped(const ICGN2D1CudaMvp::Impl& impl, const CudaBuff
     const int warp_grid = (count + kWarpsPerIterationBlock - 1) / kWarpsPerIterationBlock;
     if (buffers.subset_size <= 32 * kWarpCacheSlots)
     {
-      icgnIterationKernelWarp<WarpSampleCacheMode::RegCache, Indexed, OnTheFly>
+      icgnIterationKernelWarp<WarpSampleCacheMode::RegCache, Indexed, Interp>
           <<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
               tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
               buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
@@ -2497,7 +2545,7 @@ void launchIterationKernelTyped(const ICGN2D1CudaMvp::Impl& impl, const CudaBuff
     }
     else if (buffers.warp_use_smem_cache)
     {
-      icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, Indexed, OnTheFly>
+      icgnIterationKernelWarp<WarpSampleCacheMode::SmemCache, Indexed, Interp>
           <<<warp_grid, kWarpKernelBlockSize, buffers.warp_shared_bytes, stream>>>(
               tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
               buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
@@ -2507,7 +2555,7 @@ void launchIterationKernelTyped(const ICGN2D1CudaMvp::Impl& impl, const CudaBuff
     }
     else
     {
-      icgnIterationKernelWarp<WarpSampleCacheMode::NoCache, Indexed, OnTheFly>
+      icgnIterationKernelWarp<WarpSampleCacheMode::NoCache, Indexed, Interp>
           <<<warp_grid, kWarpKernelBlockSize, 0, stream>>>(
               tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
               buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
@@ -2519,7 +2567,7 @@ void launchIterationKernelTyped(const ICGN2D1CudaMvp::Impl& impl, const CudaBuff
   else
   {
     const size_t iter_shared = iterationSharedBytes(buffers.iteration_block_size, buffers.subset_size);
-    icgnIterationKernel<Indexed, OnTheFly><<<count, buffers.iteration_block_size, iter_shared, stream>>>(
+    icgnIterationKernel<Indexed, Interp><<<count, buffers.iteration_block_size, iter_shared, stream>>>(
         tar_sample, buffers.tar_width, buffers.tar_height, buffers.d_ref_grad_x, buffers.d_ref_grad_y,
         buffers.ref_width, d_poi_in, impl.subset_radius_x, impl.subset_radius_y,
         buffers.subset_size, impl.conv_criterion, impl.stop_condition,
@@ -2536,31 +2584,24 @@ void launchIterationKernelDispatch(const ICGN2D1CudaMvp::Impl& impl, const CudaB
                                    const int* d_donor_indices, int count, cudaStream_t stream)
 {
   const bool indexed = (d_donor_indices != nullptr);
-  const bool on_the_fly = buffers.tar_use_on_the_fly;
-  if (!indexed && !on_the_fly)
+  decltype(&launchIterationKernelTyped<false, CudaInterpMode::Lut>) launch = nullptr;
+  switch (buffers.tar_interp)
   {
-    launchIterationKernelTyped<false, false>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
-                                             d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
-                                             nullptr, count, stream);
+    case CudaInterpMode::OnTheFly:
+      launch = indexed ? &launchIterationKernelTyped<true, CudaInterpMode::OnTheFly>
+                       : &launchIterationKernelTyped<false, CudaInterpMode::OnTheFly>;
+      break;
+    case CudaInterpMode::Quintic:
+      launch = indexed ? &launchIterationKernelTyped<true, CudaInterpMode::Quintic>
+                       : &launchIterationKernelTyped<false, CudaInterpMode::Quintic>;
+      break;
+    default:
+      launch = indexed ? &launchIterationKernelTyped<true, CudaInterpMode::Lut>
+                       : &launchIterationKernelTyped<false, CudaInterpMode::Lut>;
+      break;
   }
-  else if (indexed && !on_the_fly)
-  {
-    launchIterationKernelTyped<true, false>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
-                                            d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
-                                            d_donor_indices, count, stream);
-  }
-  else if (!indexed && on_the_fly)
-  {
-    launchIterationKernelTyped<false, true>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
-                                            d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
-                                            nullptr, count, stream);
-  }
-  else
-  {
-    launchIterationKernelTyped<true, true>(impl, buffers, d_poi_in, d_poi_out, d_uncert_out,
-                                           d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute,
-                                           d_donor_indices, count, stream);
-  }
+  launch(impl, buffers, d_poi_in, d_poi_out, d_uncert_out, d_ref_mean, d_ref_norm,
+         d_inv_hessian, d_poi_precompute, d_donor_indices, count, stream);
 }
 
 void launchBatchIterationKernel(const ICGN2D1CudaMvp::Impl& impl, const CudaBuffers& buffers,
@@ -2614,9 +2655,11 @@ void clearTarStorageState(CudaBuffers& buffers)
   buffers.tar_height = 0;
   buffers.d_tar = nullptr;
   buffers.d_tar_b = nullptr;
+  buffers.d_tar_quintic = nullptr;
   buffers.tar_capacity_pixels = 0;
   buffers.tar_b_capacity_pixels = 0;
-  buffers.tar_use_on_the_fly = false;
+  buffers.tar_quintic_capacity_floats = 0;
+  buffers.tar_interp = CudaInterpMode::Lut;
   buffers.tar_external_view = false;
   buffers.d_tar_external = nullptr;
   buffers.tar_prepared = false;
@@ -2643,6 +2686,7 @@ void releaseTarView(CudaBuffers& buffers)
   {
     freeBuffer(buffers.d_tar);
     freeBuffer(buffers.d_tar_b);
+    freeBuffer(buffers.d_tar_quintic);
   }
   detachTarView(buffers);
 }
@@ -2686,18 +2730,30 @@ void refreshTarBorrowers(const ICGN2D1CudaMvp::Impl& donor)
     CudaBuffers* source = findCudaBuffersLocked(donor, entry.device_id);
     const bool source_ok = source != nullptr && source->tar_prepared
         && activeTarPtr(*source) != nullptr
-        && (source->tar_use_on_the_fly || source->d_tar_b != nullptr);
+        && activeTarSamplePtr(*source) != nullptr;
     if (!source_ok)
     {
       throw std::runtime_error("ICGN2D1CudaMvp tar donor refresh failed");
+    }
+    if (!sameInterpolant(entry.impl->interp_mode, source->tar_interp))
+    {
+      // One of the two changed its mode since the loan. End it and leave the
+      // recipient without a target, so that its next compute() throws instead
+      // of using the other interpolant or staying on an old frame.
+      detachTarViewLocked(*recipient);
+      entry.impl->tar_img = nullptr;
+      entry.impl->tar_ready = false;
+      continue;
     }
     recipient->tar_width = source->tar_width;
     recipient->tar_height = source->tar_height;
     recipient->d_tar = source->d_tar;
     recipient->d_tar_b = source->d_tar_b;
+    recipient->d_tar_quintic = source->d_tar_quintic;
     recipient->tar_capacity_pixels = source->tar_capacity_pixels;
     recipient->tar_b_capacity_pixels = source->tar_b_capacity_pixels;
-    recipient->tar_use_on_the_fly = source->tar_use_on_the_fly;
+    recipient->tar_quintic_capacity_floats = source->tar_quintic_capacity_floats;
+    recipient->tar_interp = source->tar_interp;
     recipient->tar_external_view = source->tar_external_view;
     recipient->d_tar_external = source->d_tar_external;
     recipient->tar_prepared = true;
@@ -2985,6 +3041,42 @@ void prepareRefBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers, int dev
   buffers.prepared_layout.clear();
 }
 
+// Frees the coefficient storage buffers.tar_interp does not use, so switching
+// modes never keeps two tables resident. Returns whether anything was freed.
+bool releaseUnusedTarTables(CudaBuffers& buffers)
+{
+  bool released = false;
+  if (buffers.tar_interp != CudaInterpMode::Lut && buffers.d_tar_b != nullptr)
+  {
+    freeBuffer(buffers.d_tar_b);
+    buffers.tar_b_capacity_pixels = 0;
+    released = true;
+  }
+  if (buffers.tar_interp != CudaInterpMode::Quintic && buffers.d_tar_quintic != nullptr)
+  {
+    freeBuffer(buffers.d_tar_quintic);
+    buffers.tar_quintic_capacity_floats = 0;
+    released = true;
+  }
+  return released;
+}
+
+// Makes d_tar_quintic large enough for the current target size. Returns
+// whether it had to allocate.
+bool ensureQuinticBuffer(CudaBuffers& buffers)
+{
+  const size_t floats = opencorr_gpu::quinticBufferFloats(buffers.tar_width, buffers.tar_height);
+  if (buffers.d_tar_quintic != nullptr && floats <= buffers.tar_quintic_capacity_floats)
+  {
+    return false;
+  }
+  freeBuffer(buffers.d_tar_quintic);
+  buffers.tar_quintic_capacity_floats = 0;
+  checkCuda(cudaMalloc(&buffers.d_tar_quintic, sizeof(float) * floats), "cudaMalloc d_tar_quintic");
+  buffers.tar_quintic_capacity_floats = floats;
+  return true;
+}
+
 void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
 {
   double total_start = wallSeconds();
@@ -3003,8 +3095,8 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
 
   const size_t tar_pixels = static_cast<size_t>(buffers.tar_width) * static_cast<size_t>(buffers.tar_height);
   const size_t tar_bytes = sizeof(float) * tar_pixels;
-  const bool on_the_fly = resolveOnTheFlyInterp(impl.interp_mode, buffers.tar_width, buffers.tar_height);
-  buffers.tar_use_on_the_fly = on_the_fly;
+  const CudaInterpMode interp = resolveInterpMode(impl.interp_mode, buffers.tar_width, buffers.tar_height);
+  buffers.tar_interp = interp;
 
   if (buffers.d_tar == nullptr || tar_pixels > buffers.tar_capacity_pixels)
   {
@@ -3019,17 +3111,21 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
     malloc_sec += wallSeconds() - malloc_start;
   }
 
-  if (on_the_fly)
+  double release_start = wallSeconds();
+  if (releaseUnusedTarTables(buffers))
   {
-    if (buffers.d_tar_b != nullptr)
+    free_sec += wallSeconds() - release_start;
+  }
+
+  if (interp == CudaInterpMode::Quintic)
+  {
+    double malloc_start = wallSeconds();
+    if (ensureQuinticBuffer(buffers))
     {
-      double free_start = wallSeconds();
-      freeBuffer(buffers.d_tar_b);
-      buffers.tar_b_capacity_pixels = 0;
-      free_sec += wallSeconds() - free_start;
+      malloc_sec += wallSeconds() - malloc_start;
     }
   }
-  else
+  else if (interp == CudaInterpMode::Lut)
   {
     const size_t b_bytes = sizeof(float) * tar_pixels * 16;
     if (buffers.d_tar_b == nullptr || tar_pixels > buffers.tar_b_capacity_pixels)
@@ -3064,6 +3160,11 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   const int width = buffers.tar_width;
   const int height = buffers.tar_height;
   float* tar_host = buffers.h_tar;
+  // Room on the device for the column-major upload that the GPU transposes:
+  // the table about to be filled. OnTheFly has none and transposes on the host.
+  float* d_col_major = (interp == CudaInterpMode::Lut) ? buffers.d_tar_b
+      : (interp == CudaInterpMode::Quintic) ? opencorr_gpu::quinticScratch(buffers.d_tar_quintic, width, height)
+      : nullptr;
   const auto& eg_mat = impl.tar_img->eg_mat;
   bool gpu_transpose = false;
   if constexpr (decltype(impl.tar_img->eg_mat)::IsRowMajor)
@@ -3073,7 +3174,7 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   else
   {
     const size_t col_stride = static_cast<size_t>(eg_mat.outerStride());
-    if (!on_the_fly && col_stride == static_cast<size_t>(height))
+    if (d_col_major != nullptr && col_stride == static_cast<size_t>(height))
     {
       std::memcpy(tar_host, eg_mat.data(), tar_bytes);
       gpu_transpose = true;
@@ -3109,7 +3210,7 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   double h2d_start = wallSeconds();
   if (gpu_transpose)
   {
-    checkCuda(cudaMemcpy(buffers.d_tar_b, tar_host, tar_bytes, cudaMemcpyHostToDevice),
+    checkCuda(cudaMemcpy(d_col_major, tar_host, tar_bytes, cudaMemcpyHostToDevice),
               "copy tar image (col-major)");
   }
   else
@@ -3119,7 +3220,7 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
   }
   h2d_sec = wallSeconds() - h2d_start;
 
-  if (!on_the_fly)
+  if (interp != CudaInterpMode::OnTheFly)
   {
     dim3 block2d(16, 16);
     dim3 tar_grid((buffers.tar_width + block2d.x - 1) / block2d.x,
@@ -3130,11 +3231,18 @@ void prepareTarBuffers(ICGN2D1CudaMvp::Impl& impl, CudaBuffers& buffers)
     {
       dim3 tr_block(32, 8);
       dim3 tr_grid((width + 31) / 32, (height + 31) / 32);
-      transposeColToRowKernel<<<tr_grid, tr_block>>>(buffers.d_tar_b, buffers.d_tar, width, height);
+      transposeColToRowKernel<<<tr_grid, tr_block>>>(d_col_major, buffers.d_tar, width, height);
       checkCuda(cudaGetLastError(), "launch transposeColToRowKernel");
     }
-    precomputeBMatrixKernel<<<tar_grid, block2d>>>(buffers.d_tar, buffers.tar_width, buffers.tar_height,
-                                                   buffers.d_tar_b);
+    if (interp == CudaInterpMode::Quintic)
+    {
+      opencorr_gpu::prefilterQuintic(buffers.d_tar, width, height, buffers.d_tar_quintic, nullptr);
+    }
+    else
+    {
+      precomputeBMatrixKernel<<<tar_grid, block2d>>>(buffers.d_tar, buffers.tar_width, buffers.tar_height,
+                                                     buffers.d_tar_b);
+    }
     checkCuda(cudaGetLastError(), "launch prepareTar kernel");
     checkCuda(cudaDeviceSynchronize(), "sync prepareTar kernel");
     kernel_sec = wallSeconds() - kernel_start;
@@ -3649,7 +3757,7 @@ void icgn2d1CudaMvpAdoptPreparedTar(ICGN2D1CudaMvp::Impl& impl,
     CudaBuffers* buffers = findCudaBuffers(donor, device_id);
     const bool ready_ok = buffers != nullptr && buffers->tar_prepared
         && activeTarPtr(*buffers) != nullptr
-        && (buffers->tar_use_on_the_fly || buffers->d_tar_b != nullptr);
+        && activeTarSamplePtr(*buffers) != nullptr;
     if (!ready_ok)
     {
       throw std::runtime_error("ICGN2D1CudaMvp tar donor buffers are not prepared");
@@ -3657,6 +3765,11 @@ void icgn2d1CudaMvpAdoptPreparedTar(ICGN2D1CudaMvp::Impl& impl,
     if (buffers->tar_borrowed)
     {
       throw std::runtime_error("ICGN2D1CudaMvp does not support chained tar borrowing");
+    }
+    if (!sameInterpolant(impl.interp_mode, buffers->tar_interp))
+    {
+      throw std::runtime_error("ICGN2D1CudaMvp cannot adopt a target prepared for another interpolant: "
+                               "use quintic interpolation on both solvers or on neither");
     }
     donor_buffers.push_back(buffers);
   }
@@ -3687,9 +3800,11 @@ void icgn2d1CudaMvpAdoptPreparedTar(ICGN2D1CudaMvp::Impl& impl,
     recipient.tar_height = source.tar_height;
     recipient.d_tar = source.d_tar;
     recipient.d_tar_b = source.d_tar_b;
+    recipient.d_tar_quintic = source.d_tar_quintic;
     recipient.tar_capacity_pixels = source.tar_capacity_pixels;
     recipient.tar_b_capacity_pixels = source.tar_b_capacity_pixels;
-    recipient.tar_use_on_the_fly = source.tar_use_on_the_fly;
+    recipient.tar_quintic_capacity_floats = source.tar_quintic_capacity_floats;
+    recipient.tar_interp = source.tar_interp;
     recipient.tar_external_view = source.tar_external_view;
     recipient.d_tar_external = source.d_tar_external;
     recipient.tar_prepared = true;
@@ -3973,18 +4088,21 @@ void icgn2d1CudaMvpSetTarDeviceView(ICGN2D1CudaMvp::Impl& impl,
   buffers->d_tar_external = d_tar_row_major;
 
   const size_t tar_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-  const bool on_the_fly = resolveOnTheFlyInterp(impl.interp_mode, width, height);
-  buffers->tar_use_on_the_fly = on_the_fly;
+  const CudaInterpMode interp = resolveInterpMode(impl.interp_mode, width, height);
+  buffers->tar_interp = interp;
+  releaseUnusedTarTables(*buffers);
 
-  if (on_the_fly)
+  if (interp == CudaInterpMode::Quintic)
   {
-    if (buffers->d_tar_b != nullptr)
+    ensureQuinticBuffer(*buffers);
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    opencorr_gpu::prefilterQuintic(d_tar_row_major, width, height, buffers->d_tar_quintic, stream);
+    if (stream == nullptr)
     {
-      freeBuffer(buffers->d_tar_b);
-      buffers->tar_b_capacity_pixels = 0;
+      checkCuda(cudaDeviceSynchronize(), "sync quintic prefilter external");
     }
   }
-  else
+  else if (interp == CudaInterpMode::Lut)
   {
     const size_t b_bytes = sizeof(float) * tar_pixels * 16;
     if (buffers->d_tar_b == nullptr || tar_pixels > buffers->tar_b_capacity_pixels)

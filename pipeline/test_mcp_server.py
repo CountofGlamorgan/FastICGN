@@ -3464,6 +3464,8 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
             "from pathlib import Path\n"
             "import numpy as np\n"
             "args = sys.argv[1:]\n"
+            "if 'FAKE_ARGV_LOG' in os.environ:\n"
+            "    Path(os.environ['FAKE_ARGV_LOG']).write_text('\\n'.join(args))\n"
             "out_dir = Path(args[args.index('--output-dir') + 1])\n"
             "out_dir.mkdir(parents=True, exist_ok=True)\n"
             "uncert = '--uncertainty' in args\n"
@@ -3754,6 +3756,17 @@ class McpRev4FullFieldAndProfileTests(unittest.TestCase):
                 self.assertEqual(export(target)["code"], "output_busy")
             self.assertTrue(server.dic_extract_profile(str(frames), cal=0.1, line_y=[12, 28])["ok"])
         self.assertTrue(export(run / "profile.csv")["ok"])
+
+    def test_interp_reaches_the_binary_and_is_checked(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_ARGV_LOG": str(self.root / "argv.txt")}):
+            self.fullfield_job("ff-quintic", interp="quintic")
+        argv = (self.root / "argv.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(argv[argv.index("--interp") + 1], "quintic")
+        refused = server.dic_run_fullfield({
+            "image_dir": str(self.event), "output_dir": str(self.jobs / "bad-interp"),
+            "input_depth": "8", "interp": "septic",
+        })
+        self.assertEqual((refused["ok"], refused["code"]), (False, "invalid_value"))
 
     def test_dic_run_fullfield_and_extract_profile_guardrails(self) -> None:
         # Incompatible shape_order=2 + uncertainty=True

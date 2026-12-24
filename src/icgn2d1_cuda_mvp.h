@@ -36,11 +36,16 @@ enum class ICGN2D1IterationKernelMode
   Warp
 };
 
+// How the target image is interpolated. Lut and OnTheFly are two evaluations of
+// OpenCorr's 4x4 cubic kernel and agree to float rounding; Auto picks one of
+// them by image size. Quintic is another interpolant (quintic_bspline_cuda.h):
+// it changes the displacements, needs a CUDA build, and Auto never selects it.
 enum class CudaInterpMode : uint8_t
 {
   Auto = 0,
   Lut = 1,
-  OnTheFly = 2
+  OnTheFly = 2,
+  Quintic = 3
 };
 using InterpMode = CudaInterpMode;
 
@@ -149,6 +154,11 @@ public:
   void prepareRef();
   void prepareRef(const std::vector<POI2D>& poi_queue);
   void prepareTar();
+  // Borrow the donor's prepared target; the loan follows the donor to its next
+  // target. Throws std::runtime_error, and changes nothing, when one of the two
+  // solvers interpolates with Quintic and the other does not. If a later mode
+  // change makes them differ, the donor's next target ends the loan and this
+  // solver needs a new target before it can compute.
   void adoptPreparedTar(const ICGN2D1CudaMvp& donor);
   // Read-only view of the prepared row-major float32 target image on single-GPU
   // instances so FFTCC2DCuda can share d_tar without duplicating host transpose
@@ -162,7 +172,8 @@ public:
   // Borrow a caller-owned row-major float32 target image already on the same
   // CUDA device (non-owning). In OnTheFly mode skips d_tar_b allocation and
   // precomputeBMatrixKernel completely; in Lut mode populates d_tar_b on
-  // cuda_stream. Calling setTarImage()/setImages() detaches the external view.
+  // cuda_stream, in Quintic mode the coefficient image.
+  // Calling setTarImage()/setImages() detaches the external view.
   void setTarDeviceView(const float* d_tar_row_major, int width, int height,
                         void* cuda_stream = nullptr);
   void launchDeviceResidentIteration(const void* d_poi_in, void* d_poi_out,
@@ -170,6 +181,7 @@ public:
                                      void* cuda_stream = nullptr,
                                      void* d_uncert_out = nullptr);
   void setIterationKernelMode(ICGN2D1IterationKernelMode mode);
+  // Throws std::invalid_argument for Quintic in a CPU-only build.
   void setInterpMode(CudaInterpMode mode);
   CudaInterpMode interpMode() const noexcept { return impl_->interp_mode; }
   void setUncertaintyEnabled(bool enabled);

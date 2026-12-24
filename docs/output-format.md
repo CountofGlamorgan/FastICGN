@@ -147,7 +147,8 @@ skip attempt when its from-scratch pass resolves that POI as good; see
 
 A deformation guess can push part of the warped target subset outside the
 target image. The bicubic B-spline interpolator cannot evaluate closer than two
-pixels to any edge, so a sample at `(gx, gy)` is unavailable whenever
+pixels to any edge, and `--interp quintic` keeps the same range, so a sample at
+`(gx, gy)` is unavailable whenever
 
 ```
 gx < 1  ||  gy < 1  ||  gx >= width - 2  ||  gy >= height - 2
@@ -342,6 +343,7 @@ replayed or audited without the original command line:
 | `icgn_backend` | `cuda` or `cpu` |
 | `icgn_kernel` | `warp`, `legacy`, or `cpu (ICGN2D1)` in CPU builds |
 | `oob_policy` | which out-of-bounds rule produced these numbers. `geometric-v1` is the rule described under [Out-of-bounds target subsets](#out-of-bounds-target-subsets). Absent in manifests written before 2026-09-17, which predate the rule |
+| `interp` | `quintic` when the target was interpolated with `--interp quintic`; absent otherwise. `auto`, `lut` and `onthefly` evaluate the same cubic kernel and agree to float rounding, so they are not told apart here (the run contract records an explicit choice) |
 | `fftcc_backend` | `gpu` (batched cuFFT) or `cpu` (FFTW) |
 | `skip_fftcc`, `poi_fallback`, `temporal_extrapolation` | the seeding, repair and temporal policies actually in force; the last two are always `false` with `--shape-order 2` |
 | `frame_fallback_policy` | how the skip-FFTCC whole-frame fallback combines its from-scratch pass with the skip attempt. `per-poi-merge-v1` is the per-POI merge described under [Whole-frame fallback](#whole-frame-fallback). Absent in manifests of earlier builds, whose fallback replaced the whole skip attempt |

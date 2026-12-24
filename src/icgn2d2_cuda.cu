@@ -23,6 +23,8 @@
 
 #include <cuda_runtime.h>
 
+#include "quintic_bspline_cuda.h"
+
 namespace opencorr_gpu
 {
 namespace
@@ -76,7 +78,7 @@ double wallSeconds()
 
 InterpMode resolveInterpModeForDims(InterpMode requested, int width, int height) noexcept
 {
-  if (requested == InterpMode::Lut || requested == InterpMode::OnTheFly)
+  if (requested != InterpMode::Auto)
   {
     return requested;
   }
@@ -202,7 +204,7 @@ __device__ __forceinline__ float sampleTargetOnTheFly(const float* __restrict__ 
   return value;
 }
 
-template <bool UseOnTheFly>
+template <InterpMode Interp>
 __device__ __forceinline__ float sampleTarget2d2(
     const float* __restrict__ tar_data, int tar_width, int tar_height,
     float poi_x, float poi_y,
@@ -240,9 +242,13 @@ __device__ __forceinline__ float sampleTarget2d2(
   const float dy = gy - static_cast<float>(iy);
   sampled = true;
 
-  if constexpr (UseOnTheFly)
+  if constexpr (Interp == InterpMode::OnTheFly)
   {
     return sampleTargetOnTheFly(tar_data, tar_width, tar_height, ix, iy, dx, dy);
+  }
+  else if constexpr (Interp == InterpMode::Quintic)
+  {
+    return interpolateQuintic(tar_data, tar_width, ix, iy, dx, dy);
   }
   else
   {
@@ -829,7 +835,7 @@ __device__ __forceinline__ void gaussJordanStep6(int lane, float a[6], float b[6
 
 // Warp-per-POI 12-parameter 2nd-order IC-GN iteration kernel (4 warps = 128 threads / block).
 // Static SMEM: s_invh[4][78] (1,248 B) + s_params[4][12] (192 B) + s_dp[4][12] (192 B) = 1,632 B.
-template <WarpSampleCacheMode CacheMode, bool UseOnTheFly>
+template <WarpSampleCacheMode CacheMode, InterpMode Interp>
 __global__ void __launch_bounds__(kWarpBlockSize, 5)
 icgn2d2IterationKernelWarp(const float* __restrict__ tar_data, int tar_width, int tar_height,
                            const float* __restrict__ ref_grad_x, const float* __restrict__ ref_grad_y,
@@ -974,7 +980,7 @@ icgn2d2IterationKernelWarp(const float* __restrict__ tar_data, int tar_width, in
           const int lx = cur_x - subset_radius_x;
           const int ly = cur_y - subset_radius_y;
           bool sampled = false;
-          const float value = sampleTarget2d2<UseOnTheFly>(
+          const float value = sampleTarget2d2<Interp>(
               tar_data, tar_width, tar_height, poi_x, poi_y,
               p0, w00, p2, p3, p4, p5, p6, p7, w11, p9, p10, p11,
               lx, ly, nan_seen, oob_seen, sampled);
@@ -1002,7 +1008,7 @@ icgn2d2IterationKernelWarp(const float* __restrict__ tar_data, int tar_width, in
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTarget2d2<UseOnTheFly>(
+        const float value = sampleTarget2d2<Interp>(
             tar_data, tar_width, tar_height, poi_x, poi_y,
             p0, w00, p2, p3, p4, p5, p6, p7, w11, p9, p10, p11,
             lx, ly, nan_seen, oob_seen, sampled);
@@ -1033,7 +1039,7 @@ icgn2d2IterationKernelWarp(const float* __restrict__ tar_data, int tar_width, in
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTarget2d2<UseOnTheFly>(
+        const float value = sampleTarget2d2<Interp>(
             tar_data, tar_width, tar_height, poi_x, poi_y,
             p0, w00, p2, p3, p4, p5, p6, p7, w11, p9, p10, p11,
             lx, ly, nan_seen, oob_seen, sampled);
@@ -1124,7 +1130,7 @@ icgn2d2IterationKernelWarp(const float* __restrict__ tar_data, int tar_width, in
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTarget2d2<UseOnTheFly>(
+        const float value = sampleTarget2d2<Interp>(
             tar_data, tar_width, tar_height, poi_x, poi_y,
             p0, w00, p2, p3, p4, p5, p6, p7, w11, p9, p10, p11,
             lx, ly, nan_seen, oob_seen, sampled);
@@ -1275,7 +1281,7 @@ icgn2d2IterationKernelWarp(const float* __restrict__ tar_data, int tar_width, in
         const int lx = cur_x - subset_radius_x;
         const int ly = cur_y - subset_radius_y;
         bool sampled = false;
-        const float value = sampleTarget2d2<UseOnTheFly>(
+        const float value = sampleTarget2d2<Interp>(
             tar_data, tar_width, tar_height, poi_x, poi_y,
             p0, w00, p2, p3, p4, p5, p6, p7, w11, p9, p10, p11,
             lx, ly, nan_seen, oob_seen, sampled);
@@ -1735,48 +1741,36 @@ __global__ void packSecondOrder52Kernel(const GpuPoi2D2Output* __restrict__ poi_
   }
 }
 
-void launchIterationKernel(const float* tar_data, int tar_width, int tar_height,
-                           InterpMode resolved_mode,
-                           const float* d_ref_grad_x, const float* d_ref_grad_y,
-                           int ref_width,
-                           const GpuPoi2D2Input* d_poi_in,
-                           int rx, int ry, int subset_size,
-                           float conv_criterion, int stop_condition,
-                           const float* d_ref,
-                           const float* d_ref_mean,
-                           const float* d_ref_norm,
-                           const float* d_inv_hessian,
-                           const GpuPoi2D2Output* d_poi_precompute,
-                           GpuPoi2D2Output* d_poi_out,
-                           int poi_count,
-                           int max_optin_smem,
-                           cudaStream_t stream)
+template <InterpMode Interp>
+void launchIterationKernelTyped(const float* tar_data, int tar_width, int tar_height,
+                                const float* d_ref_grad_x, const float* d_ref_grad_y,
+                                int ref_width,
+                                const GpuPoi2D2Input* d_poi_in,
+                                int rx, int ry, int subset_size,
+                                float conv_criterion, int stop_condition,
+                                const float* d_ref,
+                                const float* d_ref_mean,
+                                const float* d_ref_norm,
+                                const float* d_inv_hessian,
+                                const GpuPoi2D2Output* d_poi_precompute,
+                                GpuPoi2D2Output* d_poi_out,
+                                int poi_count,
+                                int max_optin_smem,
+                                cudaStream_t stream)
 {
   if (poi_count <= 0)
   {
     return;
   }
   const int grid = (poi_count + kWarpsPerBlock - 1) / kWarpsPerBlock;
-  const bool use_onthefly = (resolved_mode == InterpMode::OnTheFly);
 
   if (subset_size <= 32 * kWarpCacheSlots)
   {
-    if (use_onthefly)
-    {
-      icgn2d2IterationKernelWarp<WarpSampleCacheMode::RegCache, true>
-          <<<grid, kWarpBlockSize, 0, stream>>>(
-              tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
-              d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
-              d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
-    }
-    else
-    {
-      icgn2d2IterationKernelWarp<WarpSampleCacheMode::RegCache, false>
-          <<<grid, kWarpBlockSize, 0, stream>>>(
-              tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
-              d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
-              d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
-    }
+    icgn2d2IterationKernelWarp<WarpSampleCacheMode::RegCache, Interp>
+        <<<grid, kWarpBlockSize, 0, stream>>>(
+            tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
+            d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
+            d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
     return;
   }
 
@@ -1786,57 +1780,27 @@ void launchIterationKernel(const float* tar_data, int tar_width, int tar_height,
   if (max_optin_smem > static_cast<int>(kStaticSmemMargin) &&
       dyn_smem <= static_cast<size_t>(max_optin_smem) - kStaticSmemMargin)
   {
-    if (use_onthefly)
+    if (dyn_smem > 46080ULL)
     {
-      if (dyn_smem > 46080ULL)
-      {
-        checkCuda(cudaFuncSetAttribute(
-                      icgn2d2IterationKernelWarp<WarpSampleCacheMode::SmemCache, true>,
-                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      static_cast<int>(dyn_smem)),
-                  "cudaFuncSetAttribute(SmemCache, OnTheFly)");
-      }
-      icgn2d2IterationKernelWarp<WarpSampleCacheMode::SmemCache, true>
-          <<<grid, kWarpBlockSize, dyn_smem, stream>>>(
-              tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
-              d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
-              d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
+      checkCuda(cudaFuncSetAttribute(
+                    icgn2d2IterationKernelWarp<WarpSampleCacheMode::SmemCache, Interp>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(dyn_smem)),
+                "cudaFuncSetAttribute(SmemCache)");
     }
-    else
-    {
-      if (dyn_smem > 46080ULL)
-      {
-        checkCuda(cudaFuncSetAttribute(
-                      icgn2d2IterationKernelWarp<WarpSampleCacheMode::SmemCache, false>,
-                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      static_cast<int>(dyn_smem)),
-                  "cudaFuncSetAttribute(SmemCache, Lut)");
-      }
-      icgn2d2IterationKernelWarp<WarpSampleCacheMode::SmemCache, false>
-          <<<grid, kWarpBlockSize, dyn_smem, stream>>>(
-              tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
-              d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
-              d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
-    }
+    icgn2d2IterationKernelWarp<WarpSampleCacheMode::SmemCache, Interp>
+        <<<grid, kWarpBlockSize, dyn_smem, stream>>>(
+            tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
+            d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
+            d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
     return;
   }
 
-  if (use_onthefly)
-  {
-    icgn2d2IterationKernelWarp<WarpSampleCacheMode::NoCache, true>
-        <<<grid, kWarpBlockSize, 0, stream>>>(
-            tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
-            d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
-            d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
-  }
-  else
-  {
-    icgn2d2IterationKernelWarp<WarpSampleCacheMode::NoCache, false>
-        <<<grid, kWarpBlockSize, 0, stream>>>(
-            tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
-            d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
-            d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
-  }
+  icgn2d2IterationKernelWarp<WarpSampleCacheMode::NoCache, Interp>
+      <<<grid, kWarpBlockSize, 0, stream>>>(
+          tar_data, tar_width, tar_height, d_ref_grad_x, d_ref_grad_y, ref_width,
+          d_poi_in, rx, ry, subset_size, conv_criterion, stop_condition,
+          d_ref, d_ref_mean, d_ref_norm, d_inv_hessian, d_poi_precompute, d_poi_out, poi_count);
 }
 
 } // namespace
@@ -1875,13 +1839,16 @@ struct ICGN2D2CudaBackend
   int ref_width = 0;
   int ref_height = 0;
 
-  // Target image & optional 64 B/px LUT on device.
+  // Target image & the coefficients of the resolved mode on device: 64 B/px
+  // LUT, quintic coefficient image, or none.
   float* d_tar_col_tmp = nullptr;
   size_t d_tar_col_cap = 0;
   float* d_tar_owned = nullptr;
   size_t tar_pixel_cap = 0;
   float* d_tar_b = nullptr;
   size_t tar_b_pixel_cap = 0;
+  float* d_tar_quintic = nullptr;
+  size_t tar_quintic_float_cap = 0;
   int tar_width = 0;
   int tar_height = 0;
 
@@ -1967,6 +1934,7 @@ struct ICGN2D2CudaBackend
     freeDev(d_tar_col_tmp);
     freeDev(d_tar_owned);
     freeDev(d_tar_b);
+    freeDev(d_tar_quintic);
     freeDev(d_ref_mean);
     freeDev(d_ref_norm);
     freeDev(d_inv_hessian);
@@ -2036,6 +2004,28 @@ struct ICGN2D2CudaBackend
     }
     checkCuda(cudaMalloc(&d_tar_b, pixels * 16ULL * sizeof(float)), "cudaMalloc(d_tar_b)");
     tar_b_pixel_cap = pixels;
+  }
+
+  void ensureTarQuinticBuffer(int w, int h)
+  {
+    const size_t floats = quinticBufferFloats(w, h);
+    if (floats <= tar_quintic_float_cap && d_tar_quintic != nullptr)
+    {
+      return;
+    }
+    releaseTarQuinticBuffer();
+    checkCuda(cudaMalloc(&d_tar_quintic, floats * sizeof(float)), "cudaMalloc(d_tar_quintic)");
+    tar_quintic_float_cap = floats;
+  }
+
+  void releaseTarQuinticBuffer() noexcept
+  {
+    if (d_tar_quintic != nullptr)
+    {
+      (void)cudaFree(d_tar_quintic);
+      d_tar_quintic = nullptr;
+      tar_quintic_float_cap = 0;
+    }
   }
 
   void releaseTarLutBuffer() noexcept
@@ -2128,9 +2118,42 @@ struct ICGN2D2CudaBackend
     {
       return (borrowed_d_tar != nullptr) ? borrowed_d_tar : d_tar_owned;
     }
+    if (resolved_interp_mode == InterpMode::Quintic)
+    {
+      return quinticOrigin(d_tar_quintic, tar_width);
+    }
     return d_tar_b;
   }
 };
+
+namespace
+{
+
+// Solves the first poi_count entries of d_poi_in against the prepared target.
+void launchIterationKernel(ICGN2D2CudaBackend& backend, int poi_count)
+{
+  decltype(&launchIterationKernelTyped<InterpMode::Lut>) launch = &launchIterationKernelTyped<InterpMode::Lut>;
+  if (backend.resolved_interp_mode == InterpMode::OnTheFly)
+  {
+    launch = &launchIterationKernelTyped<InterpMode::OnTheFly>;
+  }
+  else if (backend.resolved_interp_mode == InterpMode::Quintic)
+  {
+    launch = &launchIterationKernelTyped<InterpMode::Quintic>;
+  }
+  const int subset_size = (2 * backend.subset_radius_x + 1) * (2 * backend.subset_radius_y + 1);
+  launch(backend.activeTarDataForKernel(), backend.tar_width, backend.tar_height,
+         backend.d_ref_grad_x, backend.d_ref_grad_y, backend.ref_width,
+         backend.d_poi_in,
+         backend.subset_radius_x, backend.subset_radius_y, subset_size,
+         backend.conv_criterion, backend.stop_condition,
+         backend.d_ref, backend.d_ref_mean, backend.d_ref_norm,
+         backend.d_inv_hessian, backend.d_poi_precompute,
+         backend.d_poi_out, poi_count,
+         backend.max_optin_smem, backend.stream);
+}
+
+} // namespace
 
 ICGN2D2CudaBackend* icgn2d2CudaCreateBackend(int rx, int ry, float conv, int max_iter,
                                              int device_id, InterpMode interp_mode)
@@ -2339,6 +2362,16 @@ void icgn2d2CudaPrepareTar(ICGN2D2CudaBackend& backend)
     d_tar_src = backend.d_tar_owned;
   }
 
+  // Drop the coefficients of a mode no longer in use before allocating.
+  if (resolved != InterpMode::Lut)
+  {
+    backend.releaseTarLutBuffer();
+  }
+  if (resolved != InterpMode::Quintic)
+  {
+    backend.releaseTarQuinticBuffer();
+  }
+
   if (resolved == InterpMode::Lut)
   {
     backend.ensureTarLutBuffer(pixels);
@@ -2347,13 +2380,13 @@ void icgn2d2CudaPrepareTar(ICGN2D2CudaBackend& backend)
     precomputeBMatrix2d2Kernel<<<b_grid, b_block, 0, backend.stream>>>(
         d_tar_src, w, h, backend.d_tar_b);
   }
-  else
+  else if (resolved == InterpMode::Quintic)
   {
-    // OnTheFly mode: drop any previously allocated 64 B/px LUT immediately.
-    backend.releaseTarLutBuffer();
+    backend.ensureTarQuinticBuffer(w, h);
+    prefilterQuintic(d_tar_src, w, h, backend.d_tar_quintic, backend.stream);
   }
 
-  if (!from_device || resolved == InterpMode::Lut)
+  if (!from_device || resolved != InterpMode::OnTheFly)
   {
     checkCuda(cudaGetLastError(), "prepareTar kernels");
     checkCuda(cudaStreamSynchronize(backend.stream), "cudaStreamSynchronize(prepareTar)");
@@ -2407,17 +2440,7 @@ void icgn2d2CudaCompute(ICGN2D2CudaBackend& backend, std::vector<opencorr::POI2D
             "cudaMemcpyAsync(d_poi_in)");
 
   const double tk0 = wallSeconds();
-  const int subset_size = (2 * backend.subset_radius_x + 1) * (2 * backend.subset_radius_y + 1);
-  launchIterationKernel(backend.activeTarDataForKernel(), backend.tar_width, backend.tar_height,
-                        backend.resolved_interp_mode,
-                        backend.d_ref_grad_x, backend.d_ref_grad_y, backend.ref_width,
-                        backend.d_poi_in,
-                        backend.subset_radius_x, backend.subset_radius_y, subset_size,
-                        backend.conv_criterion, backend.stop_condition,
-                        backend.d_ref, backend.d_ref_mean, backend.d_ref_norm,
-                        backend.d_inv_hessian, backend.d_poi_precompute,
-                        backend.d_poi_out, static_cast<int>(n),
-                        backend.max_optin_smem, backend.stream);
+  launchIterationKernel(backend, static_cast<int>(n));
   checkCuda(cudaGetLastError(), "icgn2d2IterationKernelWarp");
 
   checkCuda(cudaMemcpyAsync(backend.h_poi_out_pinned, backend.d_poi_out,
@@ -2515,17 +2538,7 @@ uint32_t icgn2d2CudaStepSequenceFrame(ICGN2D2CudaBackend& backend,
       0.8f);
 
   const double tk0 = wallSeconds();
-  const int subset_size = (2 * backend.subset_radius_x + 1) * (2 * backend.subset_radius_y + 1);
-  launchIterationKernel(backend.activeTarDataForKernel(), backend.tar_width, backend.tar_height,
-                        backend.resolved_interp_mode,
-                        backend.d_ref_grad_x, backend.d_ref_grad_y, backend.ref_width,
-                        backend.d_poi_in,
-                        backend.subset_radius_x, backend.subset_radius_y, subset_size,
-                        backend.conv_criterion, backend.stop_condition,
-                        backend.d_ref, backend.d_ref_mean, backend.d_ref_norm,
-                        backend.d_inv_hessian, backend.d_poi_precompute,
-                        backend.d_poi_out, static_cast<int>(n),
-                        backend.max_optin_smem, backend.stream);
+  launchIterationKernel(backend, static_cast<int>(n));
 
   const double tp0 = wallSeconds();
   checkCuda(cudaMemsetAsync(backend.d_valid_count, 0, sizeof(uint32_t), backend.stream),

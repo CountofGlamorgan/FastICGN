@@ -135,6 +135,7 @@ enum class CliInterpMode : uint8_t
   Auto = 0,
   Lut = 1,
   OnTheFly = 2,
+  Quintic = 3,
 };
 
 const char* cliInterpModeName(CliInterpMode mode) noexcept
@@ -144,6 +145,7 @@ const char* cliInterpModeName(CliInterpMode mode) noexcept
     case CliInterpMode::Auto: return "auto";
     case CliInterpMode::Lut: return "lut";
     case CliInterpMode::OnTheFly: return "onthefly";
+    case CliInterpMode::Quintic: return "quintic";
   }
   return "auto";
 }
@@ -2859,14 +2861,14 @@ void printUsage(ostream& out, bool with_defaults)
   out << "       [--subset-size N] [--gpu-device N] [--max-iter M] [--conv-threshold T] [--line y1,y2] [--threads N] [--dual-gpu]" << endl;
   out << "       [--output-format csv|raw|raw-pack] [--diagnostics|--diagnostics-dir DIR] [--kernel legacy|warp] [--fftcc cpu|gpu]" << endl;
   out << "       [--input-depth 8|12|16|auto] [--input-align right|left|auto] [--input-normalize none|to-8|to-16|unit]" << endl;
-  out << "       [--subset-radius R|Rx,Ry] [--interp auto|lut|onthefly] [--uncertainty] [--shape-order 1|2]" << endl;
+  out << "       [--subset-radius R|Rx,Ry] [--interp auto|lut|onthefly|quintic] [--uncertainty] [--shape-order 1|2]" << endl;
   out << "       [--output-roi x1,y1,x2,y2] [--output-step N] [--durability rename|fsync] [--quiet]" << endl;
   out << "   or: opencorr_cli_cuda_mvp --multi-frame --ref <ref_image> --tar-list <tar_list.txt> --output-dir <output_dir>" << endl;
   out << "       <subset_radius> <grid_space> [--subset-size N] [--gpu-device N] [--max-iter M] [--conv-threshold T] [--line y1,y2]" << endl;
   out << "       [--threads N] [--dual-gpu] [--skip-fftcc|--no-skip-fftcc] [--output-format csv|raw|raw-pack]" << endl;
   out << "       [--poi-fallback|--no-poi-fallback] [--poi-fallback-backoff|--no-poi-fallback-backoff]" << endl;
   out << "       [--temporal-extrapolation] [--preload|--no-preload] [--decode-threads N]" << endl;
-  out << "       [--subset-radius R|Rx,Ry] [--interp auto|lut|onthefly] [--uncertainty] [--shape-order 1|2]" << endl;
+  out << "       [--subset-radius R|Rx,Ry] [--interp auto|lut|onthefly|quintic] [--uncertainty] [--shape-order 1|2]" << endl;
   out << "       [--compute-roi x0,x1,y0,y1] [--mask PATH] [--mask-policy subset|center]" << endl;
   out << "       [--diagnostics|--diagnostics-dir DIR] [--kernel legacy|warp] [--fftcc cpu|gpu]" << endl;
   out << "       [--output-roi x1,y1,x2,y2] [--output-step N]" << endl;
@@ -2911,7 +2913,7 @@ void printUsage(ostream& out, bool with_defaults)
   out << "Options (default in brackets):" << endl;
   out << "  --subset-size S|WxH           odd subset SIZE in pixels (square or WxH), instead of the positional radius [unset]" << endl;
   out << "  --subset-radius R|Rx,Ry       subset RADIUS in pixels (square or Rx,Ry), instead of the positional radius [unset]" << endl;
-  out << "  --interp auto|lut|onthefly    cubic B-spline target interpolation mode [auto]" << endl;
+  out << "  --interp auto|lut|onthefly|quintic  target interpolation; quintic: less bias on fine speckle, other displacements, CUDA builds only [auto]" << endl;
   out << "  --uncertainty                 compute per-POI Cramér-Rao displacement uncertainty (order 1 only, CUDA builds only) [off]" << endl;
   out << "  --shape-order 1|2             ICGN shape function order (1 = affine, 2 = quadratic) [1]" << endl;
   out << "  --gpu-device N                CUDA device for FFTCC and ICGN [" << defaults.gpu_device << "]" << endl;
@@ -3278,6 +3280,11 @@ bool validateM4Options(const CliOptions& options, string& error)
     error = "--uncertainty requires a CUDA build; the CPU solver does not compute it";
     return false;
   }
+  if (options.interp_mode == CliInterpMode::Quintic)
+  {
+    error = "--interp quintic requires a CUDA build; the CPU solver only has the cubic kernel";
+    return false;
+  }
 #endif
   if (options.uncertainty_enabled && options.shape_order != 1)
   {
@@ -3471,6 +3478,12 @@ void writeEngineMetadata(ostringstream& out, const CliOptions& options,
   // with any sample outside the interpolatable range is rejected with
   // zncc = -3; see docs/output-format.md.
   out << indent << "  \"oob_policy\": \"geometric-v1\",\n";
+  // Present only when the interpolant is not the cubic kernel: auto, lut and
+  // onthefly agree to float rounding, quintic gives other displacements.
+  if (options.interp_mode == CliInterpMode::Quintic)
+  {
+    out << indent << "  \"interp\": \"quintic\",\n";
+  }
   out << indent << "  \"fftcc_backend\": \"" << fftccBackendName(options.fftcc_backend) << "\",\n";
   out << indent << "  \"skip_fftcc\": " << (options.skip_fftcc ? "true" : "false") << ",\n";
   // Second-order frames have neither; record what ran, not what was asked for.
@@ -4726,9 +4739,10 @@ bool parseCommonOption(const vector<string>& args, size_t& i, CliOptions& option
     if (*value == "auto") options.interp_mode = CliInterpMode::Auto;
     else if (*value == "lut") options.interp_mode = CliInterpMode::Lut;
     else if (*value == "onthefly") options.interp_mode = CliInterpMode::OnTheFly;
+    else if (*value == "quintic") options.interp_mode = CliInterpMode::Quintic;
     else
     {
-      error = "--interp must be auto, lut, or onthefly, got '" + *value + "'";
+      error = "--interp must be auto, lut, onthefly, or quintic, got '" + *value + "'";
       return false;
     }
     return true;
@@ -5211,6 +5225,10 @@ int runSingleFrame(const vector<string>& args)
     cerr << " step=" << options.output_filter.step << endl;
   }
   cerr << "ICGN iteration kernel: " << iterationKernelModeName(options.kernel_mode) << endl;
+  if (options.interp_mode == CliInterpMode::Quintic)
+  {
+    cerr << "Target interpolation: quintic B-spline" << endl;
+  }
   cerr << "FFTCC backend: " << fftccBackendName(options.fftcc_backend) << endl;
   printInputModeSummary(options);
   printLoadedImageSummary("Reference input", ref_img.load_info);
@@ -5821,6 +5839,10 @@ int runMultiFrame(const vector<string>& args, const fs::path& executable)
     cerr << " step=" << options.output_filter.step << endl;
   }
   cerr << "ICGN iteration kernel: " << iterationKernelModeName(options.kernel_mode) << endl;
+  if (options.interp_mode == CliInterpMode::Quintic)
+  {
+    cerr << "Target interpolation: quintic B-spline" << endl;
+  }
   cerr << "FFTCC backend: " << fftccBackendName(options.fftcc_backend) << endl;
   printInputModeSummary(options);
   printLoadedImageSummary("Reference input", ref_img.load_info);

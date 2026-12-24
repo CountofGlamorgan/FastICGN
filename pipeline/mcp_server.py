@@ -1437,10 +1437,10 @@ def _normalize_fullfield_params(raw: Any) -> dict[str, Any]:
 
     if raw.get("interp") is not None:
         interp = raw["interp"]
-        if interp not in ("auto", "lut", "onthefly"):
+        if interp not in ("auto", "lut", "onthefly", "quintic"):
             raise InterfaceError(
-                "invalid_value", f"interp must be auto, lut or onthefly, got {interp!r}",
-                field="interp", got=interp, expected=["auto", "lut", "onthefly"],
+                "invalid_value", f"interp must be auto, lut, onthefly or quintic, got {interp!r}",
+                field="interp", got=interp, expected=["auto", "lut", "onthefly", "quintic"],
             )
         normalized["interp"] = interp
 
@@ -4142,8 +4142,10 @@ _FULLFIELD_PARAM_SPECS: dict[str, dict[str, Any]] = {
         "description": "Export per-POI uncertainty (raw-pack schema 1 44 B/POI or 13-col CSV; shape_order=1 only).",
     },
     "interp": {
-        "schema": {"type": "string", "enum": ["auto", "lut", "onthefly"]},
-        "description": "Target cubic B-spline interpolation mode (auto selects on-the-fly above 4 Mpx).",
+        "schema": {"type": "string", "enum": ["auto", "lut", "onthefly", "quintic"]},
+        "description": "Target interpolation. auto picks lut or onthefly (above 4 Mpx), two evaluations of one cubic "
+                       "kernel. quintic is a quintic B-spline with less interpolation bias on fine speckle; its "
+                       "displacements differ from the other three, so do not mix them in one comparison.",
     },
     "shape_order": {
         "schema": {"type": "integer", "enum": [1, 2]},

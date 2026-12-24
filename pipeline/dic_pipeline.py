@@ -3990,8 +3990,9 @@ def create_parser() -> argparse.ArgumentParser:
                         help="灰度归一化（透传；ZNCC 线性不变，不影响 DIC 结果，仅改浮点范围）")
 
     # 2.0 算法与有效域选项（缺省保持 1.x 默认行为与 6/6 生产锚逐字节一致）
-    parser.add_argument("--interp", choices=["auto", "lut", "onthefly"], default=None,
-                        help="目标图三次 B 样条插值模式（auto: <=4 Mpx 用 Lut、>4 Mpx 用 OnTheFly 省 64 B/px）")
+    parser.add_argument("--interp", choices=["auto", "lut", "onthefly", "quintic"], default=None,
+                        help="目标图插值（auto: <=4 Mpx 用 lut、>4 Mpx 用 onthefly 省 64 B/px，二者是同一个三次核；"
+                             "quintic: 五次 B 样条，细散斑上插值偏差更小，位移数值会变，仅 CUDA 构建）")
     parser.add_argument("--uncertainty", action="store_true",
                         help="一阶模式导出逐点不确定度（raw-pack 44B / CSV 13 列；COD 模式追加 cod_sigma_um 列）")
     parser.add_argument("--shape-order", type=int, choices=[1, 2], default=1,

@@ -419,6 +419,12 @@ class CApiAndStreamingTests(unittest.TestCase):
                 out_reset = runner.step(ref_img)
                 self.assertAlmostEqual(float(out_reset.u[0]), 0.25, places=6)
 
+        for interp, mode in (("auto", 0), ("lut", 1), ("onthefly", 2), ("quintic", 3)):
+            with ReferenceState(np.zeros((48, 64), dtype=np.uint8), subset=15, interp=interp, _lib=fake) as ref:
+                self.assertEqual(fake.refs[ref._handle.value]["interp_mode"], mode)
+        with self.assertRaises(ValueError):
+            ReferenceState(np.zeros((48, 64), dtype=np.uint8), subset=15, interp="septic", _lib=fake)
+
         with ReferenceState(np.zeros((48, 64), dtype=np.uint8), subset=15, _lib=fake) as ref:
             with SequenceRunner(ref, uncertainty=True) as runner:
                 out = runner.step(np.zeros((48, 64), dtype=np.uint8))

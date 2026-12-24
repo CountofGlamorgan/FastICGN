@@ -22,13 +22,15 @@
 namespace opencorr_gpu
 {
 
-// Target bicubic spline interpolation strategy.
-// Numeric values match opencorr::CudaInterpMode (0=Auto, 1=Lut, 2=OnTheFly).
+// Target interpolation strategy. Numeric values and meaning match
+// opencorr::CudaInterpMode: Quintic is another interpolant than the cubic
+// Lut/OnTheFly pair, needs a CUDA build, and Auto never selects it.
 enum class InterpMode : uint8_t
 {
   Auto = 0,
   Lut = 1,
-  OnTheFly = 2
+  OnTheFly = 2,
+  Quintic = 3
 };
 
 // Auto switches from precomputed 64 B/px LUT to on-the-fly separable OpenCorr
@@ -72,6 +74,7 @@ public:
   ICGN2D2Cuda(ICGN2D2Cuda&&) noexcept;
   ICGN2D2Cuda& operator=(ICGN2D2Cuda&&) noexcept;
 
+  // Throws std::invalid_argument for Quintic in a CPU-only build.
   void setInterpMode(InterpMode mode);
   InterpMode interpMode() const noexcept;
   InterpMode resolvedInterpMode() const noexcept;

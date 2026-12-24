@@ -103,7 +103,8 @@ enum {
 enum {
   FASTICGN_INTERP_AUTO = 0,
   FASTICGN_INTERP_LUT = 1,
-  FASTICGN_INTERP_ONTHEFLY = 2
+  FASTICGN_INTERP_ONTHEFLY = 2,
+  FASTICGN_INTERP_QUINTIC = 3 /* other displacements than 0-2, never chosen by AUTO; CUDA builds only */
 };
 
 enum {

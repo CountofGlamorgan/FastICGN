@@ -67,7 +67,7 @@ that is the tier's gate. The labels are set in one block of `CMakeLists.txt`:
 | Label | Meaning | Tests |
 | --- | --- | --- |
 | `cpu` / `gpu` | runs without a CUDA device / launches a CUDA binary and needs one; every test has exactly one of the two | CPU-only build: all `cpu`. CUDA build: all `gpu` except `parity_unit` and `version_metadata` |
-| `numeric` | compares computed displacements with a known truth | `library_boundaries`, `oob_rejection`, `frame_fallback`, `subpixel_accuracy`, `zero_texture`, `sequence_loop_parity`, `second_order_sequence`, `cache_lifecycle` (CUDA), `cpu_sequence_t1`, `cpu_sequence_t4` (CPU-only) |
+| `numeric` | compares computed displacements with a known truth | `library_boundaries`, `oob_rejection`, `frame_fallback`, `subpixel_accuracy`, `quintic_spline` (CUDA), `zero_texture`, `sequence_loop_parity`, `second_order_sequence`, `cache_lifecycle` (CUDA), `cpu_sequence_t1`, `cpu_sequence_t4` (CPU-only) |
 | `integrity` | output publication, resume and repair; the CLI's own interface | `output_integrity`, `cli_interface` |
 | `unit` | runs no CLI: Python unit tests, the library's host-thread probe | `parity_unit`, `version_metadata`, `registry_threads` (CUDA) |
 
@@ -589,6 +589,21 @@ heap-use-after-free through a reference into the registry vector, in
 `CMAKE_CXX_FLAGS` and the linker flags, `-Xcompiler=-fsanitize=address` to
 `CMAKE_CUDA_FLAGS`, and set `ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0` (the CUDA
 driver maps memory into the shadow gap).
+
+## Quintic interpolation
+
+`quintic_spline_probe` (ctest `quintic_spline`, CUDA builds, no data files, 1 s) checks
+`--interp quintic` against a double-precision reference written from the definitions: the
+spline coefficients, and that one more double-precision IC-GN increment at the parameters
+the GPU returned is zero to rounding (at most 4e-5 px measured, limit 2e-4; at the cubic
+solutions it is 0.01 to 0.08 px on the same images). That covers the first order with the
+warp and the legacy kernel, the second order, which only has the warp kernel, and each way
+a subset is cached. It shows that the GPU solves the equations it should, not how close
+the result is to the true displacement; `subpixel_accuracy` does that. The probe also
+requires identical bytes from a borrowed target and after any change of mode or image size
+on one solver, that a quintic and a cubic solver never share a target, and exactly the
+documented `zncc = -3` set. `c_api_dlpack` covers targets already on the device,
+`sequence_loop_parity` the resident loop.
 
 The additional integrity cases exercise normal-resume residue archiving, broken
 completion repair while preserving frame inode/mtime, and asynchronous

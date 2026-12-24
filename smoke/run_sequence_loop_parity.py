@@ -36,8 +36,8 @@ is the number of POIs --poi-fallback-backoff submits: expected_submissions()
 replays the device loop's rules in Python. A few POIs on decorrelated texture may
 still land in another class; their number is the tolerance of that comparison.
 
-Checks, for each scenario with default flags, --uncertainty and
---poi-fallback-backoff:
+Checks, for each scenario with default flags, --uncertainty,
+--poi-fallback-backoff and --interp quintic:
 
 1. the scenario really triggers what it is named after (read from the default run);
 2. CUDA builds: the payload bytes and the per-frame QA record of the two loops
@@ -89,6 +89,7 @@ MODES = {
     "default": [],
     "uncertainty": ["--uncertainty"],
     "backoff": ["--poi-fallback-backoff"],
+    "quintic": ["--interp", "quintic"],
 }
 
 # One letter per frame: G restored (good), C blacked out (failed), N decorrelated (low).
@@ -428,7 +429,7 @@ def main() -> int:
     if args.backend == "cuda":
         loops.append("device")
     else:
-        modes = [mode for mode in modes if mode != "uncertainty"]  # needs a CUDA build
+        modes = [mode for mode in modes if mode not in ("uncertainty", "quintic")]  # need a CUDA build
     wanted = {(name, mode, loop) for name in names for mode in modes for loop in loops}
     wanted |= {(name, "default", "host") for name in names}  # the trigger checks read this run
     if args.dual_gpu:

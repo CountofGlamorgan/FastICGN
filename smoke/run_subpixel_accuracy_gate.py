@@ -36,8 +36,8 @@ Rigid-body displacements are 0.12 to 1.73 px per component, gradients 0.001 to
 0.008 per px.
 
 Runs. Every case: "explicit" (multi-frame, positional radius, --conv-threshold
-0.001 --max-iter 10) and, on a CUDA build, "legacy" (the same with --kernel
-legacy). s15 adds "default" (multi-frame, --subset-size 15, no threshold, no
+0.001 --max-iter 10) and, on a CUDA build, "legacy" and "quintic" (the same with
+--kernel legacy, with --interp quintic; same limits). s15 adds "default" (multi-frame, --subset-size 15, no threshold, no
 iteration cap), "loose" (--conv-threshold 0.05), and "single-explicit" /
 "single-default" (single-frame mode on the last target, same two spellings).
 
@@ -452,8 +452,13 @@ def run_case(name: str, case: dict, root: Path, runner: Runner) -> tuple[list[st
         if radius >= 28 and block != 32:
             print(f"   note: iteration_block is {block}, not 32, on this device; the legacy "
                   f"kernel's 32-thread path is not exercised here")
+        quintic = runner.multi(root, "quintic", [str(radius)], grid, spelled + ["--interp", "quintic"])
+        accept(quintic, motions)
+        recorded = [run["manifest"].get("engine", {}).get("interp") for run in (quintic, explicit)]
+        if recorded != ["quintic", None]:
+            errors.append(f"{name}/quintic: engine.interp is {recorded[0]!r}, and {recorded[1]!r} without the option")
     else:
-        print(f"-- {name}/legacy: not run, the legacy kernel exists only in CUDA builds")
+        print(f"-- {name}/legacy, {name}/quintic: not run, they exist only in CUDA builds")
 
     for message in errors:
         print(f"FAIL [{name}]: {message}")
