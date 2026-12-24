@@ -17,6 +17,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <omp.h>
@@ -174,12 +176,28 @@ struct RefData {
 struct DlPackContext {
   int64_t shape[2] = {0, 0};
   int64_t strides[2] = {0, 1};
+  std::shared_ptr<void> storage;  // owner of the exported buffer
 };
 
 void dlpackDeleter(DLManagedTensor* self) {
   if (self == nullptr) return;
   delete static_cast<DlPackContext*>(self->manager_ctx);
   delete self;
+}
+
+// Freeing CUDA memory selects its device. A thread of its own does that, because any
+// thread may release the last tensor: it keeps the device it works on, and one that
+// never used CUDA does not start it.
+template <typename Release>
+void releaseOnOwnThread(Release release) {
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  try {
+    std::thread(release).join();
+    return;
+  } catch (const std::system_error&) { // no thread to be had
+  }
+#endif
+  release();
 }
 
 } // namespace
@@ -189,6 +207,9 @@ struct FastIcgnRefOpaque {
 };
 
 struct FastIcgnRunnerOpaque {
+  // The C handle's own reference; fasticgn_runner_destroy drops it. An exported
+  // device tensor holds another one, because the solvers own the device buffer.
+  std::shared_ptr<FastIcgnRunnerOpaque> handle_ref;
   std::shared_ptr<RefData> ref;
   FastIcgnRunnerConfig cfg{};
   int32_t schema_id = FASTICGN_SCHEMA_FIRST28;
@@ -204,7 +225,7 @@ struct FastIcgnRunnerOpaque {
 
   float* host_pinned_f32 = nullptr;
   bool host_is_cuda_pinned = false;
-  std::vector<float> host_heap_f32;
+  std::shared_ptr<float> host_storage;  // owns host_pinned_f32, together with exported host tensors
   const float* device_f32_view = nullptr;
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   float* d_shadow_f32 = nullptr;
@@ -232,10 +253,6 @@ struct FastIcgnRunnerOpaque {
       d_2d2_seeds = nullptr;
     }
 #endif
-    if (host_is_cuda_pinned && host_pinned_f32 != nullptr) {
-      cudaFreeHost(host_pinned_f32);
-      host_pinned_f32 = nullptr;
-    }
 #endif
   }
 
@@ -258,6 +275,13 @@ struct FastIcgnRunnerOpaque {
         error = std::string("cudaHostAlloc failed: ") + cudaGetErrorString(err);
         return false;
       }
+      const int device_id = ref->cfg.device_id;
+      host_storage.reset(host_pinned_f32, [device_id](float* p) {
+        releaseOnOwnThread([device_id, p] {
+          cudaSetDevice(device_id);
+          cudaFreeHost(p);
+        });
+      });
       host_is_cuda_pinned = true;
     }
     if (d_shadow_f32 == nullptr) {
@@ -268,8 +292,8 @@ struct FastIcgnRunnerOpaque {
       }
     }
 #else
-    host_heap_f32.resize(n * static_cast<size_t>(num_channels));
-    host_pinned_f32 = host_heap_f32.data();
+    host_storage.reset(new float[n * static_cast<size_t>(num_channels)](), std::default_delete<float[]>());
+    host_pinned_f32 = host_storage.get();
     host_is_cuda_pinned = false;
 #endif
     return true;
@@ -759,7 +783,9 @@ int fasticgn_runner_create(fasticgn_ref_handle ref,
 #endif
   }
   try {
-    auto runner = std::make_unique<FastIcgnRunnerOpaque>();
+    const std::shared_ptr<FastIcgnRunnerOpaque> runner(new FastIcgnRunnerOpaque, [](FastIcgnRunnerOpaque* r) {
+      releaseOnOwnThread([r] { delete r; });
+    });
     runner->ref = ref->data;
     runner->cfg = *cfg;
     if (runner->cfg.conv_threshold <= 0.0f) runner->cfg.conv_threshold = 0.001f;
@@ -823,7 +849,8 @@ int fasticgn_runner_create(fasticgn_ref_handle ref,
 #endif
 #endif
 
-    *out_runner = runner.release();
+    runner->handle_ref = runner;
+    *out_runner = runner.get();
     clearError();
     return 0;
   } catch (const std::exception& ex) {
@@ -923,7 +950,9 @@ int fasticgn_runner_export_dlpack(fasticgn_runner_handle runner,
     dev.device_id = runner->host_is_cuda_pinned ? runner->ref->cfg.device_id : 0;
   }
 
-  auto* ctx = new DlPackContext();
+  auto ctx = std::make_unique<DlPackContext>();
+  if (device_tensor != 0) ctx->storage = runner->handle_ref;
+  else ctx->storage = runner->host_storage;
   ctx->shape[0] = static_cast<int64_t>(runner->ref->pois.size());
   ctx->shape[1] = static_cast<int64_t>(runner->num_channels);
   ctx->strides[0] = static_cast<int64_t>(runner->num_channels);
@@ -939,7 +968,7 @@ int fasticgn_runner_export_dlpack(fasticgn_runner_handle runner,
   managed->dl_tensor.shape = ctx->shape;
   managed->dl_tensor.strides = ctx->strides;
   managed->dl_tensor.byte_offset = 0;
-  managed->manager_ctx = ctx;
+  managed->manager_ctx = ctx.release();
   managed->deleter = &dlpackDeleter;
 
   *out_dlpack = managed;
@@ -948,7 +977,8 @@ int fasticgn_runner_export_dlpack(fasticgn_runner_handle runner,
 }
 
 void fasticgn_runner_destroy(fasticgn_runner_handle runner) {
-  delete runner;
+  if (runner == nullptr) return;
+  const std::shared_ptr<FastIcgnRunnerOpaque> last = std::move(runner->handle_ref);
 }
 
 } // extern "C"

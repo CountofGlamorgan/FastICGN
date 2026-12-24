@@ -103,6 +103,22 @@ line is not written yet, whatever the container holds in its place.
 - A resume checks the container's header and grid and the digest of every frame
   that has a line, then replays from frame 1 like any other resume and appends the
   missing lines. A longer target list extends the container in place.
+- The header names a frame count and the digest of the contract that lists exactly
+  those frames. A resume and `--verify-only` hold it to that by the same rule: a
+  header that is `damaged` for one is refused by the other.
+- An append takes effect when `contract.json` lists its frames. The order is: bytes
+  of the first appended frame, its ledger line, `contract.json`, header. An append
+  that stops before `contract.json` is replaced (an unusable image, a kill, a full
+  disk) leaves the shorter run as complete as it was: `--verify-only` says so, its
+  own command is accepted, and the next append may put another image in the place of
+  the one that failed. What the stopped append left does not count: the next run
+  takes its frames out of the container and the ledger and archives its diagnostics
+  files. An append that stops later is continued with the longer list, without
+  `--repair`.
+- Older binaries wrote the longer header when an append started, and after a failed
+  one refused the shorter list. `--verify-only` now recognises that header by
+  `contract.pending.json`, judges the recorded frames on their own, and reports
+  `complete` with a warning.
 - A run killed while it appended a line leaves half of it at the end of the ledger.
   A **last** line that has no newline and is not JSON counts as not written: the
   next run cuts it off, says so on stderr, and writes that frame again. A last line
@@ -111,7 +127,8 @@ line is not written yet, whatever the container holds in its place.
 - `--repair` cannot mend part of a container: it moves `frames.ocraw` and its
   ledger to the quarantine directory and computes every frame again.
 - `--verify-only` names missing frames `frames.ocraw#<index>`, counted from 0, and
-  reports half a last line as a warning with status `incomplete`.
+  reports half a last line as a warning. The status is `incomplete` when a recorded
+  frame has no line.
 
 Readers have to respect the ledger too; see
 [Reading `frames.ocraw`](output-format.md#reading-framesocraw).
@@ -214,7 +231,8 @@ A process that dies between publishing that first appended payload and promoting
 the contract leaves exactly this state with `contract.json` still the shorter
 one: rerun the append command with the long list as it was (no `--repair`).
 `--verify-only` reports it as `incomplete` and names the frame under
-`appended_published`.
+`appended_published`. A raw-pack run has no such state; see
+[Raw-pack containers](#raw-pack-containers).
 
 Raw and diagnostics manifests retain their existing public layouts; provenance
 and integrity records live in the hidden ledger. JSON uses a pinned parser with
@@ -264,7 +282,8 @@ What it does, in the order a careful reader would otherwise have to do by hand:
    `mismatched` (truncated, altered, or not a regular file), `no_intent` (a file
    without a ledger record) and `invalid_intent` (a record that does not parse
    or describes another file) list up to 20 names each, with the exact total in
-   `<name>_count`.
+   `<name>_count`. A raw-pack header that still describes the target list from
+   before an append makes the run `incomplete`; the next run updates it.
 3. **Completion record.** `completion.state` is `current` when
    `complete.json` carries the digest of this contract, `other_contract` when it
    describes another target list (an append or resume was started and did not
@@ -286,7 +305,9 @@ What it does, in the order a careful reader would otherwise have to do by hand:
      cases follow from where it stopped:
      - no appended output is on disk: the earlier, shorter run is still
        complete and is reported as `complete`, with a warning. Either target
-       list can be run next.
+       list can be run next. The same holds for a raw-pack run whatever the
+       append left: until `contract.json` lists a frame, neither its ledger line
+       nor its diagnostics file (`appended_published`) counts (more warnings).
      - the first appended output is on disk (`appended_published`): the process
        died between publishing it and promoting the longer contract. Status
        `incomplete`. **Rerun the append command, with the longer target list,
@@ -298,7 +319,10 @@ What it does, in the order a careful reader would otherwise have to do by hand:
      file, the file is a regular file, and its size and digest match its own
      ledger record. An appended output that is on disk and fails that test is
      filed under `mismatched`, `no_intent` or `invalid_intent` and the status is
-     `damaged`; the longer list with `--repair` regenerates it.
+     `damaged`; the longer list with `--repair` regenerates it. In a raw-pack run
+     a regular file with a ledger record is listed whatever it holds, because the
+     next run archives it and does not use it; anything else in its place is a
+     foreign entry (step 6).
    - `promoted`: it repeats the recorded contract. The append was promoted and
      only this file is left over (a warning).
    - `unrelated` or `unreadable`: it does not extend the recorded contract, or

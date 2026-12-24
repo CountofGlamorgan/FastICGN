@@ -9,6 +9,14 @@
 Provides :class:`ReferenceState`, :class:`SequenceRunner`, :class:`StepOutput`,
 and :class:`DeviceArrayView` (supporting ``__cuda_array_interface__`` v3 and
 ``__dlpack__`` / ``__dlpack_device__``).
+
+A runner has one output buffer. Two rules follow from that:
+
+* The next ``step()`` overwrites it in place. Arrays, slices, and DLPack tensors
+  of an earlier frame then show the new frame, so copy what you want to keep.
+* Its memory lives as long as anything uses it. NumPy arrays, their slices, and
+  DLPack tensors stay valid after ``close()``, or once the runner itself is gone.
+  A ``__cuda_array_interface__`` pointer cannot hold memory: it ends with the runner.
 """
 
 from __future__ import annotations
@@ -130,11 +138,38 @@ def _extract_cuda_f32_image(frame: Any) -> tuple[int, int, int] | None:
     return ptr, width, height
 
 
+class _HostBuffer:
+    """A runner's host output buffer, for NumPy to hold as the base of its arrays.
+
+    The buffer is freed when the runner is closed and the last array is gone.
+    """
+
+    def __init__(self, lib: Any, runner_handle: Any, shape: tuple[int, int]) -> None:
+        self._tensor = ctypes.POINTER(DLManagedTensor)()
+        rc = lib.fasticgn_runner_export_dlpack(
+            runner_handle, ctypes.c_int32(0), ctypes.byref(self._tensor)
+        )
+        check_status(lib, rc, "fasticgn_runner_export_dlpack")
+        self._lib = lib  # the deleter is its code
+        self.__array_interface__ = {
+            "version": 3,
+            "shape": shape,
+            "typestr": "<f4",
+            "data": (self._tensor.contents.dl_tensor.data, True),
+        }
+
+    def __del__(self) -> None:
+        if self._tensor:
+            self._tensor.contents.deleter(self._tensor)
+
+
 class DeviceArrayView:
     """Zero-copy GPU view of a ``(N, C)`` float32 step output.
 
     Implements ``__cuda_array_interface__`` (v3) and the DLPack producer
-    protocol (``__dlpack__`` / ``__dlpack_device__``).
+    protocol (``__dlpack__`` / ``__dlpack_device__``). A DLPack tensor keeps the
+    runner's GPU memory until its consumer releases it. The array interface
+    cannot: keep the runner open while its pointer is in use.
     """
 
     def __init__(
@@ -157,6 +192,8 @@ class DeviceArrayView:
 
     @property
     def __cuda_array_interface__(self) -> dict[str, Any]:
+        if self._owner_runner is not None and self._owner_runner._handle is None:
+            raise FastIcgnError("cannot export a GPU pointer from a closed SequenceRunner")
         return {
             "shape": self.shape,
             "typestr": "<f4",
@@ -193,8 +230,9 @@ class StepOutput:
 
     When produced with ``device_view=False`` (default), ``array`` and named
     properties (``u``, ``v``, ``zncc``, ``sigma_u``, ...) are zero-copy NumPy
-    views directly over the C API's pinned host buffer; call :meth:`copy` if
-    you need to retain values across subsequent ``runner.step()`` calls.
+    views directly over the C API's pinned host buffer, which they keep alive;
+    call :meth:`copy` if you need to retain values across subsequent
+    ``runner.step()`` calls, because each one reuses the buffer.
     When produced with ``device_view=True``, ``device`` exposes a GPU
     :class:`DeviceArrayView` and this object delegates ``__cuda_array_interface__``,
     ``__dlpack__``, and ``__dlpack_device__`` directly to it.
@@ -205,7 +243,7 @@ class StepOutput:
         info: FastIcgnStepInfo,
         grid_xy: np.ndarray,
         *,
-        device_only: bool,
+        host_buffer: _HostBuffer | None = None,
         owner_runner: "SequenceRunner | None" = None,
     ) -> None:
         self.poi_count = int(info.poi_count)
@@ -225,16 +263,7 @@ class StepOutput:
         self._field_index = {name: idx for idx, name in enumerate(self.field_names)}
         self._owner_runner = owner_runner
 
-        self.array: np.ndarray | None = None
-        if not device_only and info.host_pinned_f32:
-            if self.poi_count == 0:
-                self.array = np.empty((0, self.num_channels), dtype=np.float32)
-            else:
-                buf = np.ctypeslib.as_array(
-                    info.host_pinned_f32, shape=(self.poi_count, self.num_channels)
-                )
-                buf.setflags(write=False)
-                self.array = buf
+        self.array: np.ndarray | None = None if host_buffer is None else np.asarray(host_buffer)
 
         dev_ptr = ctypes.cast(info.device_f32, ctypes.c_void_p).value if info.device_f32 else 0
         self.device: DeviceArrayView | None = (
@@ -418,7 +447,8 @@ class ReferenceState:
         if self.poi_count == 0 or not xy_ptr:
             self.grid_xy = np.empty((0, 2), dtype=np.int32)
         else:
-            grid = np.ctypeslib.as_array(xy_ptr, shape=(self.poi_count, 2))
+            # A copy: the library's grid ends with the reference handle.
+            grid = np.ctypeslib.as_array(xy_ptr, shape=(self.poi_count, 2)).copy()
             grid.setflags(write=False)
             self.grid_xy = grid
 
@@ -471,6 +501,7 @@ class SequenceRunner:
         self._ref = ref
         self._lib = ref._lib
         self._handle: ctypes.c_void_p | None = None
+        self._host_buffer: _HostBuffer | None = None
 
         cfg = FastIcgnRunnerConfig()
         cfg.conv_threshold = float(conv_threshold)
@@ -495,7 +526,11 @@ class SequenceRunner:
         )
 
     def step(self, frame: Any, *, device_view: bool = False) -> StepOutput:
-        """Correlate one target frame and return a zero-copy :class:`StepOutput`."""
+        """Correlate one target frame and return a zero-copy :class:`StepOutput`.
+
+        This overwrites the output buffer that the previous frame's arrays and
+        tensors show.
+        """
         if self._handle is None:
             raise FastIcgnError("SequenceRunner is closed")
         info = FastIcgnStepInfo()
@@ -534,9 +569,18 @@ class SequenceRunner:
                 "device_view=True needs a CUDA build of the FastICGN library; "
                 "this one returned no device buffer"
             )
-        return StepOutput(info, self._ref.grid_xy, device_only=device_view, owner_runner=self)
+        if not device_view and self._host_buffer is None:
+            self._host_buffer = _HostBuffer(
+                self._lib, self._handle, (int(info.poi_count), int(info.num_channels))
+            )
+        return StepOutput(
+            info, self._ref.grid_xy,
+            host_buffer=None if device_view else self._host_buffer, owner_runner=self,
+        )
 
     def close(self) -> None:
+        """End the runner. What NumPy arrays and DLPack tensors still use stays allocated."""
+        self._host_buffer = None
         if self._handle is not None:
             self._lib.fasticgn_runner_destroy(self._handle)
             self._handle = None

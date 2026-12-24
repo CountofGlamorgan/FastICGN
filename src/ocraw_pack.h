@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -140,15 +141,28 @@ bool loadPackCommits(const fs::path& commits_path,
 // line off, or ends a last record that lacks only its newline. Returns the bytes cut.
 uint64_t closePackCommitsTail(int fd, const fs::path& commits_path);
 
-// Verifies a `frames.ocraw` container + `pack_commits.jsonl` against expected frame count and digests.
-// If `allow_prefix_frames` is true (resume/append), accepts header.frame_count <= expected_frames.
+// The contract digest a header has to carry if it describes `frames` frames: that of the
+// run's own contract, cut to its first `frames` targets. Empty if the run has no such list.
+using PackContractDigestFn = std::function<std::string(uint32_t frames)>;
+
+// Verifies a `frames.ocraw` container + `pack_commits.jsonl` against the `expected_frames`
+// targets of the recorded contract. One rule for a resume and for --verify-only: whatever
+// frame count the header gives, its digest must be the one `contract_digest` returns for
+// that count. The caller compares `header.frame_count` with `expected_frames`; ledger
+// records of frames past `expected_frames` are returned in `commits` and not judged.
 PackVerifyResult verifyPackContainer(const fs::path& pack_path,
                                      const fs::path& commits_path,
-                                     const std::string& expected_contract_digest_hex,
+                                     const PackContractDigestFn& contract_digest,
                                      uint32_t expected_frames,
                                      uint64_t expected_rows_per_frame,
-                                     bool allow_prefix_frames,
-                                     uint32_t expected_schema = UINT32_MAX);
+                                     uint32_t expected_schema);
+
+// Makes the header of an existing container describe `frame_count` frames of the contract
+// with this digest. Nothing else in the file changes, and nothing at all if it already does.
+void setPackHeaderContract(const fs::path& pack_path,
+                           uint32_t frame_count,
+                           const std::string& contract_digest_hex,
+                           bool sync);
 
 // Single-file page-aligned container handle supporting lock-free parallel pwrite() across worker threads.
 class PackFileWriter {
@@ -160,7 +174,8 @@ public:
 
   // Creates or opens `pack_path` for `frame_count` frames and `grid` coordinates.
   // When `resume_existing` is true and `pack_path` exists, validates header & grid compatibility
-  // and extends the file cleanly if `frame_count` grew (append resume).
+  // and gives the file room for `frame_count` frames. The header on disk stays as it is: it
+  // describes the recorded contract, and changes with it (setPackHeaderContract), not before.
   void open(const fs::path& pack_path,
             uint32_t frame_count,
             const std::vector<GridPoint>& grid,

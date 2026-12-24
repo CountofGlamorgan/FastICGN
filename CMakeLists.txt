@@ -485,6 +485,8 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
     target_link_libraries(c_api_dlpack_probe PRIVATE CUDA::cudart)
   endif()
   add_test(NAME c_api_dlpack COMMAND c_api_dlpack_probe)
+  # glibc then fills freed memory, so a tensor that lost its owner cannot pass.
+  set_tests_properties(c_api_dlpack PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=165")
   add_test(NAME zero_texture
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke/run_zero_texture_gate.py
       --binary $<TARGET_FILE:opencorr_cli_cuda_mvp>)
@@ -546,7 +548,8 @@ if(OPENCORR_GPU_MVP_BUILD_TESTS)
     set_tests_properties(device_sequence_loop PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
   endif()
   if(TARGET m3_spline_uncert_rect_probe)
-    set_tests_properties(m3_spline_uncert_rect PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)
+    # It measures the memory in use on the whole GPU, so no other test may use the GPU meanwhile.
+    set_tests_properties(m3_spline_uncert_rect PROPERTIES LABELS "gpu;numeric" TIMEOUT 300 RUN_SERIAL TRUE)
   endif()
   if(TARGET icgn2d2_parity_probe)
     set_tests_properties(icgn2d2_parity PROPERTIES LABELS "gpu;numeric" TIMEOUT 300)

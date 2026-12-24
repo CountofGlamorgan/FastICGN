@@ -16,6 +16,7 @@ get their own HOME. Nothing reads ~/.config/fasticgn or writes ~/dic_jobs.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import fcntl
@@ -404,6 +405,19 @@ class McpGuardrailTests(McpTestBase):
                 self.assertEqual(result["code"], expected_code)
                 self.assertIn("field", result)
                 self.assertFalse(result["retryable"])
+
+    def test_contract_lists_every_error_code_the_server_raises(self) -> None:
+        # The codes written as literals; a few more reach InterfaceError through a variable.
+        contract = json.loads(server.CONTRACT_PATH.read_text(encoding="utf-8"))
+        listed = {entry.split(" ")[0] for group in contract["mcp"]["errors"]["codes"].values() for entry in group}
+        raised = {
+            node.args[0].value
+            for node in ast.walk(ast.parse(Path(server.__file__).read_text(encoding="utf-8")))
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "InterfaceError"
+            and node.args and isinstance(node.args[0], ast.Constant)
+        }
+        self.assertGreater(len(raised), 40)
+        self.assertEqual(sorted(raised - listed), [])
 
     def test_negative_coordinates_return_structured_errors(self) -> None:
         """Review 2026-10-03 S1-5: these used to raise SystemExit inside argparse."""

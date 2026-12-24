@@ -21,6 +21,7 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -184,6 +185,54 @@ Json comparableContract(Json contract) {
   if (options != contract.end() && options->is_object())
     for (const char* key : kUncomparedLegacyOptions) options->erase(key);
   return contract;
+}
+
+// `longer` is the run of `recorded` with the same or more targets: resume accepts it.
+bool extendsContract(const Json& longer, const Json& recorded) {
+  const auto& before = recorded.at("targets");
+  const auto& after = longer.at("targets");
+  return comparableContract(longer) == comparableContract(recorded) && before.size() <= after.size()
+         && std::equal(before.begin(), before.end(), after.begin());
+}
+
+// contract.pending.json if it extends `recorded`, that is, if an append was started; else null.
+Json pendingAppend(const fs::path& pending_path, const Json& recorded) {
+  if (!fs::exists(fs::symlink_status(pending_path))) return nullptr;
+  try {
+    Json pending = readJson(pending_path);
+    if (extendsContract(pending, recorded)) return pending;
+  } catch (const std::system_error&) {
+    throw; // an I/O fault says nothing about the append
+  } catch (const std::exception&) { // not a contract, so it explains nothing
+  }
+  return nullptr;
+}
+
+// Digest of the contract cut to its first `frames` targets.
+std::string prefixContractDigest(Json contract, size_t frames) {
+  auto& targets = contract.at("targets");
+  targets.erase(targets.begin() + static_cast<Json::difference_type>(frames), targets.end());
+  const auto text = contract.dump();
+  return digest(text.data(), text.size());
+}
+
+// What a raw-pack header may say. It is written after contract.json, so a run that stopped
+// in between leaves it at an earlier, shorter list: the recorded contract cut to that many
+// targets. A header past the recorded list belongs to the append in contract.pending.json:
+// older binaries wrote it when the append started.
+opencorr_pack::PackContractDigestFn packContractDigests(const Json& recorded, const fs::path& pending_path) {
+  return [&recorded, pending_path](uint32_t frames) -> std::string {
+    if (frames <= recorded.at("targets").size()) return prefixContractDigest(recorded, frames);
+    const Json pending = pendingAppend(pending_path, recorded);
+    if (pending.is_null() || frames > pending.at("targets").size()) return std::string();
+    return prefixContractDigest(pending, frames);
+  };
+}
+
+std::string packCommitLine(const opencorr_pack::PackCommitRecord& record) {
+  return Json{{"schema_version", 1}, {"frame_index", record.frame_index}, {"key", record.key},
+              {"offset", record.offset}, {"bytes", record.bytes}, {"rows", record.rows},
+              {"algorithm", algorithm}, {"digest", record.digest}}.dump() + "\n";
 }
 
 using Leaves = std::map<std::string, std::string>;
@@ -448,6 +497,11 @@ struct OutputSession::Impl {
   std::set<uint32_t> pack_committed;
   std::map<uint32_t, opencorr_pack::PackCommitRecord> pack_prior_commits;
   size_t pack_prior_frame_count = 0;
+  std::string prior_contract_digest;
+  uint64_t pack_recorded_bytes = 0; // size of the container that ends with the last recorded frame
+  bool pack_unsettled = false;      // see settlePackContainer
+  bool pack_ledger_torn = false;    // a record was not written whole
+  std::vector<fs::path> abandoned;  // what else a stopped raw-pack append left, for the quarantine
   Fd pack_commits_fd;
   std::mutex mutex;
   size_t existing = 0;
@@ -495,12 +549,34 @@ struct OutputSession::Impl {
     }
     ++repaired;
   }
+  // The container's header follows contract.json and never runs ahead of it: a run that
+  // stops between the two leaves a header at the shorter list, whose frames are all there.
   void promoteContract() {
     if (!pending_contract) return;
     publishJson(contractPath(), contract, sync_each);
+    if (pack_container.has_value())
+      opencorr_pack::setPackHeaderContract(pack_container->path, pack_container->expected_frames,
+                                           contract_digest, sync_each);
     std::error_code ignored;
     fs::remove(pendingContractPath(), ignored);
     pending_contract = false;
+  }
+  // An append that stopped halfway can leave the container out of step with contract.json:
+  // a header at another list, ledger records of frames the recorded list does not name
+  // (that append never took effect, and the next one may name another image there), and
+  // room behind the last recorded frame. Puts all three back to the recorded list.
+  void settlePackContainer() {
+    if (!pack_unsettled) return;
+    pack_unsettled = false;
+    const auto& path = pack_container->path;
+    opencorr_pack::setPackHeaderContract(path, static_cast<uint32_t>(pack_prior_frame_count),
+                                         prior_contract_digest, sync_each);
+    std::string ledger;
+    for (const auto& item : pack_prior_commits) ledger += packCommitLine(item.second);
+    publishFile(packCommitsPath(), ledger.data(), ledger.size(), true, sync_each);
+    if (fs::file_size(path) > pack_recorded_bytes) fs::resize_file(path, pack_recorded_bytes);
+    std::cerr << "An append stopped halfway: set " << path.filename().string() << " and its ledger to the "
+              << pack_prior_frame_count << " recorded target(s)" << std::endl;
   }
 };
 
@@ -561,6 +637,8 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
                                + describeContractChange(before, after));
     const auto& old_targets = prior_contract.at("targets");
     const auto& new_targets = p.contract.at("targets");
+    const auto serialized_prior = prior_contract.dump();
+    p.prior_contract_digest = digest(serialized_prior.data(), serialized_prior.size());
     if (!old_targets.is_array() || !new_targets.is_array() || old_targets.size() > new_targets.size()
         || !std::equal(old_targets.begin(), old_targets.end(), new_targets.begin()))
       throw std::runtime_error("resume rejected: targets changed/reordered; only an identical prefix plus append is allowed"
@@ -570,7 +648,32 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
       if (!target.is_object() || !target.contains("file") || !target["file"].is_string()) continue;
       const auto file = target["file"].get<std::string>();
       p.prior_output_keys.insert("frame/" + file);
-      p.prior_output_keys.insert("diagnostics/" + fs::path(file).stem().string() + ".diagnostics.csv");
+      // Every target of a raw-pack run names the container as its file; its diagnostics
+      // file is named after the target itself.
+      const auto name = p.pack_container.has_value() ? target.value("output_name", file) : file;
+      p.prior_output_keys.insert("diagnostics/" + fs::path(name).stem().string() + ".diagnostics.csv");
+    }
+  }
+  // Raw-pack: only the frames contract.json lists count. An append that stopped before that can
+  // leave diagnostics files of later frames, or only the intents for them, and this command may
+  // name another image for such a frame, so both are archived, never compared. Any other file in
+  // such a place is a foreign entry: the append in contract.pending.json did not write it.
+  const bool pack_resume = prior && p.pack_container.has_value();
+  std::set<fs::path> stopped;
+  if (pack_resume && !p.outputs.empty()) {
+    const auto directory = p.outputs.begin()->first.parent_path(); // every output is a diagnostics file
+    for (const auto& pair : p.outputs)
+      if (!p.prior_output_keys.count(pair.second.key)) allowed.erase(pair.first);
+    const Json pending = pendingAppend(p.pendingContractPath(), prior_contract);
+    if (pending.is_object()) for (const auto& target : pending.at("targets")) {
+      if (!target.is_object() || !target.contains("output_name") || !target["output_name"].is_string()) continue;
+      const auto name = fs::path(target["output_name"].get<std::string>()).stem().string() + ".diagnostics.csv";
+      const auto intent = p.intentPath("diagnostics/" + name);
+      if (p.prior_output_keys.count("diagnostics/" + name) || !fs::exists(intent)) continue;
+      if (isRegularNonSymlink(directory / name)) p.abandoned.push_back(directory / name);
+      else if (fs::exists(fs::symlink_status(directory / name))) continue;
+      p.abandoned.push_back(intent); // after the file, which would be a foreign one without it
+      stopped.insert(directory / name);
     }
   }
   // Quarantine only ever applies to files this contract already describes.
@@ -590,7 +693,7 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
   auto verify_directory = [&](const fs::path& dir) {
     for (const auto& item : fs::directory_iterator(dir)) {
       if (classifyResidue(item.path()) != Residue::Foreign) continue;
-      if (!allowed.count(item.path()))
+      if (!allowed.count(item.path()) && !stopped.count(item.path()))
         throw std::runtime_error("untracked entry in output directory: " + item.path().string());
     }
   };
@@ -613,6 +716,10 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
   for (const auto& pair : p.outputs) {
     const auto& spec = pair.second;
     const auto intent_path = p.intentPath(spec.key);
+    if (pack_resume && !p.prior_output_keys.count(spec.key)) { // see `stopped`; an intent alone proves nothing
+      if (!stopped.count(spec.path) && fs::exists(intent_path)) p.abandoned.push_back(intent_path);
+      continue;
+    }
     bool has_intent = fs::exists(intent_path);
     if (has_intent) {
       Json intent;
@@ -662,8 +769,8 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
     if (fs::exists(fs::symlink_status(spec.path))) {
       requireRegular(spec.path);
       const auto verified = opencorr_pack::verifyPackContainer(
-          spec.path, p.packCommitsPath(), "",
-          spec.expected_frames, spec.rows_per_frame, true);
+          spec.path, p.packCommitsPath(), packContractDigests(prior_contract, p.pendingContractPath()),
+          static_cast<uint32_t>(p.pack_prior_frame_count), spec.rows_per_frame, spec.schema);
       if (!verified.header_valid || !verified.grid_valid || !verified.corrupt_frames.empty()) {
         if (!repairing) {
           throw std::runtime_error("corrupt/incompatible raw-pack container; resume refused: "
@@ -676,10 +783,18 @@ OutputSession::OutputSession(const fs::path& root, Json contract,
       } else {
         p.pack_committed = verified.verified_frames;
         p.pack_prior_commits = verified.commits;
+        p.pack_prior_commits.erase(p.pack_prior_commits.lower_bound(static_cast<uint32_t>(p.pack_prior_frame_count)),
+                                   p.pack_prior_commits.end());
+        p.pack_recorded_bytes = verified.header.data_offset + p.pack_prior_frame_count * verified.header.frame_stride;
+        p.pack_unsettled = verified.header.frame_count != p.pack_prior_frame_count
+                           || verified.commits.size() != p.pack_prior_commits.size()
+                           || fs::file_size(spec.path) > p.pack_recorded_bytes;
         p.verified_bytes += verified.verified_bytes;
         p.verified_files += verified.verified_frames.size();
         p.existing += verified.verified_frames.size();
       }
+    } else if (isRegularNonSymlink(p.packCommitsPath())) {
+      p.abandoned.push_back(p.packCommitsPath()); // it describes a container that is gone
     }
   }
   // Validate all pre-existing JSON even if a fully completed run can return early.
@@ -791,6 +906,7 @@ void OutputSession::begin() {
 void OutputSession::cleanupResidue() {
   auto& p = *impl_;
   if (!p.has_prior && !p.begun) return;
+  p.settlePackContainer(); // before contract.pending.json, which may explain its header, is archived
   std::vector<fs::path> directories{p.root, p.state};
   directories.insert(directories.end(), p.extra_directories.begin(), p.extra_directories.end());
   std::vector<fs::path> residue;
@@ -803,6 +919,9 @@ void OutputSession::cleanupResidue() {
       else reportResidueSkip(verdict, item.path());
     }
   }
+  residue.insert(residue.end(), p.abandoned.begin(), p.abandoned.end());
+  p.abandoned.clear();
+  // Last: it explains the entries before it to --verify-only.
   if (!p.pending_contract && fs::exists(fs::symlink_status(p.pendingContractPath()))) {
     if (isRegularNonSymlink(p.pendingContractPath())) residue.push_back(p.pendingContractPath());
     else reportResidueSkip(Residue::NotRegular, p.pendingContractPath());
@@ -839,11 +958,12 @@ void OutputSession::recordPackFrame(uint32_t frame_index, const std::string& key
     }
     if (p.pack_committed.count(frame_index)) return;
   }
-  Json line{{"schema_version", 1}, {"frame_index", frame_index}, {"key", key},
-            {"offset", offset}, {"bytes", bytes}, {"rows", rows},
-            {"algorithm", algorithm}, {"digest", payload_digest}};
-  std::string serialized = line.dump();
-  serialized.push_back('\n');
+  // Another record behind half a one would make the whole ledger unreadable. The next run
+  // cuts the half record off (closePackCommitsTail).
+  if (p.pack_ledger_torn)
+    throw std::runtime_error("the last record is not whole: " + p.packCommitsPath().string());
+  p.pack_ledger_torn = true;
+  const std::string serialized = packCommitLine({frame_index, key, offset, bytes, rows, payload_digest});
   const char* ptr = serialized.data();
   size_t remaining = serialized.size();
   while (remaining > 0) {
@@ -855,6 +975,7 @@ void OutputSession::recordPackFrame(uint32_t frame_index, const std::string& key
     ptr += written;
     remaining -= static_cast<size_t>(written);
   }
+  p.pack_ledger_torn = false;
   if (p.sync_each) {
     while (::fsync(p.pack_commits_fd.value) != 0) {
       if (errno == EINTR) continue;
@@ -1129,7 +1250,8 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
     frames_expected += pspec.expected_frames;
     const auto verified = opencorr_pack::verifyPackContainer(
         pspec.path, state / opencorr_pack::kPackCommitsFileName,
-        contract_digest, pspec.expected_frames, UINT64_MAX, false, pspec.schema);
+        packContractDigests(contract, state / "contract.pending.json"), pspec.expected_frames, UINT64_MAX,
+        pspec.schema);
     if (!fs::exists(fs::symlink_status(pspec.path))) {
       missing.add(auditName(pspec.path, root));
       incomplete = true;
@@ -1142,6 +1264,23 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
       if (verified.torn_tail)
         warnings.push_back("pack_commits.jsonl ends in an unfinished record: the run stopped while it wrote "
                            "that line, so the frame is not counted; the next run writes it again");
+      const uint32_t header_frames = verified.header.frame_count;
+      if (header_frames < pspec.expected_frames) {
+        problems.push_back("the raw-pack header still describes the first " + std::to_string(header_frames)
+                           + " of " + std::to_string(pspec.expected_frames) + " recorded targets: the run "
+                           "stopped after it had recorded the longer list and before it updated the header; "
+                           "rerunning the command updates it");
+        incomplete = true;
+      } else if (header_frames > pspec.expected_frames) {
+        warnings.push_back("the raw-pack header already describes the " + std::to_string(header_frames)
+                           + " targets of the append in contract.pending.json; the "
+                           + std::to_string(pspec.expected_frames) + " recorded ones were verified on their own");
+      }
+      const auto unlisted = std::distance(verified.commits.lower_bound(pspec.expected_frames), verified.commits.end());
+      if (unlisted)
+        warnings.push_back("pack_commits.jsonl has " + std::to_string(unlisted) + " record(s) past the recorded "
+                           "target list, from an append that stopped before it took effect; they do not count, "
+                           "and the next run removes them");
       if (verified.missing_frames.empty()) ++files_verified;
       bytes_verified += verified.verified_bytes;
       frames_verified += verified.verified_frames.size();
@@ -1185,6 +1324,10 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
   // recorded one (same binary, reference and options, the recorded targets as
   // a prefix), promises this file, and the file matches its own ledger record
   // in size and digest. Anything short of that keeps its damage verdict.
+  // A raw-pack run is stricter about what counts: only the frames contract.json
+  // lists. The next run archives a diagnostics file the append wrote for any
+  // other (see `stopped` in OutputSession), so that file changes no verdict here.
+  const bool is_pack = layout.pack_container.has_value();
   const fs::path pending_path = state / "contract.pending.json";
   const bool pending_append = fs::exists(fs::symlink_status(pending_path));
   const char* pending_state = "none";
@@ -1197,13 +1340,9 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
       if (!pending.is_object() || !pending.contains("targets") || !pending["targets"].is_array()
           || !pending.contains("options") || !pending["options"].is_object())
         throw std::runtime_error("unexpected contract layout");
-      const auto& recorded_targets = contract["targets"];
-      const auto& pending_targets = pending["targets"];
-      if (comparableContract(pending) != comparableContract(contract)
-          || recorded_targets.size() > pending_targets.size()
-          || !std::equal(recorded_targets.begin(), recorded_targets.end(), pending_targets.begin())) {
+      if (!extendsContract(pending, contract)) {
         pending_state = "unrelated";
-      } else if (recorded_targets.size() == pending_targets.size()) {
+      } else if (contract["targets"].size() == pending["targets"].size()) {
         pending_state = "promoted"; // the promotion happened; only its source file is left
       } else {
         const AuditLayout longer = layout_fn(pending, root);
@@ -1212,9 +1351,11 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
           if (promised.count(output.path)) continue;
           const auto checked = checkOutput(output);
           if (checked.verdict == Check::Missing) continue; // not computed yet
+          if (is_pack && (checked.verdict == Check::NoIntent || !isRegularNonSymlink(output.path)))
+            continue; // not what the append wrote: a foreign entry
           const std::string name = auditName(output.path, root);
           track(output.path);
-          if (checked.verdict != Check::Verified) {
+          if (!is_pack && checked.verdict != Check::Verified) {
             fileDamage(checked.verdict, name);
             appended_damage = true;
           } else {
@@ -1229,7 +1370,11 @@ Json auditRunDirectory(const fs::path& requested_root, const AuditLayoutFn& layo
       pending_state = "unreadable";
     }
   }
-  if (appended.count) {
+  if (appended.count && is_pack) {
+    warnings.push_back("contract.pending.json: an append was started and stopped before contract.json listed "
+                       "its frames; the diagnostics files it left (appended_published) do not count, and the "
+                       "next run archives them; the recorded target list is still the valid one");
+  } else if (appended.count) {
     problems.push_back("an append was interrupted after it published its first new output and before its "
                        "longer target list replaced the recorded one: rerun the append command (the longer "
                        "--tar-list) unchanged to continue, no --repair needed; the shorter list is no longer "

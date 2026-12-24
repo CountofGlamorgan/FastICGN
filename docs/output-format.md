@@ -225,7 +225,7 @@ FFTCC everywhere else, `-3` included. A POI that fails while the frame stays
 below the threshold is therefore lost on that frame and gets a new FFTCC guess on
 the next one. The manifest records `poi_fallback` and `temporal_extrapolation` as
 `false`, and the binary warns when `--temporal-extrapolation` or
-`--poi-fallback-backoff` is given. Builds before 2026-12-22 passed every
+`--poi-fallback-backoff` is given. Builds without commit `98210a9` passed every
 deformation on, valid or not, and never ran the fallback, so a region lost once
 stayed lost; their second-order manifests say `poi_fallback: true`.
 
@@ -287,7 +287,8 @@ cannot check content digests and says so in its `not_verified` list.
 ### Reading `frames.ocraw`
 
 The binary reserves the room of every planned frame when a raw-pack run starts, so
-the header's frame count is the planned number, and a frame that a killed run never
+the header's frame count is the planned number (an append keeps the shorter run's
+header until its first frame is committed), and a frame that a killed run never
 reached reads as zeros: `zncc = 0` passes `valid_mask`, and the frame looks like a
 measured zero displacement. `fasticgn_io.RawPackReader` therefore reads only
 committed frames:
@@ -305,7 +306,9 @@ it that agrees with the container's layout; without that file, when
 `manifest.opencorr-raw-pack.json` lists it. A bare container with neither is read as it
 is and reported as `frames_complete: null` with the warning
 `raw_pack_completeness_unknown`; an incomplete one is reported as
-`frames_complete: false` with `raw_pack_incomplete`. `select_frames()` raises
+`frames_complete: false` with `raw_pack_incomplete`. So is one whose header names
+fewer frames than `contract.json`: an append was stopped as it took effect, and the
+next run updates the header. `select_frames()` raises
 `RawFormatError` when no frame is committed or a requested index is not, and so does
 `frame_payload()` for a frame that is not. `extract_profile`, the full-field summary and
 the pipeline statistics follow the same rule and carry the same fields and warnings.

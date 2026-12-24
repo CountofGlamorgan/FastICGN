@@ -328,8 +328,12 @@ def raw_pack_commit_status(path: str | Path, header: dict | None = None) -> dict
         source = None
         committed = list(range(total))
     numbers = [frame_number(names.get(index, "")) for index in range(total)]
+    # A run stopped just after contract.json took an append leaves the header behind it.
+    contract, _ = _load_json(pack.parent / STATE_DIR_NAME / "contract.json")
+    targets = contract.get("targets") if isinstance(contract, dict) else None
+    recorded = len(targets) if isinstance(targets, list) else total
 
-    complete = None if source is None else len(committed) == total
+    complete = None if source is None else len(committed) == total >= recorded
     warning = None
     if source is None:
         warning = {
@@ -343,8 +347,10 @@ def raw_pack_commit_status(path: str | Path, header: dict | None = None) -> dict
         evidence = f"{STATE_DIR_NAME}/{RAW_PACK_COMMITS_NAME}" if source == "ledger" else RAW_PACK_MANIFEST_NAME
         warning = {
             "code": "raw_pack_incomplete",
-            "message": f"{pack}: only {len(committed)} of {total} frame(s) are committed ({evidence}); "
-                       "the others hold no data and are not read"
+            "message": (f"{pack}: only {len(committed)} of {total} frame(s) are committed ({evidence}); "
+                        "the others hold no data and are not read" if len(committed) < total else
+                        f"{pack}: the run recorded {recorded} target frames, but the container's header still "
+                        f"describes the first {total}, so only those are read; the next run updates it")
                        + (f"; ledger records of frame(s) {contradicting[:5]} contradict the container header"
                           if contradicting else "")
                        + (f"; {unreadable} unreadable ledger line(s)" if unreadable else ""),

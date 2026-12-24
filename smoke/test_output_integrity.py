@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -68,7 +69,7 @@ class OutputIntegrityTests(unittest.TestCase):
         self.listing.write_text(''.join(f'{self.inputs}/tar{i}.pgm frame_{j:06d}.csv\n' for j, i in enumerate(order)))
 
     def run_cli(self, out, fmt='raw', extra=(), fault=None, target='frame_000001.bin', success=True, cwd=None,
-                durability=None, count=None, count_root=None):
+                durability=None, count=None, count_root=None, hold=None):
         command = [str(args.binary), '--multi-frame', '--ref', str(self.inputs / 'ref.pgm'),
                    '--tar-list', str(self.listing), '--output-dir', str(out), '7', '5',
                    '--threads', '2', '--gpu-device', '0', '--output-format', fmt] + list(extra)
@@ -78,6 +79,7 @@ class OutputIntegrityTests(unittest.TestCase):
             if not args.fault_lib: self.skipTest('requires Linux syscall fault library')
             env['LD_PRELOAD'] = str(args.fault_lib)
         if fault: env.update(OPENCORR_TEST_IO_FAULT=fault, OPENCORR_TEST_IO_TARGET=target)
+        if hold: env['OPENCORR_TEST_IO_HOLD'] = str(hold)
         if count:
             env['OPENCORR_TEST_IO_COUNT'] = str(count)
             if count_root: env['OPENCORR_TEST_IO_COUNT_ROOT'] = str(count_root)
@@ -280,6 +282,159 @@ class OutputIntegrityTests(unittest.TestCase):
                 before = snapshot(out)
                 self.assertIn('resume refused', self.run_cli(out, 'raw-pack', success=False).stderr)
                 self.assertEqual(snapshot(out), before)
+
+    def test_raw_pack_append_that_stops_leaves_a_usable_run(self):
+        # code-review-2026-12-22 R11: an append rewrote the container's header when it started.
+        # If it then failed, the finished shorter run was "damaged" and its command refused.
+        pack, ledger = 'frames.ocraw', '.opencorr-state/pack_commits.jsonl'
+        small = self.inputs / 'small.pgm'
+        write_pgm(small, 96, 64, bytes(96 * 64))
+        orders = {'two': [0, 1], 'three': [0, 1, 2], 'four': [0, 1, 2, 3], 'other': [0, 1, 3]}
+        for diagnostics in ((), ('--diagnostics',)):
+            prefix = 'diag-' if diagnostics else ''
+            fresh = {}
+            for name, order in orders.items():
+                self.set_targets(len(order), order)
+                self.run_cli(self.root / (prefix + name), 'raw-pack', diagnostics)
+                fresh[name] = (self.root / (prefix + name) / pack).read_bytes()
+            offset, stride = struct.unpack_from('<QQ', fresh['two'], 40)
+            third = str(offset + 2 * stride)
+            # In the order of the writes. Up to the replacement of contract.json the shorter list
+            # is the recorded one, whatever the append left; the header follows the contract.
+            stops = (('unusable-image', None, small.name), ('before-frame', 'crash-before-pwrite', third),
+                     ('after-frame', 'crash-after-pwrite', third), ('inside-commit', 'crash-mid-ledger', 'frame_000002'),
+                     ('full-disk', 'ledger-error', None), ('after-commit', 'crash-before-rename', 'contract.json'),
+                     ('after-contract', 'crash-after-rename', 'contract.json'),
+                     ('before-header', 'crash-before-pwrite', '0'), ('after-header', 'crash-after-pwrite', '0'))
+            if diagnostics:
+                stops = (('after-intent', 'crash-before-publish', 'frame_000002.diagnostics.csv'),
+                         ('after-diagnostics', 'crash-after-publish', 'frame_000002.diagnostics.csv'))
+            for label, fault, target in stops:
+                for policy in ('rename',) if diagnostics else ('rename', 'fsync'):
+                    with self.subTest(stop=label, durability=policy):
+                        out = self.root / f'{policy}-{label}'
+                        shutil.copytree(self.root / (prefix + 'two'), out)
+                        longer = 'four' if label == 'full-disk' else 'three' # a second frame waits behind the error
+                        self.set_targets(len(orders[longer]))
+                        if fault is None:
+                            self.listing.write_text(self.listing.read_text().replace('tar2.pgm', target))
+                        run = self.run_cli(out, 'raw-pack', diagnostics, fault=fault, target=target or '', success=False,
+                                           durability=policy, hold=third if diagnostics else None)
+                        self.assertEqual(run.returncode, 86 if fault and fault.startswith('crash') else 1)
+                        recorded = 3 if label in ('after-contract', 'before-header', 'after-header') else 2
+                        self.assertEqual(len(json.loads((out / '.opencorr-state/contract.json').read_text())['targets']), recorded)
+                        report = self.verify_only(out)
+                        self.assertEqual((report['status'], report['frames_verified'], report['mismatched_count']),
+                                         ('incomplete' if recorded == 3 else 'complete', recorded, 0), report)
+
+                        def rerun(name, expected):
+                            copy = self.root / f'{policy}-{label}-{name}'
+                            if not copy.exists(): shutil.copytree(out, copy)
+                            if name == 'moved': (copy / pack).unlink()
+                            self.set_targets(len(orders[expected]), orders[expected])
+                            run = self.run_cli(copy, 'raw-pack', diagnostics, durability=policy)
+                            self.assertEqual((copy / pack).read_bytes(), fresh[expected])
+                            self.assertEqual((copy / ledger).read_bytes().count(b'frame_index'), len(orders[expected]))
+                            report = self.verify_only(copy)
+                            self.assertEqual((report['status'], report['warnings']), ('complete', []), report)
+                            return run
+
+                        def refuse(name, place, damage):
+                            # A file that the append did not write there is somebody else's.
+                            copy = self.root / f'{policy}-{label}-{name}'
+                            if not copy.exists(): shutil.copytree(out, copy)
+                            damage(copy)
+                            before = snapshot(copy)
+                            if place == 'diagnostics': self.assertEqual(self.verify_only(copy)['status'], 'damaged')
+                            for order in (orders['two'], orders['three'], orders['other']):
+                                self.set_targets(len(order), order)
+                                refused = self.run_cli(copy, 'raw-pack', diagnostics, success=False)
+                                self.assertIn('untracked entry', refused.stderr)
+                            self.assertEqual(snapshot(copy), before)
+                            return copy
+                        if recorded == 2:
+                            self.assertIn('Verified complete run', rerun('short', 'two').stderr)
+                            # Another image may take the place of the one that failed.
+                            rerun('other', 'other')
+                            if label == 'after-commit': rerun('moved', 'other') # without the container
+                            if diagnostics:
+                                place = Path('diagnostics') / target
+                                mine = refuse('short', 'diagnostics', lambda run: (run / place).write_text('mine'))
+                                (mine / place).unlink()
+                                rerun('short', 'other')
+                                refuse('elsewhere', 'root', lambda run: (run / target).write_text('mine'))
+                            if label == 'after-diagnostics':
+                                refuse('unexplained', 'diagnostics',
+                                       lambda run: (run / '.opencorr-state/contract.pending.json').unlink())
+                        rerun('same', longer)
+
+    def test_raw_pack_header_out_of_step_with_the_contract(self):
+        # The states a header can be in without being damaged: behind contract.json, or (left
+        # by an older binary) ahead of it, at contract.pending.json.
+        pack, contract = 'frames.ocraw', '.opencorr-state/contract.json'
+        for count in (2, 4):
+            self.set_targets(count); self.run_cli(self.root / f'fresh{count}', 'raw-pack')
+        two, four = ((self.root / name / pack).read_bytes() for name in ('fresh2', 'fresh4'))
+
+        ahead = self.root / 'ahead'
+        shutil.copytree(self.root / 'fresh2', ahead)
+        shutil.copy(self.root / 'fresh4' / contract, ahead / '.opencorr-state/contract.pending.json')
+        (ahead / pack).write_bytes(four[:4096] + two[4096:] + bytes(len(four) - len(two)))
+        report = self.verify_only(ahead)
+        self.assertEqual((report['status'], report['frames_verified']), ('complete', 2), report)
+        self.assertTrue(any('already describes the 4 targets' in text for text in report['warnings']), report)
+        self.set_targets(2)
+        self.assertIn('Verified complete run', self.run_cli(ahead, 'raw-pack').stderr)
+        self.assertEqual((ahead / pack).read_bytes(), two)
+        self.assertEqual(self.verify_only(ahead)['warnings'], [])
+
+        behind = self.root / 'behind'
+        shutil.copytree(self.root / 'fresh4', behind)
+        (behind / pack).write_bytes(two[:4096] + four[4096:])
+        report = self.verify_only(behind)
+        self.assertEqual((report['status'], report['frames_verified']), ('incomplete', 4), report)
+        self.assertTrue(any('first 2 of 4 recorded targets' in text for text in report['problems']), report)
+        self.set_targets(4)
+        self.assertIn('Verified complete run', self.run_cli(behind, 'raw-pack').stderr)
+        self.assertEqual((behind / pack).read_bytes(), four)
+        self.assertEqual(self.verify_only(behind)['status'], 'complete')
+
+    def test_raw_pack_header_damage_gets_one_verdict(self):
+        # code-review-2026-12-22 R13: a flipped bit in the header's contract digest was
+        # "damaged" for --verify-only and "Verified complete run" for the run's own command.
+        pack = 'frames.ocraw'
+        two, four = self.root / 'two', self.root / 'four'
+        self.set_targets(2); self.run_cli(two, 'raw-pack')
+        self.set_targets(4); self.run_cli(four, 'raw-pack')
+        whole = (four / pack).read_bytes()
+        # First and last byte of every header field, as (offset, bits); 16 is the frame count.
+        flips = [(offset, 1) for field in ((0, 4), (4, 4), (8, 4), (12, 4), (16, 4), (20, 4), (24, 4), (28, 4),
+                                           (32, 8), (40, 8), (48, 8), (56, 8), (64, 16), (80, 16))
+                 for offset in (field[0], sum(field) - 1)] + [(16, 4), (16, 6)]
+        for offset, bits in flips:
+            with self.subTest(offset=offset, bits=bits):
+                data = bytearray(whole)
+                data[offset] ^= bits
+                (four / pack).write_bytes(data)
+                self.assertEqual(self.verify_only(four)['status'], 'damaged')
+                before = snapshot(four)
+                self.assertIn('resume refused', self.run_cli(four, 'raw-pack', success=False).stderr)
+                self.assertEqual(snapshot(four), before)
+        self.run_cli(four, 'raw-pack', ['--repair'])
+        self.assertEqual((four / pack).read_bytes(), whole)
+        self.assertEqual(self.verify_only(four)['status'], 'complete')
+        # The header of a longer list that no contract explains, and a damaged one that an
+        # append meets.
+        data = bytearray((two / pack).read_bytes())
+        for label, content, count in (('unexplained', whole[:4096] + data[4096:] + bytes(len(whole) - len(data)), 2),
+                                      ('append', data[:70] + bytes([data[70] ^ 1]) + data[71:], 4)):
+            with self.subTest(header=label):
+                (two / pack).write_bytes(content)
+                self.assertEqual(self.verify_only(two)['status'], 'damaged')
+                self.set_targets(count)
+                before = snapshot(two)
+                self.assertIn('resume refused', self.run_cli(two, 'raw-pack', success=False).stderr)
+                self.assertEqual(snapshot(two), before)
 
     def test_short_write_sync_and_close_failure_never_publish_partial_file(self):
         for policy in ('rename','fsync'):
@@ -548,6 +703,36 @@ class OutputIntegrityTests(unittest.TestCase):
         fresh3 = self.root / "fresh3"
         self.run_cli(fresh3)
         self.assertEqual(hashes(out, ".bin"), hashes(fresh3, ".bin"))
+
+    def test_backfilling_an_old_diagnostics_file_does_not_promote_the_append(self):
+        # code-review-2026-12-22, follow-up W-6: every target of a raw-pack run names frames.ocraw, so
+        # the diagnostics file of a recorded target passed for an appended output, and writing it
+        # again made the longer list the only valid one before any appended frame existed.
+        for fmt in ("raw", "raw-pack"):
+            with self.subTest(format=fmt):
+                out = self.root / fmt
+                self.set_targets(2)
+                self.run_cli(out, fmt, ["--diagnostics"])
+                state, old = out / ".opencorr-state", out / "diagnostics/frame_000000.diagnostics.csv"
+                content = old.read_bytes()
+                old.unlink()
+                (state / "complete.json").unlink()
+
+                self.set_targets(3)
+                bad = self.inputs / "corrupt.pgm"
+                bad.write_bytes(b"not-a-valid-pgm-image")
+                self.listing.write_text(self.listing.read_text().replace("tar2.pgm", bad.name))
+                self.run_cli(out, fmt, ["--diagnostics"], success=False)
+                self.assertEqual(old.read_bytes(), content)
+                self.assertEqual(len(json.loads((state / "contract.json").read_text())["targets"]), 2)
+                self.assertTrue((state / "contract.pending.json").is_file())
+
+                self.set_targets(2)
+                self.run_cli(out, fmt, ["--diagnostics"])
+                self.assertEqual(self.verify_only(out)["status"], "complete")
+                self.set_targets(3)
+                self.run_cli(out, fmt, ["--diagnostics"])
+                self.assertEqual(self.verify_only(out)["status"], "complete")
 
     def test_raw_resume_from_different_cwd_with_absolute_paths(self):
         # review-2026-11-18 #6: a raw run recorded with relative paths in one

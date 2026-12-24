@@ -58,6 +58,55 @@ std::vector<uint8_t> makeSpeckleU8(int w, int h, float dx, float dy) {
 
 #define CHECK(cond, msg) do { if (!(cond)) { std::cerr << "FAIL: " << msg << " (err=" << fasticgn_last_error() << ")" << std::endl; return 1; } } while (0)
 
+// An exported tensor keeps its memory until its deleter runs, also after the runner
+// is destroyed (code-review-2026-12-22 R07). Until then the runner's next step
+// writes into the same memory.
+int checkTensorLifetime(fasticgn_ref_handle ref, const FastIcgnRunnerConfig& cfg, int width,
+                        const std::vector<uint8_t>& first, const std::vector<uint8_t>& second) {
+  auto start = [&](const std::vector<uint8_t>& target, fasticgn_runner_handle* runner, FastIcgnStepInfo* info) {
+    CHECK(fasticgn_runner_create(ref, &cfg, runner) == 0, "lifetime runner_create");
+    CHECK(fasticgn_runner_step_host(*runner, target.data(), width, FASTICGN_DTYPE_UINT8, 0, info) == 0, "lifetime step");
+    return 0;
+  };
+  auto read = [](const DLManagedTensor* tensor, std::vector<float>& out) {
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+    if (tensor->dl_tensor.device.device_type == kDLCUDA) {
+      return cudaMemcpy(out.data(), tensor->dl_tensor.data, out.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+#endif
+    std::memcpy(out.data(), tensor->dl_tensor.data, out.size() * sizeof(float));
+    return true;
+  };
+#ifdef OPENCORR_GPU_MVP_USE_CUDA
+  const std::vector<int> kinds = {0, 1};
+#else
+  const std::vector<int> kinds = {0};
+#endif
+  for (int device_tensor : kinds) {
+    const std::string what = device_tensor != 0 ? "device tensor" : "host tensor";
+    fasticgn_runner_handle runner = nullptr;
+    FastIcgnStepInfo info{};
+    if (start(first, &runner, &info) != 0) return 1;
+    const size_t values = static_cast<size_t>(info.poi_count) * info.num_channels;
+    std::vector<float> seen(values);
+    DLManagedTensor* tensor = nullptr;
+    CHECK(fasticgn_runner_export_dlpack(runner, device_tensor, &tensor) == 0, "lifetime export, " + what);
+    CHECK(fasticgn_runner_step_host(runner, second.data(), width, FASTICGN_DTYPE_UINT8, 0, &info) == 0, "lifetime step 2");
+    const std::vector<float> expected(info.host_pinned_f32, info.host_pinned_f32 + values);
+    CHECK(read(tensor, seen) && std::memcmp(seen.data(), expected.data(), values * sizeof(float)) == 0,
+          what + " shows the runner's next frame");
+    fasticgn_runner_destroy(runner);
+    // Freed memory of this size would go to the next runner.
+    fasticgn_runner_handle other = nullptr;
+    if (start(first, &other, &info) != 0) return 1;
+    CHECK(read(tensor, seen) && std::memcmp(seen.data(), expected.data(), values * sizeof(float)) == 0,
+          what + " outlives its runner");
+    tensor->deleter(tensor);
+    fasticgn_runner_destroy(other);
+  }
+  return 0;
+}
+
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
 // A device target must give the records of the same host target, byte for byte
 // (code-review-2026-12-22 R10), for a first frame, a warm one, the first one after
@@ -195,6 +244,7 @@ int main() {
   mean_u /= n_pois;
   mean_v /= n_pois;
   CHECK(std::fabs(mean_u - 1.25) < 0.02 && std::fabs(mean_v - (-0.70)) < 0.02, "step2 accuracy");
+  if (checkTensorLifetime(ref, scfg, W, tar1_u8, tar2_u8) != 0) return 1;
 
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   // Export device DLPack tensor (kDLCUDA) & verify device-only step + device_f32 input
@@ -289,6 +339,7 @@ int main() {
   mean_v /= info.poi_count;
   CHECK(std::fabs(mean_u - 0.65) < 0.02 && std::fabs(mean_v - (-0.35)) < 0.02, "second52 accuracy");
   fasticgn_runner_destroy(runner);
+  if (checkTensorLifetime(ref, scfg, W, tar1_u8, tar2_u8) != 0) return 1;
 #ifdef OPENCORR_GPU_MVP_USE_CUDA
   if (checkDeviceTargets(ref, 2, W, {tar1_u8, tar2_u8}) != 0) return 1;
 #endif

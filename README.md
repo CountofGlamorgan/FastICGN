@@ -43,7 +43,9 @@ checked resumable output, and an 11-tool MCP server. Both are MPL-2.0.
   `numpy.memmap` (`fasticgn.RawPackReader`). For zero-disk in-memory pipelines,
   `libfasticgn_capi.so` and `python/fasticgn` (`ReferenceState`,
   `SequenceRunner`) return zero-copy pinned NumPy views or GPU-resident
-  `__cuda_array_interface__` v3 / `__dlpack__` views directly.
+  `__cuda_array_interface__` v3 / `__dlpack__` views directly. The next step
+  reuses their memory: copy a frame you want to keep
+  ([contract](docs/library-contracts.md#contracts)).
 - **Checked, resumable output.** Every payload and manifest is published
   atomically through a temporary file; a hidden ledger lets an interrupted job
   resume, and refuses to adopt output it cannot verify. See

@@ -149,7 +149,15 @@ def write_pack_ledger(
 
 
 class FakeCApiLib:
-    """In-process ctypes-compatible fake of libfasticgn_capi.so implementing Seam 4."""
+    """In-process ctypes-compatible fake of libfasticgn_capi.so implementing Seam 4.
+
+    Memory without a holder is overwritten with FREED and kept, so that a test reads
+    the marker where a program would read freed memory. A handle holds its memory, a
+    runner holds its reference, and an exported tensor holds its runner's memory.
+    """
+
+    FREED = -99
+    _alive: list["FakeCApiLib"] = []  # a tensor that a failed test leaves behind still calls its deleter
 
     def __init__(self) -> None:
         self._next_handle = 100
@@ -157,12 +165,23 @@ class FakeCApiLib:
         self.runners: dict[int, dict[str, Any]] = {}
         self.last_error = b""
         self.dlpack_deletes = 0
-        self._dlm_keepalive: list[Any] = []
+        self._tensors: dict[int, tuple[Any, ...]] = {}
+        self.freed: list[dict[str, Any]] = []
         self._c_deleter = _capi._DLPACK_DELETER_FN(self._on_dlpack_delete)
+        self._alive.append(self)
 
     def _on_dlpack_delete(self, dlm_ptr: Any) -> None:
         if dlm_ptr:
             self.dlpack_deletes += 1
+            self._release(self._tensors.pop(ctypes.addressof(dlm_ptr.contents))[0])
+
+    def _release(self, memory: dict[str, Any]) -> None:
+        memory["holders"] -= 1
+        if memory["holders"] == 0:
+            memory["buffer"].fill(self.FREED)
+            self.freed.append(memory)
+            if "ref" in memory:
+                self._release(memory["ref"])
 
     def fasticgn_last_error(self) -> bytes:
         return self.last_error
@@ -195,8 +214,10 @@ class FakeCApiLib:
             "has_mask": bool(cfg.mask_u8),
             "mask_policy_center": int(cfg.mask_policy_center),
             "device_id": int(cfg.device_id),
-            "grid": np.ascontiguousarray(grid, dtype=np.int32),
+            "grid": grid,
             "ref_is_device": False,
+            "buffer": grid,
+            "holders": 1,
         }
         getattr(out_ref_ptr, '_obj', out_ref_ptr).value = handle
         return 0
@@ -217,7 +238,7 @@ class FakeCApiLib:
         return 0
 
     def fasticgn_ref_destroy(self, ref_handle) -> None:
-        self.refs.pop(int(ref_handle.value), None)
+        self._release(self.refs.pop(int(ref_handle.value)))
 
     def fasticgn_runner_create(self, ref_handle, cfg_ptr, out_runner_ptr) -> int:
         ref = self.refs[int(ref_handle.value)]
@@ -242,10 +263,13 @@ class FakeCApiLib:
             "n_pois": n_pois,
             "frame_index": 0,
             "host_buf": host_buf,
+            "buffer": host_buf,
+            "holders": 1,
             "device_ptr": 0x7F001000 + handle * 0x1000,
             "device_id": ref["device_id"],
             "poi_fallback_mode": int(getattr(cfg_ptr, '_obj', cfg_ptr).poi_fallback_mode),
         }
+        ref["holders"] += 1
         getattr(out_runner_ptr, '_obj', out_runner_ptr).value = handle
         return 0
 
@@ -313,7 +337,8 @@ class FakeCApiLib:
         dlm.dl_tensor.byte_offset = 0
         dlm.manager_ctx = None
         dlm.deleter = self._c_deleter
-        self._dlm_keepalive.append((dlm, shape_arr, strides_arr))
+        self._tensors[ctypes.addressof(dlm)] = (runner, dlm, shape_arr, strides_arr)
+        runner["holders"] += 1
         ptr_obj = getattr(out_dlm_ptr, "_obj", out_dlm_ptr); ctypes.memmove(ctypes.addressof(ptr_obj), ctypes.addressof(ctypes.c_void_p(ctypes.addressof(dlm))), ctypes.sizeof(ctypes.c_void_p))
         return 0
 
@@ -322,7 +347,7 @@ class FakeCApiLib:
         return 0
 
     def fasticgn_runner_destroy(self, runner_handle) -> None:
-        self.runners.pop(int(runner_handle.value), None)
+        self._release(self.runners.pop(int(runner_handle.value)))
 
 
 class FakeCudaArray:
@@ -467,6 +492,75 @@ class CApiAndStreamingTests(unittest.TestCase):
                 del cap
                 gc.collect()
                 self.assertEqual(fake.dlpack_deletes, 1)
+
+    def test_numpy_arrays_keep_the_output_buffer_until_the_last_one_is_gone(self) -> None:
+        # code-review-2026-12-22 R07.
+        frame = np.zeros((48, 64), dtype=np.uint8)
+
+        def temporary_runner(ref):
+            return SequenceRunner(ref).step(frame).u
+
+        def slice_of_an_array(ref):
+            return SequenceRunner(ref).step(frame).array[2:5, 0]
+
+        def explicit_close(ref):
+            runner = SequenceRunner(ref)
+            out = runner.step(frame)
+            runner.close()
+            return out.u
+
+        for take, first_poi in ((temporary_runner, 0), (slice_of_an_array, 2), (explicit_close, 0)):
+            with self.subTest(case=take.__name__):
+                fake = FakeCApiLib()
+                kept = take(ReferenceState(frame, subset=15, _lib=fake))
+                gc.collect()
+                self.assertEqual((fake.refs, fake.runners), ({}, {}))
+                np.testing.assert_allclose(kept, 0.25 + 0.01 * (first_poi + np.arange(len(kept))), rtol=1e-6)
+                self.assertEqual(fake.freed, [])
+                del kept
+                gc.collect()
+                self.assertEqual(len(fake.freed), 2)  # the runner's memory and its reference
+
+        # The next step writes into the same buffer; only a copy keeps the first frame.
+        fake = FakeCApiLib()
+        with ReferenceState(frame, subset=15, _lib=fake) as ref, SequenceRunner(ref) as runner:
+            out = runner.step(frame)
+            copied = out.copy()
+            runner.step(frame)
+            self.assertAlmostEqual(float(out.u[0]), 0.50, places=6)
+            self.assertAlmostEqual(float(copied["u"][0]), 0.25, places=6)
+
+        # The coordinates do not end with the reference either.
+        fake = FakeCApiLib()
+        grid = ReferenceState(frame, subset=15, _lib=fake).grid_xy
+        gc.collect()
+        self.assertEqual(len(fake.freed), 1)
+        self.assertEqual(grid[:, 0].tolist(), [10, 20, 30, 10, 20, 30])
+
+    def test_gpu_views_of_a_closed_runner(self) -> None:
+        # code-review-2026-12-22 R07. A DLPack consumer holds the memory until it calls the
+        # deleter; an array-interface pointer holds nothing, so it is refused.
+        fake = FakeCApiLib()
+        frame = np.zeros((48, 64), dtype=np.uint8)
+        runner = SequenceRunner(ReferenceState(frame, subset=15, _lib=fake))
+        out = runner.step(frame, device_view=True)
+        capsule = out.__dlpack__()
+        runner.close()
+        with self.assertRaisesRegex(_capi.FastIcgnError, "closed"):
+            getattr(out, "__cuda_array_interface__")
+        with self.assertRaisesRegex(_capi.FastIcgnError, "closed"):
+            out.__dlpack__()
+
+        pointer = _capi._PyCapsule_GetPointer(id(capsule), b"dltensor")
+        set_name = ctypes.pythonapi.PyCapsule_SetName
+        set_name.argtypes, set_name.restype = [ctypes.py_object, ctypes.c_char_p], ctypes.c_int
+        self.assertEqual(set_name(capsule, b"used_dltensor"), 0)
+        del capsule, out, runner
+        gc.collect()
+        self.assertEqual((fake.runners, fake.dlpack_deletes, fake.freed), ({}, 0, []))
+        tensor = ctypes.cast(pointer, ctypes.POINTER(_capi.DLManagedTensor))
+        tensor.contents.deleter(tensor)
+        self.assertEqual((fake.dlpack_deletes, len(fake.freed)), (1, 2))
 
     def test_device_view_is_refused_by_a_cpu_only_library(self) -> None:
         # code-review-2026-12-22 R17. A current library refuses device_only=1 itself; one
@@ -778,6 +872,20 @@ class PartlyWrittenContainerTests(unittest.TestCase):
         self.assertEqual([item["code"] for item in summary["warnings"]], ["raw_pack_incomplete"])
         self.assertAlmostEqual(summary["zncc_median"], 0.99, places=5)
         self.assertEqual(summarize_fullfield_run(directory, max_sample_frames=2)["zncc_median"], summary["zncc_median"])
+
+    def test_a_header_behind_the_recorded_target_list(self) -> None:
+        # An append replaces contract.json first and the header right after it.
+        directory = self.container("append", written=(0, 1, 2, 3, 4))
+        write_pack_ledger(directory, range(5), self.NUMBERS)
+        contract = directory / ".opencorr-state" / "contract.json"
+        for targets, complete in ((4, True), (5, True), (6, False)):
+            with self.subTest(targets=targets):
+                contract.write_text(json.dumps({"targets": [{}] * targets}), encoding="utf-8")
+                with RawPackReader(directory) as reader:
+                    report = reader.commit_report()
+                self.assertEqual((report["frames_committed"], report["frames_complete"]), (5, complete))
+                self.assertEqual([item["code"] for item in report["warnings"]],
+                                 [] if complete else ["raw_pack_incomplete"])
 
     def test_frames_that_are_not_committed_are_refused(self) -> None:
         directory = self.container("one", written=(1,))

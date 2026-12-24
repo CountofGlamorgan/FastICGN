@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace {
 // Durability-syscall counter. OPENCORR_TEST_IO_COUNT names an append-only report
@@ -71,7 +72,24 @@ extern "C" int link(const char* from, const char* to) {
 extern "C" int rename(const char* from, const char* to) {
   static auto real = reinterpret_cast<int(*)(const char*, const char*)>(dlsym(RTLD_NEXT, "rename"));
   if (selected(to) && mode("metadata-error")) { errno = EIO; return -1; }
-  return real(from, to);
+  if (selected(to) && mode("crash-before-rename")) _exit(86);
+  const int result = real(from, to);
+  if (result == 0 && selected(to) && mode("crash-after-rename")) _exit(86);
+  return result;
+}
+// Raw-pack containers are written in place. The target is the file offset of the write:
+// 0 is the header, everything else a frame. The write at OPENCORR_TEST_IO_HOLD never
+// happens: its thread waits for the process to die of a fault in another thread.
+extern "C" ssize_t pwrite(int fd, const void* bytes, size_t count, off_t offset) {
+  static auto real = reinterpret_cast<ssize_t(*)(int, const void*, size_t, off_t)>(dlsym(RTLD_NEXT, "pwrite"));
+  const char* target = std::getenv("OPENCORR_TEST_IO_TARGET");
+  const bool hit = target && std::to_string(static_cast<long long>(offset)) == target;
+  const char* hold = std::getenv("OPENCORR_TEST_IO_HOLD");
+  if (hold && std::to_string(static_cast<long long>(offset)) == hold) for (;;) ::pause();
+  if (hit && mode("crash-before-pwrite")) _exit(86);
+  const ssize_t result = real(fd, bytes, count, offset);
+  if (hit && mode("crash-after-pwrite")) _exit(86);
+  return result;
 }
 extern "C" ssize_t write(int fd, const void* bytes, size_t count) {
   static auto real = reinterpret_cast<ssize_t(*)(int,const void*,size_t)>(dlsym(RTLD_NEXT, "write"));
@@ -82,6 +100,15 @@ extern "C" ssize_t write(int fd, const void* bytes, size_t count) {
     if (target && memmem(bytes, count, "\"frame_index\"", 13) && memmem(bytes, count, target, std::strlen(target))) {
       real(fd, bytes, count / 2);
       _exit(86);
+    }
+  }
+  // One ENOSPC in the middle of the first record. The pause lets the next frame queue up behind it.
+  if (mode("ledger-error")) {
+    static std::atomic<bool> fired{false};
+    if (failed_fd == fd) { failed_fd = -1; ::usleep(500000); errno = ENOSPC; return -1; }
+    if (memmem(bytes, count, "\"frame_index\"", 13) && !fired.exchange(true)) {
+      failed_fd = fd;
+      return real(fd, bytes, count / 2);
     }
   }
   if (mode("short-write")) {

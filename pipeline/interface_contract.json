@@ -566,7 +566,7 @@
         ],
         "status_values": {
           "complete": "every promised file is present and matches its ledger record, complete.json belongs to this contract and the manifests match it. Exit 0. inputs.status may still be missing (the images are no longer at the recorded paths and were not compared)",
-          "incomplete": "nothing contradicts the ledger, but the run is not finished: payloads or a manifest are missing, complete.json is absent or belongs to another target list, or an append was cut off right after its first new output (appended_published is then not empty). Rerunning the interrupted command resumes it; for an append that is the command with the longer target list, unchanged and without --repair (the shorter list is no longer accepted)",
+          "incomplete": "nothing contradicts the ledger, but the run is not finished: payloads or a manifest are missing, complete.json is absent or belongs to another target list, an append of a raw or CSV run was cut off right after its first new output (appended_published is then not empty), or a raw-pack header still describes the target list from before an append that has taken effect. Rerunning the interrupted command resumes it; for an append that is the command with the longer target list, unchanged and without --repair (the shorter list is no longer accepted)",
           "damaged": "something contradicts the ledger: a payload whose size or digest differs, a payload or a ledger record without its counterpart, a manifest that does not parse or no longer matches the completion record or the frame list, a damaged contract or completion record, or an entry of any type (file, symlink, directory) that carries the extension of the run's outputs in that directory and is not in the ledger. Rerunning the interrupted command with --repair regenerates tracked files; untracked_outputs have to be moved away by hand",
           "inputs_changed": "the outputs are complete and match the ledger, but an input image (reference, target or mask) no longer has the recorded content: the frames describe images that are no longer at those paths",
           "locked": "another process holds the directory lock (a run is in progress); verify again when it has finished",
@@ -574,7 +574,7 @@
           "not_found": "the path does not exist",
           "error": "the directory could not be read (an I/O error, named in problems), or the command line did not name exactly one non-empty directory (output_dir is then null)"
         },
-        "field_semantics": "complete is true only for status complete, and exit_code is then 0, otherwise 1. frames_* count frame payloads, files_* also diagnostics files and manifests. missing, mismatched, no_intent, invalid_intent, untracked_outputs, untracked and residue each list at most 20 names, with the exact total in <name>_count. appended_published is listed and counted the same way. untracked_outputs holds unledgered entries with the extension of the outputs published in that directory (.bin or .csv next to the frames, .csv in the diagnostics directory), whatever their file type. untracked holds every other entry the ledger does not name; the run's own --tar-list file is usually one of them (the pipeline keeps tar_list.txt there), so it is information, not a problem, although a rerun of the original command rejects any such entry other than its --tar-list file: complete describes the outputs, it does not promise that a rerun is accepted. residue (temporary files) is a leftover of an interrupted run, archived by the next run. pending_append says whether contract.pending.json exists and pending_append_state what it is: none; append (it extends the recorded contract: an append that has not been promoted); promoted (it repeats the recorded contract, a leftover); unrelated or unreadable (ignored). In state append, appended_published names the appended outputs already on disk that the longer list would accept (promised by the pending contract, regular file, size and digest equal to their own ledger record); appended outputs on disk that fail this are filed under mismatched, no_intent or invalid_intent. inputs is {status: match | changed | missing, checked, changed, missing}. contract summarises the recorded run: digest, schema_version, git_hash, build_date, binary_digest, reference, options, and legacy_scheduling_options (which of gpu_device, threads, preload, decode_threads an older binary still recorded). tool, version and git_hash name the binary that did the checking",
+        "field_semantics": "complete is true only for status complete, and exit_code is then 0, otherwise 1. frames_* count frame payloads, files_* also diagnostics files and manifests. missing, mismatched, no_intent, invalid_intent, untracked_outputs, untracked and residue each list at most 20 names, with the exact total in <name>_count. appended_published is listed and counted the same way. untracked_outputs holds unledgered entries with the extension of the outputs published in that directory (.bin or .csv next to the frames, .csv in the diagnostics directory), whatever their file type. untracked holds every other entry the ledger does not name; the run's own --tar-list file is usually one of them (the pipeline keeps tar_list.txt there), so it is information, not a problem, although a rerun of the original command rejects any such entry other than its --tar-list file: complete describes the outputs, it does not promise that a rerun is accepted. residue (temporary files) is a leftover of an interrupted run, archived by the next run. pending_append says whether contract.pending.json exists and pending_append_state what it is: none; append (it extends the recorded contract: an append that has not been promoted; what it left of a raw-pack run, a ledger line, a diagnostics file or an older binary's longer header, is a warning and the recorded frames are judged on their own); promoted (it repeats the recorded contract, a leftover); unrelated or unreadable (ignored). In state append, appended_published names the appended outputs already on disk that the longer list would accept (promised by the pending contract, regular file, size and digest equal to their own ledger record); appended outputs on disk that fail this are filed under mismatched, no_intent or invalid_intent. In a raw-pack run it names the diagnostics files with a ledger record, whatever they hold: the next run archives them; a file without a record is one of untracked_outputs. inputs is {status: match | changed | missing, checked, changed, missing}. contract summarises the recorded run: digest, schema_version, git_hash, build_date, binary_digest, reference, options, and legacy_scheduling_options (which of gpu_device, threads, preload, decode_threads an older binary still recorded). tool, version and git_hash name the binary that did the checking",
         "exit_codes": "0 only for status complete; 1 for every other status, including a missing, empty or extra argument (status error on stdout, an Error line on stderr)",
         "lock": "a shared lock on the directory is held while reading, so several audits can run together; a run started during an audit is refused with 'run directory already locked' and can simply be started again",
         "scope": "the directory may have been written by another binary: the audit needs no matching executable. It does not judge measurement quality (see docs/quality-checks.md) and cannot verify a directory without its .opencorr-state",
@@ -2305,7 +2305,8 @@
           "unsafe_job_root",
           "job_root_unavailable",
           "image_scan_failed",
-          "no_images"
+          "no_images",
+          "ocraw_not_found"
         ],
         "parameters": [
           "invalid_params",
@@ -2314,6 +2315,9 @@
           "wrong_input_mode",
           "missing_parameter",
           "invalid_parameter",
+          "invalid_value",
+          "invalid_gpu_device",
+          "invalid_input_alignment",
           "parameter_out_of_bounds",
           "argument_parse_error",
           "campaign_too_large",
@@ -2340,7 +2344,9 @@
           "aggregation_failed",
           "cod_uy_column_missing",
           "no_cod_rows",
-          "aggregate_output_rejected"
+          "aggregate_output_rejected",
+          "profile_extraction_failed",
+          "no_profile_rows"
         ],
         "queries": [
           "manifest_not_found",

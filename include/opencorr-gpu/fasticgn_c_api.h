@@ -166,6 +166,7 @@ typedef struct {
   uint32_t fallback_recovered;
   uint32_t used_frame_fallback;
   double gpu_sec;
+  /* Both pointers are borrowed: valid until the next step or fasticgn_runner_destroy. */
   const float* host_pinned_f32;
   const float* device_f32;
 } FastIcgnStepInfo;
@@ -210,9 +211,12 @@ FASTICGN_API int fasticgn_runner_step_device_f32(fasticgn_runner_handle runner,
                                                  int32_t device_only,
                                                  FastIcgnStepInfo* out_info);
 
-/* Exports the latest frame output as an (N, C) float32 DLManagedTensor.
- * device_tensor=1 -> kDLCUDA (zero-copy GPU view, valid until next step/destroy);
- * device_tensor=0 -> kDLCUDAHost (pinned) or kDLCPU (host view). */
+/* Exports the latest frame output as an (N, C) float32 DLManagedTensor, without a copy:
+ * device_tensor=1 -> kDLCUDA; device_tensor=0 -> kDLCUDAHost (pinned) or kDLCPU.
+ * The tensor's memory lives until its deleter has run, also after
+ * fasticgn_runner_destroy: a device tensor keeps the whole runner, a host tensor
+ * the host output buffer. The next step on the runner overwrites it with the new
+ * frame, so copy a frame that must outlive that step. */
 FASTICGN_API int fasticgn_runner_export_dlpack(fasticgn_runner_handle runner,
                                                int32_t device_tensor,
                                                DLManagedTensor** out_dlpack);

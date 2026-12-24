@@ -229,7 +229,7 @@ Checks:
   `poi_fallback` and `temporal_extrapolation` as `false`, and that
   `--temporal-extrapolation` / `--poi-fallback-backoff` warn without changing a
   byte. With `--reference-binary` it asserts byte-identical payloads for a steady
-  sequence and for `--no-skip-fftcc`. The builds before 2026-12-22 fail five of
+  sequence and for `--no-skip-fftcc`. Builds without commit `98210a9` fail five of
   its six checks. `frames.ocraw` files are handled as in
   `run_sequence_loop_parity.py`. It is `ctest` case `second_order_sequence` in every
   tests-enabled preset: about 10 s CPU-only.

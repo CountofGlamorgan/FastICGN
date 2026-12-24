@@ -338,10 +338,9 @@ uint64_t closePackCommitsTail(int fd, const fs::path& commits_path) {
 
 PackVerifyResult verifyPackContainer(const fs::path& pack_path,
                                      const fs::path& commits_path,
-                                     const std::string& expected_contract_digest_hex,
+                                     const PackContractDigestFn& contract_digest,
                                      uint32_t expected_frames,
                                      uint64_t expected_rows_per_frame,
-                                     bool allow_prefix_frames,
                                      uint32_t expected_schema) {
   PackVerifyResult res;
   std::string commit_err;
@@ -382,31 +381,18 @@ PackVerifyResult verifyPackContainer(const fs::path& pack_path,
   }
   res.header_valid = true;
 
-  if (!expected_contract_digest_hex.empty()) {
-    const std::string recorded_contract = encodeHex16(res.header.contract_digest);
-    if (!allow_prefix_frames && recorded_contract != expected_contract_digest_hex) {
-      res.error = "pack header contract_digest mismatch";
-      return res;
-    }
+  if (encodeHex16(res.header.contract_digest) != contract_digest(res.header.frame_count)) {
+    res.error = "pack header contract_digest mismatch: it is not the digest of this run's first "
+                + std::to_string(res.header.frame_count) + " target(s)";
+    return res;
   }
-  if (expected_schema != UINT32_MAX && res.header.schema != expected_schema) {
+  if (res.header.schema != expected_schema) {
     res.error = "pack header schema mismatch";
     return res;
   }
   if (expected_rows_per_frame != UINT64_MAX && res.header.poi_count != expected_rows_per_frame) {
     res.error = "pack header poi_count mismatch";
     return res;
-  }
-  if (allow_prefix_frames) {
-    if (res.header.frame_count > expected_frames) {
-      res.error = "pack container has more frames than requested contract";
-      return res;
-    }
-  } else {
-    if (res.header.frame_count != expected_frames) {
-      res.error = "pack container frame_count mismatch";
-      return res;
-    }
   }
 
   const uint64_t expected_min_size =
@@ -460,6 +446,36 @@ PackVerifyResult verifyPackContainer(const fs::path& pack_path,
   res.ok = res.header_valid && res.grid_valid && res.corrupt_frames.empty()
            && res.missing_frames.empty();
   return res;
+}
+
+void setPackHeaderContract(const fs::path& pack_path,
+                           uint32_t frame_count,
+                           const std::string& contract_digest_hex,
+                           bool sync) {
+  ScopedFd sfd;
+  sfd.fd = ::open(pack_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  if (sfd.fd < 0) {
+    throw std::system_error(errno, std::generic_category(), "open pack header: " + pack_path.string());
+  }
+  uint8_t raw_hdr[kPackHeaderBytes];
+  preadAll(sfd.fd, raw_hdr, kPackHeaderBytes, 0, pack_path);
+  PackHeader hdr{};
+  std::string decode_err;
+  if (!decodePackHeader(raw_hdr, hdr, decode_err)) {
+    throw std::runtime_error("existing pack header invalid: " + decode_err);
+  }
+  std::array<uint8_t, 16> digest{};
+  if (!decodeHex16(contract_digest_hex, digest)) {
+    throw std::invalid_argument("invalid contract digest hex for ocraw header");
+  }
+  if (hdr.frame_count == frame_count && hdr.contract_digest == digest) return;
+  hdr.frame_count = frame_count;
+  hdr.contract_digest = digest;
+  encodePackHeader(hdr, raw_hdr);
+  pwriteAll(sfd.fd, raw_hdr, kPackHeaderBytes, 0, pack_path);
+  if (sync && ::fsync(sfd.fd) != 0) {
+    throw std::system_error(errno, std::generic_category(), "fsync pack header: " + pack_path.string());
+  }
 }
 
 PackFileWriter::~PackFileWriter() {
@@ -517,9 +533,6 @@ void PackFileWriter::open(const fs::path& pack_path,
         throw std::system_error(err, std::generic_category(), "ftruncate pack: " + pack_path.string());
       }
     }
-    uint8_t new_hdr[kPackHeaderBytes];
-    encodePackHeader(target_hdr, new_hdr);
-    pwriteAll(fd_, new_hdr, kPackHeaderBytes, 0, pack_path);
     header_ = target_hdr;
     return;
   }
