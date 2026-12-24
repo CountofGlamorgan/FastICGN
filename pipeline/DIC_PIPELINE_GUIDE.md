@@ -42,7 +42,7 @@ Python 依赖：`pipeline/requirements.txt`（numpy、Pillow），MCP 另加
 
 - **脚本真身（git 管理，2026-07-10 起）**: `simulacrum:/home/chonglang/opencorr-gpu-mvp-src/pipeline/dic_pipeline.py`；build 目录内是指向它的 symlink——**改脚本请改 git 仓库并 commit**
 - **Wrapper**: `/home/chonglang/opencorr-gpu-mvp-build/run_dic.sh`（推荐，自动激活 venv）
-- **GPU binary 与 C-API 库**: `/home/chonglang/opencorr-gpu-mvp-build/opencorr_cli_cuda_mvp`（及同目录 `libfasticgn_capi.so`、`image_input_depth_probe`）。当前版本以 `--version` 为准（2026-12-23 上产 `git_hash=3d912c8819ef`、`version=1.0.0`）；同目录的 `opencorr_cli_cuda_mvp_v11_hibit` 等是历史 binary，不是生产入口。本机 `~/.config/fasticgn/config.toml` 把 pipeline 和 MCP 的默认 binary 指向它，所以下文"路径解析"第 5 级的 deprecation 提示在本机不会出现
+- **GPU binary 与 C-API 库**: `/home/chonglang/opencorr-gpu-mvp-build/opencorr_cli_cuda_mvp`（及同目录 `libfasticgn_capi.so`、`image_input_depth_probe`）。当前版本以 `--version` 为准（2026-12-24 上产 `git_hash=9fe1ddbc0384`、`version=1.0.0`）；同目录的 `opencorr_cli_cuda_mvp_v11_hibit` 等是历史 binary，不是生产入口。本机 `~/.config/fasticgn/config.toml` 把 pipeline 和 MCP 的默认 binary 指向它，所以下文"路径解析"第 5 级的 deprecation 提示在本机不会出现
 - **Python venv**: `/home/chonglang/opencorr-gpu-mvp-build/.venv/`（含 numpy、Pillow、fastmcp，并已通过 `fasticgn.pth` 挂载零拷贝流式包 `python/fasticgn`）
 - **服务器**: Simulacrum（2× RTX 6000 Ada, CUDA 13.2）
 

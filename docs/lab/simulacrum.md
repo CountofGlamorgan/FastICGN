@@ -13,17 +13,17 @@
 
 - **源码仓库**：`/home/chonglang/opencorr-gpu-mvp-src`（git，`master`）。
 - **生产目录**：`/home/chonglang/opencorr-gpu-mvp-build/`
-  - `opencorr_cli_cuda_mvp`：生产 binary，不在 git 工作树里。2026-12-23 09:47 上产
-    （master `3d912c8`，含 2026-12-22 代码审阅的修复），`--version` 为 `git_hash=3d912c8819ef`、
-    `version=1.0.0`、`build_date=2026-12-23T01:44:03Z`，sha256
-    `34eaaecc1dd03f5a7b48a4d36f222457ce25a7f56eaffc0f0bd22bd2ac5299a5`。同目录的 C99/DLPack
-    零拷贝流式库 `libfasticgn_capi.so`（sha256 `636066bf…`）同时更换；`image_input_depth_probe`
+  - `opencorr_cli_cuda_mvp`：生产 binary，不在 git 工作树里。2026-12-24 10:40 上产
+    （master `9fe1ddb`，2026-12-22 代码审阅的第三批修复，默认输出逐字节不变），`--version` 为
+    `git_hash=9fe1ddbc0384`、`version=1.0.0`、`build_date=2026-12-24T02:35:24Z`，sha256
+    `de08b537d2e3790f0c31c292849b260c690c3fa0e721448635a2e02865cb3e78`。同目录的 C99/DLPack
+    零拷贝流式库 `libfasticgn_capi.so`（sha256 `1ac49019…`）同时更换；`image_input_depth_probe`
     仍是 2026-11-28 装的那份。
-    产出它们的耐久构建树是 `/home/chonglang/opencorr-gpu-mvp-build-20261223-review/`。源码仓库
+    产出它们的耐久构建树是 `/home/chonglang/opencorr-gpu-mvp-build-20261224-review3/`。源码仓库
     `build/` 下的三个链接指向这棵树，`fasticgn` 包先从那里找库，所以上产时链接要一起改。
-  - 上一版（`git_hash=209f0f7935f4`）的回滚备份在同目录：
-    `opencorr_cli_cuda_mvp.pre-reviewfix-20261223T094723+0800-209f0f7935f4.bak`（sha256 `8f02a124…`）和
-    `libfasticgn_capi.so.pre-reviewfix-20261223T094723+0800-209f0f7935f4.bak`（sha256 `7281691c…`）。
+  - 上一版（`git_hash=e00aa02446c7`）的回滚备份在同目录：
+    `opencorr_cli_cuda_mvp.pre-review3-20261224T104002+0800-e00aa02446c7.bak`（sha256 `7754c6ef…`）和
+    `libfasticgn_capi.so.pre-review3-20261224T104002+0800-e00aa02446c7.bak`（sha256 `79c4a179…`）。
   - 同目录的其他 `*.bak`、`opencorr_cli_cuda_mvp_v1`…`_v11_hibit`、`*_working` 等是历史
     binary，只用于回滚和对照。早于 2B（2026-09-17）的历史备份不认输出 ledger（`.opencorr-state/`），
     **不得**用来续跑已有输出目录。
@@ -92,6 +92,11 @@ OUT="$HOME/dic_jobs/fasticgn-8bit-$(date +%Y%m%d-%H%M%S)"
 用错段的界面行，有一条测线会落进过渡带：event21 / 22 / 23 / 25 按 131 跑，末 10 帧的 naive COD
 是平台跳变的 93–94%，fill-boundary 只有 77–79%（按 133 为 103–105%）；反过来 event10 按 133 跑，
 fill-boundary 掉到 81%。
+
+**破裂事件的滑移绝对值：加 `--interp quintic`（2026-12-23 起可用）。** 这类高速图像散斑很细，默认插值把
+200 μm 的滑移（两侧等量反向移动）读大约 12%，quintic 约 1.8%，内存流式计时慢 27–40%。event10 用生产入口
+实测，末 20 帧滑移中位 293.5 → 275.3 μm。同一批要比较的数据只用一种插值；quintic 的结果不要再扣默认插值的
+偏差曲线。原理和适用条件见 [`docs/quality-checks.md`](../quality-checks.md) 的 Interpolation bias 一节。
 
 **COD 口径：默认 naive（2026-10-05 起）。** 上面的命令不带 `--cod-method`，算的是两条测线 `u` 的直接差分。
 `--cod-method fillboundary`（2026-07-09 至 2026-10-05 的默认）可选，见下文"可选：fill-boundary 口径"。
